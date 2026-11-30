@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
 import { ArrowLeft, ArrowRight, ArrowUp, CodeXml, Globe2, KeyRound, LockKeyhole, QrCode, RefreshCw, ShieldCheck, Shuffle, Timer, Wallet, WifiOff } from 'lucide-react'
 import { Brand, Coin, TokenIcon } from './Icons'
 import { CrossFade, MorphLine } from './Charts'
@@ -140,6 +140,42 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     return () => observer.disconnect()
   }, [])
 
+  // Box cells: round the hover outline where the cell meets the box's corners.
+  const fitOutline = (cell: HTMLElement) => {
+    const box = cell.parentElement
+    if (!box) return
+    const style = getComputedStyle(box)
+    const radius = parseFloat(style.borderTopLeftRadius) || 0
+    if (!radius) return
+    const edge = parseFloat(style.borderTopWidth) || 0
+    const outer = box.getBoundingClientRect()
+    const own = cell.getBoundingClientRect()
+    const near = (a: number, b: number) => Math.abs(a - b) < 2
+    const atLeft = near(own.left, outer.left + edge), atTop = near(own.top, outer.top + edge), atRight = near(own.right, outer.right - edge), atBottom = near(own.bottom, outer.bottom - edge)
+    // At the box corners the outline lies on the box border itself.
+    const r = `${radius}px`
+    cell.style.setProperty('--hr', [atTop && atLeft, atTop && atRight, atBottom && atRight, atBottom && atLeft].map((on) => on ? r : '0').join(' '))
+  }
+
+  // Boxes: mark cells on the right and bottom edges so they skip the divider there.
+  useLayoutEffect(() => {
+    const boxes = [...root.current?.querySelectorAll<HTMLElement>('.feature-grid, .security-stats, .steps, .open-source-grid') ?? []]
+    const mark = () => boxes.forEach((box) => {
+      const cells = [...box.children] as HTMLElement[]
+      const right = Math.max(...cells.map((cell) => cell.offsetLeft + cell.offsetWidth))
+      const bottom = Math.max(...cells.map((cell) => cell.offsetTop + cell.offsetHeight))
+      cells.forEach((cell) => {
+        cell.classList.toggle('is-right', cell.offsetLeft + cell.offsetWidth >= right - 1)
+        cell.classList.toggle('is-bottom', cell.offsetTop + cell.offsetHeight >= bottom - 1)
+      })
+    })
+    mark()
+    if (!('ResizeObserver' in window)) return
+    const observer = new ResizeObserver(mark)
+    boxes.forEach((box) => observer.observe(box))
+    return () => observer.disconnect()
+  }, [])
+
   // Track hover manually while the page scrolls under a still mouse (:hover only updates after scrolling stops).
   useEffect(() => {
     if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return
@@ -151,6 +187,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
       const target = point && !point.closest('.github-badge') ? point.closest('.hover-card') : null
       if (target === current) return
       current?.classList.remove('is-hover')
+      if (target instanceof HTMLElement) fitOutline(target)
       target?.classList.add('is-hover')
       current = target
     }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { ArrowLeft, ClipboardPaste, Link2, LoaderCircle, ScanLine, Unplug } from 'lucide-react'
-import { Dialog, ErrorSlot, Notice } from './Dialog'
+import { Dialog, ErrorSlot, Notice, closeAnimated } from './Dialog'
 import { t } from '../i18n'
 import { networks, type Network } from '../networks'
 import type { Session } from '../vault'
@@ -125,7 +125,7 @@ export function ConnectedApps({ close, offline, address = '', initialLink = '' }
   if (offline) return <Dialog title={t('Connected apps')} close={close}>
     <div className="form"><span className="empty-icon"><Unplug size={24} /></span>
       <p className="dialog-intro dialog-intro--center">{t('Network requests are paused. Turn them back on in Settings to connect apps.')}</p>
-      <button className="button primary wide" onClick={close}>{t('Done')}</button>
+      <button className="button primary wide" onClick={() => closeAnimated(close)}>{t('Done')}</button>
     </div>
   </Dialog>
 

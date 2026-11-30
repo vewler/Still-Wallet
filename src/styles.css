@@ -259,13 +259,14 @@ button.token:active, a.token:active { transform: scale(.99); }
 .empty-state h2 { font-size: 18px; font-weight: 650; }
 .empty-state p { color: var(--muted); font-size: 14px; line-height: 1.5; max-width: 30ch; }
 .empty-icon { display: grid; place-items: center; width: 56px; height: 56px; margin: 0 auto 6px; border-radius: 50%; background: var(--card); color: var(--muted); }
-.empty-icon--bare { background: none; }
 
 /* Sheets and dialogs */
 .dialog {
   width: min(420px, calc(100% - 32px)); max-height: calc(100dvh - 32px); padding: 0;
   border: 1px solid var(--stroke); border-radius: 24px; background: var(--surface); color: var(--text);
   box-shadow: 0 30px 90px #000c;
+  /* Step swaps inside run at the box's own speed */
+  --step: .2s;
 }
 .dialog[open] { animation: dialog-in .2s cubic-bezier(.2, .8, .2, 1); }
 .dialog::backdrop { background: #000c; }
@@ -366,6 +367,7 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
     inset: auto 0 var(--keyboard, 0px); width: 100%; max-width: none; max-height: calc(var(--viewport, 100dvh) - env(safe-area-inset-top) - 12px);
     /* No transition on bottom, it tracks the keyboard directly */
     margin: 0; border-radius: 24px 24px 0 0; border-width: 1px 0 0;
+    --step: .26s;
   }
   .dialog[open] { animation: sheet-in .26s cubic-bezier(.2, .8, .2, 1); }
   .dialog-content { padding: 8px var(--gutter) calc(20px + env(safe-area-inset-bottom)); }
@@ -474,31 +476,29 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 @keyframes shake { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
 @keyframes check-pop { 0% { opacity: 0; transform: scale(.4); } 60% { opacity: 1; transform: scale(1.12); } 100% { transform: scale(1); } }
 @keyframes ring { from { box-shadow: 0 0 0 0 #3ddc8466; } to { box-shadow: 0 0 0 22px #3ddc8400; } }
-.dialog-size { transition: height .34s var(--ease-out); overflow: clip; overflow-clip-margin: 8px; }
+.dialog-size { transition: height var(--step) var(--ease-out); overflow: clip; overflow-clip-margin: 8px; }
 .dialog-measure { display: grid; }
 /* Sheet steps come up from the bottom both ways, never from the side (user rule). */
-.dialog-pane { display: grid; gap: 14px; animation: pane-up .34s var(--ease-out) backwards; }
+.dialog-pane { display: grid; gap: 14px; animation: pane-up var(--step) var(--ease-out) backwards; }
 .dialog-pane--back { animation-name: pane-up; }
 /* Same sheet changing in place: shared rows glide (JS), everything else just fades in where it is. */
 .dialog-pane--morph { animation: none; }
 .dialog-pane--morph [data-morph] { animation: none; }
-.dialog-pane--morph > :not([data-morph]):not(:has([data-morph])), .dialog-pane--morph [data-morph] > :not([data-morph]):not(:has([data-morph])), .dialog-pane--morph [data-morph] > :has([data-morph]) > :not([data-morph]):not(:has([data-morph])) { animation: fade-in .3s var(--ease-out) backwards; }
+.dialog-pane--morph > :not([data-morph]):not(:has([data-morph])), .dialog-pane--morph [data-morph] > :not([data-morph]):not(:has([data-morph])), .dialog-pane--morph [data-morph] > :has([data-morph]) > :not([data-morph]):not(:has([data-morph])) { animation: fade-in var(--step) var(--ease-out) backwards; }
 /* Coin sheet: content comes up from the bottom, not from the side */
 .dialog--asset .dialog-pane { animation-name: pane-up; }
 @keyframes pane-up { from { opacity: 0; transform: translateY(22px); } }
-.dialog-title { animation: title-in .3s var(--ease-out) backwards; }
+.dialog-title { animation: title-in var(--step) var(--ease-out) backwards; }
 .dialog-size.dialog-size--end { display: flex; flex-direction: column; justify-content: flex-end; }
 .dialog-size--end > .dialog-measure { flex: none; }
 .dialog-title.dialog-title--fade { animation: fade-in .15s ease backwards; }
 /* Wallets <-> Manage wallets: titles crossfade in place. */
 .dialog-head h2, .dialog-head .dialog-title--out { grid-row: 1; }
-.dialog-head .dialog-title--out { grid-column: 2; font-size: 17px; font-weight: 650; text-align: center; pointer-events: none; animation: fade-out .3s var(--ease-out) forwards; }
-.dialog-title.dialog-title--cross { animation: fade-in .3s var(--ease-out) backwards; }
+.dialog-head .dialog-title--out { grid-column: 2; font-size: 17px; font-weight: 650; text-align: center; pointer-events: none; animation: fade-out var(--step) var(--ease-out) forwards; }
+.dialog-title.dialog-title--cross { animation: fade-in var(--step) var(--ease-out) backwards; }
 
 /* Setup and form feedback */
-.dialog-pane > .choice { animation: rise-in .36s var(--ease-out) backwards; }
-.dialog-pane > .choice:nth-of-type(1) { animation-delay: 60ms; }
-.dialog-pane > .choice:nth-of-type(2) { animation-delay: 120ms; }
+.dialog-pane > .choice { animation: rise-in var(--step) var(--ease-out) backwards; }
 .choice .choice-icon { transition: transform .3s var(--ease-out), background .2s; }
 .phrase-grid { animation: fade-in .3s ease-out .1s backwards; }
 .notice--error { animation: fade-in .15s ease; }
@@ -563,6 +563,8 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 /* Clip both axes while the sheet resizes. 4px padding/negative margin keeps focus rings inside the clip. */
 .dialog-size { overflow: clip; overflow-clip-margin: 0; margin: -4px 0; }
 .dialog-measure { padding: 4px 0; }
+/* Room at the sides so a grabbed row (lift + shadow) isn't cut off by the sheet's clip/scroll box. */
+.dialog-size { margin-inline: -12px; padding-inline: 12px; }
 
 /* Sheet actions split evenly (wide home tiles overflowed and pushed the close button out) */
 .dialog .actions.actions--sheet { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -710,10 +712,11 @@ button.text-link { padding: 0; }
 :root[data-layout='phone'] .dialog-head .icon-button { position: absolute; top: 10px; right: 10px; }
 :root[data-layout='phone'] .dialog-head .dialog-lead .icon-button { right: auto; left: 10px; }
 .dialog.dialog--closing { animation: dialog-out .18s ease-in forwards; }
-.dialog.dialog--closing::backdrop { animation: fade-out .26s ease-out forwards; }
+.dialog.dialog--closing::backdrop { animation: fade-out .18s ease-out forwards; }
 @keyframes dialog-out { to { opacity: 0; transform: translateY(8px) scale(.98); } }
 @keyframes fade-out { to { opacity: 0; } }
 :root[data-layout='phone'] .dialog.dialog--closing { animation: sheet-out .24s cubic-bezier(.4, 0, 1, 1) forwards; }
+:root[data-layout='phone'] .dialog.dialog--closing::backdrop { animation-duration: .24s; }
 @keyframes sheet-out { to { transform: translateY(100%); } }
 .charts-actions { display: flex; align-items: center; gap: 8px; }
 .down, .token small.down { color: var(--danger); }
@@ -842,7 +845,8 @@ html, body { overscroll-behavior-y: none; }
 /* Sheet to sheet: old one keeps the dim while the new one slides over, then fades out */
 .sheet-over .dialog::backdrop { background: transparent; }
 /* Sheet underneath slides down like its X */
-:root .sheet-under.fading .dialog.dialog[open] { animation: sheet-out .24s cubic-bezier(.4, 0, 1, 1) forwards; }
+:root .sheet-under.fading .dialog.dialog[open] { animation: dialog-out .18s ease-in forwards; }
+:root[data-layout='phone'] .sheet-under.fading .dialog.dialog[open] { animation: sheet-out .24s cubic-bezier(.4, 0, 1, 1) forwards; }
 /* Optional rows: room for focus rings when open */
 /* Dropdown close reverses the open, taps pass through while fading */
 .picker-float.closing { pointer-events: none; }
@@ -928,6 +932,8 @@ div.manage-row:not(.is-sorting) { transition: background .15s, box-shadow .2s; }
 .lock-card--in > :is(h1, .field, .lock-intro, .dialog-intro, .swap-stack) { animation: fade-in .3s ease backwards; }
 .lock-card--in > .button.primary ~ :is(.button, .two-actions) { animation: fade-in .3s ease backwards; }
 .label-swap.label-fade { animation: fade-in .3s ease backwards; }
+/* Inside a sheet these swaps run at the sheet's speed */
+.dialog .lock-card--in > :is(h1, .field, .lock-intro, .dialog-intro, .swap-stack), .dialog .lock-card--in > .button.primary ~ :is(.button, .two-actions), .dialog .label-swap.label-fade { animation-duration: var(--step); }
 .label-swap.label-still { animation: none; }
 /* Unlock sheet <-> forgot: both steps keep the same height above and below the blue button. */
 .swap-stack { display: grid; }
@@ -943,9 +949,12 @@ div.manage-row:not(.is-sorting) { transition: background .15s, box-shadow .2s; }
   :root[data-layout='phone'] body:has(.landing) .dialog.dialog {
     inset: 0; margin: auto; width: min(420px, calc(100% - 32px)); max-width: none; max-height: calc(100dvh - 32px);
     border-radius: 24px; border-width: 1px; box-shadow: 0 30px 90px #000c;
+    --step: .2s;
   }
   :root[data-layout='phone'] body:has(.landing) .dialog.dialog[open] { animation: dialog-in .2s cubic-bezier(.2, .8, .2, 1); }
   :root[data-layout='phone'] body:has(.landing) .dialog.dialog.dialog--closing { animation: dialog-out .18s ease-in forwards; }
+  :root[data-layout='phone'] body:has(.landing) .dialog.dialog.dialog--closing::backdrop { animation-duration: .18s; }
+  :root[data-layout='phone'] body:has(.landing) .sheet-under.fading .dialog.dialog[open] { animation: dialog-out .18s ease-in forwards; }
   :root[data-layout='phone'] body:has(.landing) .sheet-handle { display: none; }
 }
 /* About page, narrow window: sheets go full width (the column cap is only for the wallet) */

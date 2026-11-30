@@ -18,7 +18,7 @@ import { credits, dataSources, supporters, team } from './credits'
 import { ManageCoins } from './components/Manage'
 import { ImportToken } from './components/ImportToken'
 import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy } from './components/Privacy'
-import { Dialog, ErrorSlot, Notice, PasswordInput, Slot } from './components/Dialog'
+import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, closeAnimated } from './components/Dialog'
 import { useWallet } from './useWallet'
 import { PullRefresh } from './components/PullRefresh'
 import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
@@ -160,14 +160,7 @@ export default function App() {
   }, [])
   const close = useCallback(() => setModal(undefined), [])
   // Same slide-down as the X button.
-  const closeSheet = useCallback(() => {
-    const sheets = document.querySelectorAll('dialog[open]')
-    const top = sheets[sheets.length - 1]
-    if (!top) { close(); return }
-    if (top.classList.contains('dialog--closing')) return
-    top.classList.add('dialog--closing')
-    window.setTimeout(close, 280)
-  }, [close])
+  const closeSheet = useCallback(() => closeAnimated(close), [close])
   // Sheet to sheet: the new one slides up over the old, the old one slides out behind it.
   const [under, setUnder] = useState<{ modal: Modal; fading: boolean }>()
   const [current, setCurrent] = useState(modal)
@@ -344,7 +337,8 @@ export default function App() {
       setModal({ type: 'dapps', link: pendingLink })
       pendingLink = ''
     } else {
-      close()
+      // Unlock / Wallet ready sheet closes like its X while the wallet opens behind it.
+      closeSheet()
     }
     notify('Wallet unlocked')
   }
@@ -470,7 +464,7 @@ export default function App() {
         {modal.type === 'leave' && <Dialog title={modal.to === 'discord' ? t('Open Discord?') : t('Leave the wallet?')} close={close}>
           <div className="form"><span className="empty-icon">{modal.to === 'discord' ? <ExternalLink size={24} /> : <Info size={24} />}</span>
             <p className="dialog-intro dialog-intro--center">{modal.to === 'discord' ? t('This opens the ow2 Discord in a new tab, outside Still Wallet.') : t('This takes you to the ow2 About page.')}</p>
-            <div className="two-actions"><button className="button primary" onClick={close} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => {
+            <div className="two-actions"><button className="button primary" onClick={closeSheet} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => {
               if (modal.to === 'discord') { window.open(discord, '_blank', 'noopener,noreferrer'); closeSheet() }
               else { closeSheet(); window.setTimeout(() => { go('about') }, 280) }
             }}>{modal.to === 'discord' ? t('Open Discord') : t('Continue')}</button></div>
@@ -479,7 +473,7 @@ export default function App() {
         {modal.type === 'protect' && <Dialog title={t('Turn on account protection?')} close={close}>
           <div className="form"><span className="empty-icon"><ShieldAlert size={25} /></span>
             <p className="dialog-intro">{t('After {count} wrong passwords in a row, Still erases this wallet from this browser. You’ll need your recovery phrase to get it back.', { count: maxUnlockAttempts })}</p>
-            <div className="two-actions"><button className="button primary" onClick={close} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { if (wallet.update({ protect: true })) { closeSheet(); notify('Account protection on') } }}>{t('Turn on')}</button></div>
+            <div className="two-actions"><button className="button primary" onClick={closeSheet} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { if (wallet.update({ protect: true })) { closeSheet(); notify('Account protection on') } }}>{t('Turn on')}</button></div>
           </div>
         </Dialog>}
         {modal.type === 'passkey' && session && <PasskeyDialog session={session} name={wallet.name} close={close} done={() => { setPasskey(true); closeSheet(); notify(t('Face ID unlock on')) }} />}
@@ -524,7 +518,7 @@ function PasskeyDialog({ session, name, close, done }: { session: Session; name:
       <ErrorSlot error={error} attempt={tries} />
       {pending
         ? <button className="button primary wide" onClick={() => void run()} disabled={busy}><ScanFace size={17} />{t('Confirm with Face ID')}</button>
-        : <div className="two-actions"><button className="button primary" onClick={close} disabled={busy} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => void run()} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Waiting…') : t('Turn on')}</span></button></div>}
+        : <div className="two-actions"><button className="button primary" onClick={() => closeAnimated(close)} disabled={busy} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => void run()} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Waiting…') : t('Turn on')}</span></button></div>}
     </div>
   </Dialog>
 }
@@ -568,10 +562,10 @@ function RemoveWallet({ session, close, removed }: { session: Session; close: ()
   }
 
   if (sure) return <Dialog title={t('Delete wallet?')} step="sure" close={close} busy={busy}>
-    <div className="form"><span className="empty-icon empty-icon--bare"><Trash2 size={40} /></span>
+    <div className="form"><span className="empty-icon"><Trash2 size={24} /></span>
       <p className="dialog-intro dialog-intro--center">{t('Are you sure you want to delete your wallet from Still Wallet on this device? You can only get it back with your recovery phrase.')}</p>
       <ErrorSlot error={error} attempt={tries} />
-      <div className="two-actions"><button className="button primary" type="button" onClick={close} disabled={busy} autoFocus>{t('Cancel')}</button><button className="button secondary" type="button" onClick={() => void remove()} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
+      <div className="two-actions"><button className="button primary" type="button" onClick={() => closeAnimated(close)} disabled={busy} autoFocus>{t('Cancel')}</button><button className="button secondary" type="button" onClick={() => void remove()} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
     </div>
   </Dialog>
 
@@ -580,7 +574,7 @@ function RemoveWallet({ session, close, removed }: { session: Session; close: ()
       <Notice>{t('This deletes every wallet, name, emoji, activity and setting Still saved in this browser. Make sure you have your recovery phrase, it’s the only way to get your funds back.')}</Notice>
       <label className={error ? 'field field--wrong' : 'field'}>{t('Wallet pass⁠word')}<PasswordInput value={password} onChange={(event) => setPassword(event.target.value)} required maxLength={256} /></label>
       <ErrorSlot error={error} attempt={tries} />
-      <div className="two-actions"><button className="button primary" type="button" onClick={close} disabled={busy}>{t('Cancel')}</button><button className="button secondary" type="submit" disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
+      <div className="two-actions"><button className="button primary" type="button" onClick={() => closeAnimated(close)} disabled={busy}>{t('Cancel')}</button><button className="button secondary" type="submit" disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
     </form>
   </Dialog>
 }
@@ -739,7 +733,7 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
       <button type="button" className="button primary wide" disabled={busy} onClick={() => changeForgot('phrase')} autoFocus><span className="label-swap label-fade"><KeyRound size={17} />{t('Use recovery phrase')}</span></button>
       <div className="two-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => { cameBack.current = true; fadeLabel.current = true; setSwapIn(true); setPhrase(''); setForgot(false) }}>{t('Cancel')}</button><button type="button" className="button secondary" disabled={busy} onClick={() => { setError(''); setConfirmDelete(true) }}>{t('Delete wallet')}</button></div>
       {confirmDelete && <Dialog title={t('Delete wallet?')} close={() => setConfirmDelete(false)} busy={busy}>
-        <div className="form"><span className="empty-icon empty-icon--bare"><Trash2 size={40} /></span>
+        <div className="form"><span className="empty-icon"><Trash2 size={24} /></span>
           <p className="dialog-intro dialog-intro--center">{t('Are you sure you want to delete your wallet from Still Wallet on this device? You can only get it back with your recovery phrase.')}</p>
           <div className="two-actions"><button type="button" className="button primary" onClick={() => setConfirmDelete(false)} disabled={busy} autoFocus>{t('Cancel')}</button><button type="button" className="button secondary" onClick={async () => { if (!(await reset())) setConfirmDelete(false) }} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
         </div>
@@ -900,7 +894,7 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
       if (ok) cancel()
     }
     return <Dialog title={t('Delete wallet?')} step="delete" close={close} busy={busy}>
-      <form className="form" autoComplete="off" onSubmit={(event) => { event.preventDefault(); void confirm() }}><span className="empty-icon empty-icon--bare"><Trash2 size={40} /></span>
+      <form className="form" autoComplete="off" onSubmit={(event) => { event.preventDefault(); void confirm() }}><span className="empty-icon"><Trash2 size={24} /></span>
         <p className="dialog-intro dialog-intro--center">{ownPhrase
           ? t('This removes {name} and its own recovery phrase from this device. Make sure that phrase is written down, or its coins are lost.', { name: removing.name })
           : t('This removes {name} from Still Wallet on this device. Its coins stay safe on your recovery phrase.', { name: removing.name })}</p>
@@ -1004,6 +998,8 @@ function ManageWallets({ wallets, reorder, remove }: { wallets: WalletEntry[]; r
     const rows = [...(list.current?.children ?? [])] as HTMLElement[]
     const step = rows.length > 1 ? rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().top : rows[0]?.offsetHeight ?? 70
     setDrag({ id, from: wallets.findIndex((item) => item.id === id), startY: event.clientY, dy: 0, step: step || 70, moved: false })
+    // Lifts right away on grab, like the coin lists.
+    document.documentElement.classList.add('is-reordering')
   }
   function moveDrag(event: ReactPointerEvent<HTMLButtonElement>) {
     if (!drag) return
@@ -1011,7 +1007,6 @@ function ManageWallets({ wallets, reorder, remove }: { wallets: WalletEntry[]; r
     const dy = event.clientY - drag.startY
     // A tap never drags, it starts after 8px.
     if (!drag.moved && Math.abs(dy) < 8) return
-    if (!drag.moved) document.documentElement.classList.add('is-reordering')
     const min = -drag.from * drag.step
     const max = (wallets.length - 1 - drag.from) * drag.step
     setDrag({ ...drag, moved: true, dy: Math.max(min, Math.min(max, dy)) })
@@ -1030,8 +1025,8 @@ function ManageWallets({ wallets, reorder, remove }: { wallets: WalletEntry[]; r
   }
 
   return <ul className="wallet-list wallet-list--manage" ref={list}>
-    {wallets.map((item, index) => <li key={item.id} className={`manage-row${drag?.moved && drag.id === item.id ? ' is-dragging' : ''}${drag?.moved ? ' is-sorting' : ''}`}
-      style={drag?.moved ? { transform: drag.id === item.id ? `translateY(${drag.dy}px) scale(1.02)` : `translateY(${shift(index)}px)` } : undefined} data-morph={item.id}>
+    {wallets.map((item, index) => <li key={item.id} className={`manage-row${drag?.id === item.id ? ' is-dragging' : ''}${drag ? ' is-sorting' : ''}`}
+      style={drag ? { transform: drag.id === item.id ? `translateY(${drag.dy}px) scale(1.02)` : `translateY(${shift(index)}px)` } : undefined} data-morph={item.id}>
       <button type="button" className="grip" aria-label={t('Drag to reorder {symbol}. Arrow keys move it.', { symbol: item.name })} onKeyDown={(event) => {
         if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); commit(index, index + (event.key === 'ArrowUp' ? -1 : 1)) }
       }} onPointerDown={(event) => startDrag(event, item.id)} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag}><GripVertical size={18} /></button>

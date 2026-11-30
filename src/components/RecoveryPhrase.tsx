@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Check, Copy, Eye, EyeOff, ShieldAlert } from 'lucide-react'
-import { Dialog, ErrorSlot, Notice, PasswordInput } from './Dialog'
+import { Dialog, ErrorSlot, Notice, PasswordInput, closeAnimated } from './Dialog'
 import type { Session } from '../vault'
 import { walletIds } from '../storage'
 import { t } from '../i18n'
@@ -73,13 +73,13 @@ export function RecoveryPhrase({ session, close }: { session: Session; close: ()
         <li>{t('Never share it or type it into a website. Still Wallet will never ask for it.')}</li>
         <li>{t('Write it on paper and keep it somewhere private.')}</li>
       </ul>
-      <div className="two-actions"><button className="button primary" onClick={close} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { setError(''); setStep('verify') }}>{t('Continue')}</button></div>
+      <div className="two-actions"><button className="button primary" onClick={() => closeAnimated(close)} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { setError(''); setStep('verify') }}>{t('Continue')}</button></div>
     </div>}
     {step === 'verify' && <form className="form" autoComplete="off" onSubmit={verify}>
       <p className="dialog-intro">{t('Enter your wallet password to show your recovery phrase.')}</p>
       <label className={error ? 'field field--wrong' : 'field'}>{t('Wallet pass⁠word')}<PasswordInput value={password} onChange={(event) => setPassword(event.target.value)} required maxLength={256} autoFocus /></label>
       <ErrorSlot error={error} attempt={tries} />
-      <div className="two-actions"><button className="button primary" type="button" onClick={close} disabled={busy}>{t('Cancel')}</button><button className="button secondary" type="submit" disabled={busy || !password}><span key={String(busy)} className="label-swap">{busy ? t('Checking…') : t('Show phrase')}</span></button></div>
+      <div className="two-actions"><button className="button primary" type="button" onClick={() => closeAnimated(close)} disabled={busy}>{t('Cancel')}</button><button className="button secondary" type="submit" disabled={busy || !password}><span key={String(busy)} className="label-swap">{busy ? t('Checking…') : t('Show phrase')}</span></button></div>
     </form>}
     {step === 'show' && <div className="form">
       <p className="dialog-intro">{session.slot >= 100 ? t('Write down these words in order. This phrase restores this wallet.')
@@ -95,7 +95,7 @@ export function RecoveryPhrase({ session, close }: { session: Session; close: ()
         <button className="button secondary" onClick={() => void copy()}><span key={String(!!copied)} className="label-swap">{copied ? <Check size={17} /> : <Copy size={17} />}{copied ? t('Copied') : t('Copy')}</span></button>
       </div>
       <ErrorSlot error={copied === false ? t('Copy isn’t allowed here. Write the words down instead.') : ''} />
-      <button className="button primary wide" onClick={close}>{t('Done')}</button>
+      <button className="button primary wide" onClick={() => closeAnimated(close)}>{t('Done')}</button>
     </div>}
   </Dialog>
 }

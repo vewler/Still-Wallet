@@ -37,6 +37,30 @@ function unlockPage() {
   document.documentElement.style.overflow = ''
   themeColor()?.setAttribute('content', pageTheme)
 }
+// Step swaps inside a sheet run at the sheet's own speed (--step: .2s desktop, .26s phone).
+const stepTime = (dialog: HTMLElement) => parseFloat(getComputedStyle(dialog).getPropertyValue('--step')) * 1000 || 260
+
+// Unmount right when the close animation is done. Waits for the animation itself: a busy main thread
+// (e.g. the wallet opening behind) can start it late, and a fixed timer would cut it off halfway.
+function afterClose(dialog: HTMLElement, close: () => void) {
+  let done = false
+  const finish = () => { if (!done) { done = true; close() } }
+  const animations = dialog.getAnimations()
+  if (!animations.length) { finish(); return }
+  void Promise.all(animations.map((animation) => animation.finished)).then(finish, finish)
+  window.setTimeout(finish, 1000)
+}
+
+/** Close the top sheet with the same animation as its X. For Cancel/Done buttons inside a sheet. */
+export function closeAnimated(close: () => void) {
+  const sheets = document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+  const top = sheets[sheets.length - 1]
+  if (!top) { close(); return }
+  if (top.classList.contains('dialog--closing')) return
+  top.classList.add('dialog--closing')
+  afterClose(top, close)
+}
+
 const themeColor = () => document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
 const pageTheme = themeColor()?.content ?? '#09090b'
 
@@ -85,7 +109,7 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       const dx = from.left - to.left - (parentFrom && parentTo ? parentFrom.left - parentTo.left : 0)
       const dy = from.top - to.top - (parentFrom && parentTo ? parentFrom.top - parentTo.top : 0)
       if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
-      animations.push(element.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 340, easing: 'cubic-bezier(.2, .8, .2, 1)' }))
+      animations.push(element.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: stepTime(ref.current!), easing: 'cubic-bezier(.2, .8, .2, 1)' }))
     }
     return () => animations.forEach((animation) => animation.cancel())
   }, [paneKey])
@@ -96,7 +120,19 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     // showModal() focuses the X and shows a focus ring, focus the sheet instead.
     if (document.activeElement?.closest('.dialog-head')) dialog.focus({ preventScroll: true })
     lockPage()
-    return () => { dialog.close(); unlockPage() }
+    // The inside rides with the box: entry animations in the content finish at once, only the box and the dim animate open.
+    const opened = performance.now()
+    let frame = 0
+    const settle = () => {
+      for (const animation of dialog.getAnimations({ subtree: true })) {
+        if ((animation.effect as KeyframeEffect | null)?.target === dialog || animation instanceof CSSTransition) continue
+        if (animation.effect?.getComputedTiming().iterations === Infinity) continue
+        animation.finish()
+      }
+      if (performance.now() - opened < 300) frame = requestAnimationFrame(settle)
+    }
+    settle()
+    return () => { cancelAnimationFrame(frame); dialog.close(); unlockPage() }
   }, [])
 
   // Phones: leave the keyboard to the browser. Scrolling to the field ourselves made the sheet overshoot.
@@ -104,11 +140,12 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
   // Animated close for X, Esc and backdrop (slide on phones, fade on desktop).
   const closing = useRef(false)
   function dismiss() {
-    if (busy || closing.current) return
+    const dialog = ref.current!
+    if (busy || closing.current || dialog.classList.contains('dialog--closing')) return
     closing.current = true
-    ref.current!.classList.add('dialog--closing')
+    dialog.classList.add('dialog--closing')
     // Unmount once the sheet and backdrop are done.
-    window.setTimeout(close, 280)
+    afterClose(dialog, close)
   }
 
   // Phones: drag the handle/header down to close. Snaps back on a short pull, closes on a long pull or a flick.
@@ -166,7 +203,7 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     if (closes) {
       // Keep the finger's speed: the faster the flick, the quicker it leaves.
       const left = height - state.dy
-      const time = Math.round(Math.max(160, Math.min(320, left / Math.max(state.v, 1.2))))
+      const time = Math.round(Math.max(160, Math.min(240, left / Math.max(state.v, 1.2))))
       dialog.style.transition = `transform ${time}ms cubic-bezier(.3, .7, .4, 1)`
       dialog.style.transform = 'translateY(100%)'
       dialog.classList.add('dialog--leaving')
