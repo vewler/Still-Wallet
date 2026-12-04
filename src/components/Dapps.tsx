@@ -52,7 +52,9 @@ export function useDapps(enabled: boolean, paused = false) {
 }
 
 /** Settings > Connected apps: connect with a link or QR code, see and end sessions. */
-export function ConnectedApps({ close, offline, address = '', initialLink = '' }: { close: () => void; offline: boolean; address?: string; initialLink?: string }) {
+export function ConnectedApps({ close, offline: paused, tor = false, address = '', initialLink = '' }: { close: () => void; offline: boolean; tor?: boolean; address?: string; initialLink?: string }) {
+  // Tor has no path for the WalletConnect relay, so apps pause like with requests off.
+  const offline = paused || tor
   const sessions = useSyncExternalStore(subscribe, currentSessions)
   const [link, setLink] = useState(initialLink)
   const [error, setError] = useState('')
@@ -124,7 +126,7 @@ export function ConnectedApps({ close, offline, address = '', initialLink = '' }
 
   if (offline) return <Dialog title={t('Connected apps')} close={close}>
     <div className="form"><span className="empty-icon"><Unplug size={24} /></span>
-      <p className="dialog-intro dialog-intro--center">{t('Network requests are paused. Turn them back on in Settings to connect apps.')}</p>
+      <p className="dialog-intro dialog-intro--center">{tor && !paused ? t('Connected apps are paused while Tor is on. Turn Tor off in Settings to connect apps.') : t('Network requests are paused. Turn them back on in Settings to connect apps.')}</p>
       <button className="button primary wide" onClick={() => closeAnimated(close)}>{t('Done')}</button>
     </div>
   </Dialog>

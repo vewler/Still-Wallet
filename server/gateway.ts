@@ -37,6 +37,7 @@ const aptosPost = new Set(['/transactions', '/transactions/simulate'])
 const backups: Partial<Record<string, string[]>> = {
   solana: ['https://api.mainnet-beta.solana.com'],
   ethereum: ['https://eth.drpc.org'],
+  hyperevm: ['https://hyperliquid.drpc.org'],
 }
 const hex = /^[a-f\d]+$/i
 const bitcoinGet = /^\/(?:block-height\/0|blocks\/tip\/height|fee-estimates|v1\/fees\/recommended|address\/[A-Za-z\d]{25,90}(?:\/utxo)?|tx\/[a-f\d]{64}\/(?:hex|status))$/
@@ -307,7 +308,8 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
     if (!match || !Object.hasOwn(networks, match[1])) return fail(404)
     const isRest = restChains.has(networks[match[1] as NetworkId].chain)
     if (match[3] && !isRest) return fail(404)
-    if (active >= 32) return fail(429)
+    // One wallet refresh sends a few hundred calls that usually land on the same isolate.
+    if (active >= 256) return fail(429)
 
     active++
     const controller = new AbortController()
@@ -398,13 +400,17 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
         response.statusCode = reply.status
         return void response.end(reply.body)
       }
-      // Busy public providers drop some calls from shared Cloudflare IPs at random, so retry quickly before the backup.
-      const attempts = spares.length ? [endpoint, endpoint, endpoint, ...spares] : [endpoint]
+      // Busy public providers drop or rate limit some calls from shared Cloudflare IPs at random, so retry before the backup.
+      const attempts = [endpoint, endpoint, endpoint, ...spares]
       let upstream: Response | undefined
       for (const [index, url] of attempts.entries()) {
         const last = index === attempts.length - 1
+        const limited = upstream?.status === 429
         if (upstream) await upstream.body?.cancel()
         upstream = undefined
+        // Keyless providers (TON, Cardano) allow about one call a second per IP, give them a moment.
+        if (limited && url === endpoint) await new Promise((done) => setTimeout(done, 600 * index))
+        if (controller.signal.aborted) throw new GatewayError(504)
         try {
           upstream = await fetchUpstream(url, {
             method, body: isRest ? upstreamBody : body, redirect: 'error',

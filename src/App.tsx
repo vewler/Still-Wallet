@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Pencil, Plus, ScanFace, Settings, ShieldAlert, SlidersHorizontal, Trash2, WifiOff, X } from 'lucide-react'
 import { Brand } from './components/Icons'
 import { passwordRules } from './passwords'
@@ -17,7 +17,7 @@ import { Landing, discord } from './components/Landing'
 import { credits, dataSources, supporters, team } from './credits'
 import { ManageCoins } from './components/Manage'
 import { ImportToken } from './components/ImportToken'
-import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy } from './components/Privacy'
+import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy, TermsPage } from './components/Privacy'
 import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, closeAnimated } from './components/Dialog'
 import { useWallet } from './useWallet'
 import { PullRefresh } from './components/PullRefresh'
@@ -28,6 +28,7 @@ import { Access } from './components/Access'
 import { RecoveryPhrase } from './components/RecoveryPhrase'
 import { AssetDetails, Receive, Scramble, Send, Swap } from './components/Transfer'
 import { t, useLanguage } from './i18n'
+import { setTor, subscribeTor, torOn } from './tor'
 
 const navigation = [
   { id: 'overview', label: 'Home', icon: House },
@@ -70,7 +71,7 @@ function holdPlace(place: Place, main: HTMLElement | null) {
   for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) addEventListener(type, stop, { passive: true })
 }
 
-type Route = typeof navigation[number]['id'] | 'home' | 'landing' | 'about' | 'privacy' | 'credits' | 'faq' | 'notfound'
+type Route = typeof navigation[number]['id'] | 'home' | 'landing' | 'about' | 'privacy' | 'terms' | 'credits' | 'faq' | 'notfound'
 const sheetKeys = new WeakMap<object, number>()
 let sheetCount = 0
 const sheetKey = (modal: object) => { if (!sheetKeys.has(modal)) sheetKeys.set(modal, ++sheetCount); return sheetKeys.get(modal)! }
@@ -87,12 +88,12 @@ type Modal =
 
 
 // Clean paths (/activity). Old #links get rewritten on load. / is always the landing page, the wallet lives at /wallet.
-const pages = ['about', 'privacy', 'credits', 'faq']
+const pages = ['about', 'privacy', 'terms', 'credits', 'faq']
 const isRoute = (name: string) => pages.includes(name) || navigation.some(({ id }) => id === name)
 const pathOf = (name: string) => name === '' ? '/' : name === 'overview' ? '/wallet' : `/${name}`
 function currentRoute(): Route {
   const name = location.pathname.slice(1).replace(/\/+$/, '')
-  if (name === 'about' || name === 'privacy' || name === 'credits' || name === 'faq') return name
+  if (name === 'about' || name === 'privacy' || name === 'terms' || name === 'credits' || name === 'faq') return name
   if (name === '' || name === 'index.html') return 'landing'
   if (name === 'wallet') return 'home'
   return navigation.find(({ id }) => id === name && id !== 'overview')?.id ?? 'notfound'
@@ -103,6 +104,7 @@ const pageMeta: Partial<Record<Route, { title: string; description: string; path
   landing: { ...homeMeta, path: '/' },
   about: { ...homeMeta, path: '/' },
   privacy: { title: 'Still Wallet', description: 'Still Wallet has no sign-up, analytics or trackers. Your wallet data stays on your device.', path: '/privacy' },
+  terms: { title: 'Still Wallet', description: 'The terms for using Still Wallet, a self-custody crypto wallet.', path: '/terms' },
   credits: { title: 'Still Wallet', description: 'The people and open-source projects behind Still Wallet.', path: '/credits' },
   faq: { title: 'Still Wallet', description: 'Answers to common questions about Still Wallet, a self-custody crypto wallet.', path: '/faq' },
 }
@@ -184,7 +186,9 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(''), 4200)
   }, [])
   const wallet = useWallet(close, notify)
-  const dapps = useDapps(wallet.mode === 'wallet' && !wallet.preferences.offline, wallet.preferences.offline)
+  // WalletConnect needs a WebSocket, which has no Tor path, so connected apps pause while Tor is on.
+  const tor = useSyncExternalStore(subscribeTor, torOn)
+  const dapps = useDapps(wallet.mode === 'wallet' && !wallet.preferences.offline && !tor, wallet.preferences.offline || tor)
   // A pull-to-refresh only grays the Refresh button (the pull arrow spins). Cleared a bit after loading so the fade back matches.
   const [pulled, setPulled] = useState(false)
   useEffect(() => {
@@ -244,7 +248,7 @@ export default function App() {
     }
   }, [close, notify])
 
-  // Back from Privacy/Credits/FAQ restores the scroll position.
+  // Back from Privacy/Terms/Credits/FAQ restores the scroll position.
   const scrolls = useRef(new Map<string, Place>())
   // / and #about share one saved position.
   const scrollKey = (value: Route) => value === 'about' || value === 'landing' ? 'landing' : value
@@ -254,7 +258,7 @@ export default function App() {
     const from = shownRoute.current
     shownRoute.current = route
     const saved = scrolls.current.get(scrollKey(route))
-    if ((from === 'privacy' || from === 'credits' || from === 'faq') && saved !== undefined) {
+    if ((from === 'privacy' || from === 'terms' || from === 'credits' || from === 'faq') && saved !== undefined) {
       holdPlace(saved, content.current)
       const settings = document.querySelector('.settings-page')
       if (settings) staggerSettings(settings, true)
@@ -366,7 +370,7 @@ export default function App() {
 
   return <div className="shell">
     <a href="#main-content" className="skip-link" onClick={(event) => { event.preventDefault(); content.current?.focus() }}>{t('Skip to content')}</a>
-    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className="app">
+    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className="app">
       <aside className="sidebar">
         <a href="#overview" className="sidebar-brand" aria-label={t('Still home')}><Brand /></a>
         <nav className="side-nav" aria-label={t('Wallet sections')}>
@@ -401,7 +405,7 @@ export default function App() {
         {page === 'activity' && <ActivityPage mode={mode} items={wallet.items} hidden={preferences.hide} canRefresh={mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => void wallet.refresh('activity')} />}
         {page === 'networks' && <NetworksPage preferences={preferences} layout={wallet.layout} edit={(network) => setModal({ type: 'rpc', network: network.id })} />}
         {page === 'charts' && <ChartsPage preferences={preferences} />}
-        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lock} protect={() => preferences.protect ? wallet.update({ protect: false }) && notify('Account protection off') : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length}
+        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lock} protect={() => preferences.protect ? wallet.update({ protect: false }) && notify('Account protection off') : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) { wallet.reconnect(); notify(torOn() ? 'Tor on' : 'Tor off') } else notify('This browser could not save your preferences.') }}
           passkey={mode === 'wallet' && passkeyDevice() ? passkey : undefined}
           togglePasskey={() => { if (passkey) { disablePasskey(); setPasskey(false); notify(t('Face ID unlock off')) } else setModal({ type: 'passkey' }) }}
           changePassword={() => setModal({ type: 'password' })} />}
@@ -456,9 +460,9 @@ export default function App() {
             <ul className="credits-list">
               {credits.map(([name, license, use]) => <li key={name}><span><strong>{name}</strong><small>{use}</small></span><em>{license}</em></li>)}
             </ul>
-            <p className="field-note">{t('Thanks to everyone who maintains these projects.')}</p>
             <p className="dialog-intro">{t('Data from')}</p>
             <ul className="credits-list">{dataSources.map(([name, kind, use]) => <li key={name}><span><strong>{name}</strong><small>{t(use)}</small></span><em>{t(kind)}</em></li>)}</ul>
+            <p className="field-note">{t('Thanks to everyone who maintains these projects.')}</p>
           </div>
         </Dialog>}
         {modal.type === 'leave' && <Dialog title={modal.to === 'discord' ? t('Open Discord?') : t('Leave the wallet?')} close={close}>
@@ -484,7 +488,7 @@ export default function App() {
         {modal.type === 'wallets' && session && <WalletSwitcher wallets={wallet.wallets} active={wallet.activeWallet ?? session.id} warm={wallet.warmWallets} close={close} select={(account) => { void wallet.switchWallet(account) }} add={() => { void wallet.addWallet() }} addPhrase={wallet.addPhraseWallet} rename={wallet.rename} setEmoji={wallet.setEmoji} reorder={wallet.orderWallets} remove={wallet.deleteWallet} />}
         {modal.type === 'phrase' && session && <RecoveryPhrase session={session} close={close} />}
         {modal.type === 'contacts' && session && <Contacts contacts={wallet.contacts} edit={wallet.editContact} networks={displayedNetworks} close={close} />}
-        {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} address={session.addresses.ethereum} initialLink={modal.link} />}
+        {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} tor={tor} address={session.addresses.ethereum} initialLink={modal.link} />}
         {modal.type === 'slippage' && <SlippageDialog current={preferences.slippage} close={close} save={(value) => { if (wallet.update({ slippage: value })) { closeSheet(); notify(value ? 'Custom slippage saved' : 'Custom slippage removed') } }} />}
         {modal.type === 'password' && session && <ChangePassword session={session} close={close} done={() => { closeSheet(); notify('Password changed') }} />}
         {modal.type === 'remove' && session && <RemoveWallet session={session} close={close} removed={() => { wallet.removed(); toLanding(); notify('Wallet deleted') }} />}

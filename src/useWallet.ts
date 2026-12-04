@@ -399,6 +399,18 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     return true
   }
 
+  /** Tor turned on or off: drop what's in flight and load again over the new route. */
+  function reconnect() {
+    if (moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
+    seen.current.clear()
+    resetRequests()
+    setBalances({})
+    setTokenBalances({})
+    if (currentPreferences.current.offline) return
+    void loadPrices(currentPreferences.current.currency)
+    if (active.current) void refresh('balances', true)
+  }
+
   async function refresh(kind: 'balances' | 'activity', quiet = false) {
     const wallet = active.current
     const prefs = currentPreferences.current
@@ -613,6 +625,6 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     emoji: wallets.find((entry) => entry.id === (switching ?? session?.id))?.emoji,
     activeWallet: switching ?? session?.id, warmWallets,
     mode: session ? 'wallet' as const : saved ? 'locked' as const : 'none' as const,
-    lock, start, preload, update, refresh, prepare, prepareSwap, prepareAnySwap, prepareDapp, withEndpoint, submit, removed, rename, setEmoji, switchWallet, addWallet, addPhraseWallet, orderWallets, deleteWallet,
+    lock, start, preload, update, reconnect, refresh, prepare, prepareSwap, prepareAnySwap, prepareDapp, withEndpoint, submit, removed, rename, setEmoji, switchWallet, addWallet, addPhraseWallet, orderWallets, deleteWallet,
   }
 }

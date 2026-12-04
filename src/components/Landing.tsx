@@ -1,11 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUp, CodeXml, Globe2, KeyRound, LockKeyhole, QrCode, RefreshCw, ShieldCheck, Shuffle, Timer, Wallet, WifiOff } from 'lucide-react'
+import { useEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, QrCode, RefreshCw, ShieldCheck, Shuffle } from 'lucide-react'
 import { Brand, Coin, TokenIcon } from './Icons'
 import { CrossFade, MorphLine } from './Charts'
 import { networks, type Chain } from '../networks'
 import { tokens } from '../tokens'
 import { smoothScrollTo } from '../scroll'
 import { readPreferences } from '../storage'
+import { copyText } from '../clipboard'
 import './landing.css'
 import { t } from '../i18n'
 
@@ -24,6 +25,9 @@ const worksWith = worksWithOrder.flatMap(([id, name]): WorksWithCoin[] => {
 })
 
 export const discord = 'https://discord.gg/ow2'
+const github = 'https://github.com/vewler/Still-Wallet'
+// Same steps as the README.
+const buildSteps = [`git clone ${github}`, 'cd Still-Wallet', 'npm ci', 'npm run dev']
 
 // Full reload on edit in dev. HMR can leave old animations running.
 import.meta.hot?.accept(() => location.reload())
@@ -34,51 +38,47 @@ type LandingProps = {
   openWallet: () => void
 }
 
-const features = [
-  { icon: KeyRound, title: 'Your keys, your device', text: 'Your recovery phrase is encrypted in your browser and never sent anywhere. Set up without an account or email.' },
-  { icon: Globe2, title: 'Every token on its own chain', text: 'BTC, ETH, SOL, BNB, XRP, XMR, HYPE, USDC, USDT and LINK on their native networks, with balances in your own currency.' },
-  { icon: Wallet, title: 'Many wallets', text: 'Keep several wallets side by side, each with its own name and emoji, and switch in a tap.' },
-  { icon: Timer, title: 'Locks when you leave', text: 'Auto-lock from instant to 30 minutes, plus optional protection that erases the wallet after too many wrong passwords.' },
-  { icon: WifiOff, title: 'Quiet by default', text: 'Hide balances, pause network requests and choose your own RPC for every network.' },
-  { icon: RefreshCw, title: 'Installs like an app', text: 'Works on phone and PC, and keeps working offline once it has loaded.' },
+const does = [
+  'Send, receive and swap on {count} networks, all mainnet.',
+  'Many wallets, each with its own name and emoji.',
+  'Locks itself when you leave, from instant to 30 minutes.',
+  'Your own RPC for any network.',
+  'Connects to apps through WalletConnect.',
+  'Installs like an app and keeps working offline.',
 ]
 
-const security = [
-  ['AES-256-GCM', 'Vault encryption'],
-  ['600k', 'PBKDF2 rounds on your password'],
-  ['0', 'Trackers or analytics'],
-  ['MIT', 'Open-source license'],
+const doesnt = [
+  'No account, no email, no sign up.',
+  'No analytics, ads or trackers.',
+  'No buy with card, because that needs KYC.',
+  'No independent audit yet, so start small.',
 ]
 
+// Label, value. Values with real words get translated, the rest read the same everywhere.
+const spec: [label: string, value: string, words?: boolean][] = [
+  ['Vault encryption', 'AES-256-GCM'],
+  ['PBKDF2 rounds on your password', '600,000'],
+  ['Where your phrase is kept', 'This device only', true],
+  ['Trackers or analytics', '0'],
+  ['Open-source license', 'MIT'],
+  ['Independent audit', 'Coming', true],
+]
 
 export function Landing({ mode, mainRef, openWallet }: LandingProps) {
-  const action = mode === 'none' ? t('Get started') : mode === 'locked' ? t('Unlock wallet') : t('Open wallet')
+  const action = mode === 'none' ? t('Create a wallet') : mode === 'locked' ? t('Unlock wallet') : t('Open wallet')
   const root = useRef<HTMLDivElement>(null)
-  const points = useRef<HTMLUListElement>(null)
-
-  // Hero points: when they wrap 2 + 1, shrink the list to the top row so the last one centers under it.
-  useEffect(() => {
-    const list = points.current
-    if (!list) return
-    const fit = () => {
-      list.classList.remove('is-wrapped')
-      list.style.removeProperty('--row')
-      const items = [...list.children] as HTMLElement[]
-      const top = items.filter((item) => item.offsetTop === items[0].offsetTop)
-      if (top.length === items.length) return
-      const last = top[top.length - 1]
-      list.style.setProperty('--row', `${Math.ceil(last.offsetLeft + last.offsetWidth - top[0].offsetLeft) + 1}px`)
-      list.classList.add('is-wrapped')
-    }
-    fit()
-    document.fonts?.ready.then(fit)
-    if (!('ResizeObserver' in window)) return
-    const observer = new ResizeObserver(fit)
-    observer.observe(list.parentElement ?? list)
-    return () => observer.disconnect()
-  }, [])
   const [scrolled, setScrolled] = useState(false)
   const [active, setActive] = useState('')
+  const [copied, setCopied] = useState('')
+  const copiedTimer = useRef(0)
+  const copyStep = (step: string) => {
+    void copyText(step).then(() => {
+      setCopied(step)
+      window.clearTimeout(copiedTimer.current)
+      copiedTimer.current = window.setTimeout(() => setCopied(''), 1600)
+    }, () => {})
+  }
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), [])
   // Keep the clicked nav item active while scrolling past other sections.
   const navTarget = useRef<string | null>(null)
   const scrollToSection = (id: string) => (event: { preventDefault: () => void }) => {
@@ -140,42 +140,6 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     return () => observer.disconnect()
   }, [])
 
-  // Box cells: round the hover outline where the cell meets the box's corners.
-  const fitOutline = (cell: HTMLElement) => {
-    const box = cell.parentElement
-    if (!box) return
-    const style = getComputedStyle(box)
-    const radius = parseFloat(style.borderTopLeftRadius) || 0
-    if (!radius) return
-    const edge = parseFloat(style.borderTopWidth) || 0
-    const outer = box.getBoundingClientRect()
-    const own = cell.getBoundingClientRect()
-    const near = (a: number, b: number) => Math.abs(a - b) < 2
-    const atLeft = near(own.left, outer.left + edge), atTop = near(own.top, outer.top + edge), atRight = near(own.right, outer.right - edge), atBottom = near(own.bottom, outer.bottom - edge)
-    // At the box corners the outline lies on the box border itself.
-    const r = `${radius}px`
-    cell.style.setProperty('--hr', [atTop && atLeft, atTop && atRight, atBottom && atRight, atBottom && atLeft].map((on) => on ? r : '0').join(' '))
-  }
-
-  // Boxes: mark cells on the right and bottom edges so they skip the divider there.
-  useLayoutEffect(() => {
-    const boxes = [...root.current?.querySelectorAll<HTMLElement>('.feature-grid, .security-stats, .steps, .open-source-grid') ?? []]
-    const mark = () => boxes.forEach((box) => {
-      const cells = [...box.children] as HTMLElement[]
-      const right = Math.max(...cells.map((cell) => cell.offsetLeft + cell.offsetWidth))
-      const bottom = Math.max(...cells.map((cell) => cell.offsetTop + cell.offsetHeight))
-      cells.forEach((cell) => {
-        cell.classList.toggle('is-right', cell.offsetLeft + cell.offsetWidth >= right - 1)
-        cell.classList.toggle('is-bottom', cell.offsetTop + cell.offsetHeight >= bottom - 1)
-      })
-    })
-    mark()
-    if (!('ResizeObserver' in window)) return
-    const observer = new ResizeObserver(mark)
-    boxes.forEach((box) => observer.observe(box))
-    return () => observer.disconnect()
-  }, [])
-
   // Track hover manually while the page scrolls under a still mouse (:hover only updates after scrolling stops).
   useEffect(() => {
     if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return
@@ -184,10 +148,9 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     const check = () => {
       frame = 0
       const point = x < 0 ? null : document.elementFromPoint(x, y)
-      const target = point && !point.closest('.github-badge') ? point.closest('.hover-card') : null
+      const target = point?.closest('.hover-card') ?? null
       if (target === current) return
       current?.classList.remove('is-hover')
-      if (target instanceof HTMLElement) fitOutline(target)
       target?.classList.add('is-hover')
       current = target
     }
@@ -223,7 +186,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     return () => { cancelAnimationFrame(frame); removeEventListener('scroll', onScroll); removeEventListener('resize', onScroll) }
   }, [])
 
-  // Reveal sections on scroll, every time.
+  // Market row fades in when it scrolls into view, every time.
   useEffect(() => {
     const items = root.current?.querySelectorAll<HTMLElement>('.reveal') ?? []
     if (!('IntersectionObserver' in window)) { items.forEach((item) => item.classList.add('is-visible')); return }
@@ -251,25 +214,19 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
 
     <main id="main-content" ref={mainRef} tabIndex={-1} className="landing-main">
       <section className="landing-hero" aria-labelledby="landing-title">
-        <div className="hero-glow" aria-hidden="true" />
         <div className="landing-container landing-hero-inner">
           <div className="landing-copy">
-            <h1 id="landing-title">{t('Crypto')}<br /><span className="gradient-text">{t('kept still.')}</span></h1>
-            <p>{t('A calm, privacy-first wallet for Bitcoin, Ethereum, Solana and more. Your recovery phrase never leaves your device.')}</p>
+            <h1 id="landing-title">{t('Crypto')}<br />{t('kept still.')}</h1>
+            <p>{t('A privacy first wallet for Bitcoin, Ethereum, Solana and more. Your keys stay on your device and there is no account to make.')}</p>
             <div className="landing-actions">
               <button className="button primary landing-button landing-button--big" type="button" onClick={openWallet}>{action}<ArrowRight size={19} /></button>
             </div>
-            <ul className="hero-points" ref={points}>
-              <li><ShieldCheck size={16} /> {t('No account or email')}</li>
-              <li><LockKeyhole size={16} /> {t('Encrypted on device')}</li>
-              <li><Globe2 size={16} /> {t('Open source')}</li>
-            </ul>
           </div>
           <PhoneMockup />
         </div>
       </section>
 
-      <section className="landing-chains reveal" aria-label={t('Supported networks')}>
+      <section className="landing-chains" aria-label={t('Supported networks')}>
         <div className="landing-container chains-inner">
           <span>{t('Works with')}</span>
           <div className="chain-logos">
@@ -279,79 +236,58 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
         <p className="chains-more">{t('and more')}</p>
       </section>
 
-      <section id="features" tabIndex={-1} className="landing-section landing-container" aria-labelledby="features-title">
-        <div className="section-head reveal">
-          <h2 id="features-title">{t('Small on purpose.')}<br /><span className="muted-text">{t('Eight chains, one phrase.')}</span></h2>
-          <span className="eyebrow">{t('Features')}</span>
+      <section id="features" tabIndex={-1} className="landing-section landing-container does" aria-label={t('Features')}>
+        <div>
+          <h2>{t('What it does')}</h2>
+          <ul className="plain-list">
+            {does.map((text) => <li key={text}>{t(text, { count: Object.keys(networks).length })}</li>)}
+          </ul>
         </div>
-        <div className="feature-grid">
-          {features.map(({ icon: Icon, title, text }, index) => <article key={title} className="feature-card hover-card reveal" style={{ '--d': `${(index % 3) * 70}ms` } as CSSProperties}>
-            <span className="feature-icon"><Icon size={22} /></span>
-            <h3>{t(title)}</h3>
-            <p>{t(text)}</p>
-          </article>)}
+        <div>
+          <h2>{t('What it doesn’t do')}</h2>
+          <ul className="plain-list">
+            {doesnt.map((text) => <li key={text}>{t(text)}</li>)}
+          </ul>
         </div>
       </section>
 
       <section id="security-section" tabIndex={-1} className="landing-security" aria-labelledby="security-title">
         <div className="landing-container security-inner">
-          <div className="reveal">
-            <h2 id="security-title">{t('Your phrase stays encrypted.')}</h2>
-            <span className="eyebrow">{t('Security')}</span>
-            <p>{t('Still encrypts your recovery phrase with your password right in the browser. Nobody at ow2 can see it, reset it or move your funds. Still hasn’t had an independent audit yet, so start small on mainnet.')}</p>
+          <div>
+            <h2 id="security-title">{t('How your keys are kept')}</h2>
+            <p>{t('Still encrypts your recovery phrase with your password right in the browser. Nobody at ow2 can see it, reset it or move your funds. Write the phrase down when you set up, because it is the only way back in.')}</p>
           </div>
-          <dl className="security-stats">
-            {security.map(([value, label], index) => <div key={label} className="hover-card reveal" style={{ '--d': `${index * 70}ms` } as CSSProperties}><dt>{t(label)}</dt><dd>{value}</dd></div>)}
+          <dl className="spec">
+            {spec.map(([label, value, words]) => <div key={label}><dt>{t(label)}</dt><dd>{words ? t(value) : value}</dd></div>)}
           </dl>
         </div>
-      </section>
-
-      <section className="landing-section landing-container" aria-labelledby="steps-title">
-        <div className="section-head reveal">
-          <h2 id="steps-title">{t('Set up in a minute.')}</h2>
-          <span className="eyebrow">{t('Get going')}</span>
-        </div>
-        <ol className="steps">
-          {[['Create or import', 'Make a new recovery phrase or bring your own.'], ['Back it up', 'Write the words down. They’re the only way back in.'], ['Send and receive', 'Pick a network, scan a QR code and you’re done.']].map(([title, text], index) => <li key={title} className="hover-card reveal" style={{ '--d': `${index * 80}ms` } as CSSProperties}>
-            <span className="step-number">{index + 1}</span><h3>{t(title)}</h3><p>{t(text)}</p>
-          </li>)}
-        </ol>
       </section>
 
       <MarketSection action={mode === 'none' ? t('Watch it in Still') : action} openWallet={openWallet} />
 
       <section className="landing-section landing-container open-source" aria-labelledby="open-source-title">
-        <div className="section-head reveal">
-          <h2 id="open-source-title">{t('Open source.')}<br /><span className="muted-text">{t('Nothing hidden.')}</span></h2>
-          <span className="eyebrow">{t('Open source')}</span>
+        <div>
+          <h2 id="open-source-title">{t('Read every line')}</h2>
+          <p>{t('Still is MIT licensed and the full source is public on GitHub. Check how it works, build it yourself or help make it better.')}</p>
+          <p>{t('Offline ways to use Still are on the way, so you can keep your keys even further from the internet.')}</p>
+          <a className="landing-community" href={github} target="_blank" rel="noreferrer">
+            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+            vewler/Still-Wallet <ArrowRight size={18} />
+          </a>
         </div>
-        <div className="open-source-grid">
-          <article className="feature-card hover-card reveal">
-            <span className="feature-icon"><CodeXml size={22} /></span>
-            <h3>{t('Read every line')}</h3>
-            <p>{t('Still is MIT licensed and the full source is public on GitHub. Check how it works, build it yourself or help make it better.')}</p>
-            <a className="github-badge" href="https://github.com/vewler/Still-Wallet" target="_blank" rel="noreferrer">
-              <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
-              <span>vewler/Still-Wallet</span>
-              <b>MIT</b>
-            </a>
-          </article>
-          <article className="feature-card hover-card reveal" style={{ '--d': '70ms' } as CSSProperties}>
-            <span className="feature-icon"><WifiOff size={22} /></span>
-            <h3>{t('Offline alternatives')} <span className="soon-tag">{t('Coming soon')}</span></h3>
-            <p>{t('Offline ways to use Still are on the way, so you can keep your keys even further from the internet.')}</p>
-          </article>
-        </div>
+        <ol className="build-steps">
+          {buildSteps.map((step) => <li key={step}>
+            <div>
+              <button type="button" aria-label={copied === step ? t('Copied') : t('Copy')} onClick={() => copyStep(step)}>
+                <span key={String(copied === step)} className="label-swap label-fade">{copied === step ? <Check size={16} /> : <Copy size={16} />}</span>
+              </button>
+              <code className="mono">{step}</code>
+            </div>
+          </li>)}
+        </ol>
       </section>
 
-      <section className="landing-cta reveal" aria-labelledby="cta-title">
-        <div className="landing-container cta-inner">
-          <h2 id="cta-title">{t('Ready to hold your own keys?')}</h2>
-          <button className="button primary landing-button landing-button--big" type="button" onClick={openWallet}>{action}<ArrowRight size={19} /></button>
-        </div>
-      </section>
-
-      <section id="about" className="landing-about landing-container reveal" aria-labelledby="about-title" tabIndex={-1}>
+      <section id="about" className="landing-about landing-container" aria-labelledby="about-title" tabIndex={-1}>
         <h2 id="about-title">{t('About Still')}</h2>
         <div>
           <p>{t('ow2 created Still as an open-source wallet for people who want to hold their own keys and choose how they connect to a network.')}</p>
@@ -364,7 +300,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
 
     <footer className="landing-footer landing-container">
       <span><strong>Still</strong> <small className="landing-build">{t('build')} {import.meta.env.VITE_BUILD}</small></span>
-      <span className="landing-footer-links"><a href="#faq">{t('FAQ')}</a><a href="#credits">{t('Credits')}</a><a href="#privacy">{t('Privacy Policy')}</a><a href="/LICENSE.txt" target="_blank" rel="noreferrer">{t('MIT License')}</a></span>
+      <span className="landing-footer-links"><a href="#faq">{t('FAQ')}</a><a href="#credits">{t('Credits')}</a><a href="#privacy">{t('Privacy Policy')}</a><a href="#terms">{t('Terms of Service')}</a><a href="/LICENSE.txt" target="_blank" rel="noreferrer">{t('MIT License')}</a></span>
     </footer>
   </div>
 }
@@ -432,8 +368,21 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
     // Paused network requests cover the landing page too.
     if (readPreferences().offline) return
     const controller = new AbortController()
-    fetch('/api/market/sparklines?currency=usd', { signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer' })
-      .then((response) => response.ok ? response.json() as Promise<MarketEntry[]> : Promise.reject(new Error('Market data unavailable')))
+    // A busy price provider fails the odd call, try twice more before showing the message.
+    const load = async (): Promise<MarketEntry[]> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const response = await fetch('/api/market/sparklines?currency=usd', { signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer' })
+          if (response.ok) return await response.json() as MarketEntry[]
+          await response.body?.cancel()
+          throw new Error('Market data unavailable')
+        } catch (problem) {
+          if (controller.signal.aborted || attempt >= 2) throw problem
+          await new Promise((done) => setTimeout(done, attempt ? 6000 : 2500))
+        }
+      }
+    }
+    load()
       .then((data) => {
         if (!Array.isArray(data)) throw new Error('Market data unavailable')
         const week: MarketCoin[] = data.flatMap((entry) => {
@@ -498,12 +447,11 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
 
 
   return <section className="landing-section landing-container market" aria-labelledby="market-title">
-    <div className="section-head reveal">
-      <h2 id="market-title">{t('Watch the market.')}</h2>
-      <span className="eyebrow">{t('Live prices')}</span>
+    <div className="section-head">
+      <h2 id="market-title">{t('Watch the market')}</h2>
       <p className="market-intro">{t('Every token Still supports, with live prices, 24h moves and charts from a day to a year, right next to your balances.')}</p>
     </div>
-    <div className="market-bar reveal">
+    <div className="market-bar">
       <div className="market-tabs" role="group" aria-label={t('Sort tokens')} style={{ '--i': tab === 'top' ? 0 : 1 } as CSSProperties}>
         <span aria-hidden="true" />
         <button type="button" aria-pressed={tab === 'top'} onClick={() => switchTab('top')}>{t('Top tokens')}</button>
@@ -533,7 +481,7 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
           </article>
         })}
     </div></div>
-    <div className="market-cta-wrap reveal"><button className="button secondary landing-button market-cta" type="button" onClick={openWallet}>{action}<ArrowRight size={17} /></button></div>
+    <div className="market-cta-wrap"><button className="button secondary landing-button market-cta" type="button" onClick={openWallet}>{action}<ArrowRight size={17} /></button></div>
   </section>
 }
 

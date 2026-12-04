@@ -65,19 +65,25 @@ const batches = new Map<string, Promise<void>>()
 const toHistory = (points: number[]): History | 'error' => points.length > 1 ? { points, first: points[0], last: points[points.length - 1] } : 'error'
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// CoinGecko free tier allows a few calls/min per IP. Single-coin requests run one at a time ~6s apart and back off on 429.
-let queue: Promise<unknown> = Promise.resolve()
-function queued<T>(task: () => Promise<T>) {
-  const run = queue.then(task, task)
-  queue = run.then(() => sleep(6000), () => sleep(6000))
-  return run
+// The Still server caches CoinGecko and holds the API key, so charts load a few at a time and back off briefly on 429.
+const chartSlots = 3
+let chartsBusy = 0
+const chartsWaiting: (() => void)[] = []
+async function queued<T>(task: () => Promise<T>) {
+  if (chartsBusy >= chartSlots) await new Promise<void>((resolve) => chartsWaiting.push(resolve))
+  else chartsBusy++
+  try { return await task() } finally {
+    const next = chartsWaiting.shift()
+    if (next) next()
+    else chartsBusy--
+  }
 }
 async function withRetry<T>(task: () => Promise<T>) {
   for (let attempt = 0; ; attempt++) {
     try { return await task() } catch (problem) {
       const status = (problem as { status?: number }).status
       if (attempt >= 3 || (status !== undefined && status !== 429)) throw problem
-      await sleep(15_000 * 2 ** attempt)
+      await sleep(3_000 * 2 ** attempt)
     }
   }
 }

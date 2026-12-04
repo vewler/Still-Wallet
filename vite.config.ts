@@ -10,14 +10,16 @@ for (const [key, value] of Object.entries((JSON.parse(readFileSync(new URL('./wr
 
 // Backup for the full policy in public/_headers, which also covers the key and Monero workers (a meta tag doesn't).
 // connect-src stays open to https: and local http because custom RPCs can be any HTTPS host or the user's own local node.
+// data: is the Tor client's WASM (bundled as data URLs), the snowflake hosts are the bridges it reaches Tor through.
 const csp = [
   "default-src 'self'",
-  "script-src 'self'",
+  // WASM in the page itself is the Tor client (Settings > Privacy > Tor).
+  "script-src 'self' 'wasm-unsafe-eval'",
   "worker-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self'",
-  "connect-src 'self' https: wss://relay.walletconnect.org wss://relay.walletconnect.com http://localhost:* http://127.0.0.1:*",
+  "connect-src 'self' data: https: wss://relay.walletconnect.org wss://relay.walletconnect.com wss://snowflake.torproject.net wss://snowflake.bamsoftware.com http://localhost:* http://127.0.0.1:*",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -60,6 +62,15 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
       configurePreviewServer(server) { server.middlewares.use(createGateway()) },
     },
     {
+      // The Tor client's byte helpers (@hazae41/*) were written for bundlers that add Node's Buffer.
+      // Give just those files the browser Buffer package instead of a global.
+      name: 'still-tor-buffer',
+      transform(code, id) {
+        if (!id.includes('/node_modules/@hazae41/') || !/(?<![\w.$])Buffer\./.test(code)) return
+        return { code: `import { Buffer } from 'buffer';\n${code}`, map: null }
+      },
+    },
+    {
       name: 'still-production-csp',
       apply: 'build',
       transformIndexHtml: (html) => html.replace('<meta charset="UTF-8" />', `<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="${csp}" />`),
@@ -91,8 +102,8 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
         skipWaiting: true,
         clientsClaim: true,
         globPatterns: ['**/*.{js,css,html,png,svg,jpg,woff2,webmanifest,txt}'],
-        // The XMR wallet worker (3.7 MB) and WalletConnect load on demand, not on install. Share and touch icons are never shown in the app.
-        globIgnores: ['**/monero.worker-*.js', '**/wc-*.js', '**/apple-touch-icon*', 'icons/{apple-touch-icon,still-touch-180,icon-192,icon-512,maskable-512,share-512}.png'],
+        // The XMR wallet worker (3.7 MB), WalletConnect and the Tor client load on demand, not on install. Share and touch icons are never shown in the app.
+        globIgnores: ['**/monero.worker-*.js', '**/wc-*.js', '**/torEngine-*.js', '**/apple-touch-icon*', 'icons/{apple-touch-icon,still-touch-180,icon-192,icon-512,maskable-512,share-512}.png'],
         // Pages load fresh from the network so every open shows the latest build. Offline (or slow, 3s) falls back to the cached page.
         navigateFallback: null,
         directoryIndex: 'no-directory-index',

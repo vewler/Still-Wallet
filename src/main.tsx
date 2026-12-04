@@ -3,6 +3,10 @@ import '@fontsource-variable/inter/wght.css'
 import './styles.css'
 import App from './App'
 import { languageReady, t } from './i18n'
+import { installTor } from './tor'
+
+// Before anything can make a request: with Tor on, every request goes through it.
+installTor()
 
 // Touch = phone layout. Mouse/trackpad = desktop at 590px+, phone below that (switches live on resize).
 // ?view=phone or ?view=desktop forces one.

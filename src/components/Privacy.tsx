@@ -1,10 +1,10 @@
-import { useState, type Ref } from 'react'
+import { Fragment, useState, type Ref } from 'react'
 import { ArrowLeft, ChevronDown } from 'lucide-react'
 import { Slot } from './Dialog'
 import { Brand } from './Icons'
 import { credits, dataSources, supporters, team } from '../credits'
 import './landing.css'
-import { t, tx } from '../i18n'
+import { t, tx, useLanguage } from '../i18n'
 
 const updated = 'November 26, 2026'
 
@@ -62,6 +62,50 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
 
       <h2>Contact</h2>
       <p>Questions? DM <strong>@vewler</strong> on Discord.</p>
+    </main>
+  </div>
+}
+
+const termsUpdated = new Date('2026-12-03T12:00:00Z')
+
+const terms: [heading: string, body: string][] = [
+  ['What Still is', 'Still is a self-custody crypto wallet that runs in your browser, made by ow2 and developed by vewler. There is no sign-up and no account. Still never holds your coins, keys or recovery phrase, so we can’t move, freeze or recover your funds.'],
+  ['Still is still in testing', 'Still is still being tested and can have bugs. Don’t put a lot of money in it, only amounts you can afford to lose.'],
+  ['Your keys are your responsibility', 'You alone keep your recovery phrase and password safe. Anyone with your recovery phrase can take your funds, and if you lose it nobody can get your wallet back. Write it down on paper and keep it private.'],
+  ['Transactions are final', 'You check and sign every transaction yourself. Transactions on a blockchain can’t be reversed, so always check the address, network and amount before you send. You pay the network fee. Still adds no fee of its own.'],
+  ['Swaps', 'Swaps run through services we don’t run: NEAR Intents for swaps between coins and networks, and Uniswap for some swaps on the same network. Prices can move between the quote and the swap, and these services can be slow, fail or refuse a swap.'],
+  ['Mainnet only, no buying', 'Still only works with real coins on mainnet. It doesn’t sell crypto and has no buy with card. Still is not a bank, exchange or broker and doesn’t give financial advice.'],
+  ['Other services', 'Still connects to network providers, market data services and, if you use them, apps through WalletConnect. Their own terms apply. Prices and balances can be late or wrong, so don’t rely on them alone.'],
+  ['Privacy', 'Still is privacy first: no sign-up, no tracking, no analytics. The {link} explains what is stored and what is sent.'],
+  ['Using Still fairly', 'Don’t use Still to break the law, and don’t try to attack, overload or misuse the Still servers. You are responsible for following the laws and tax rules where you live.'],
+  ['No warranty', 'Still is open source under the MIT License and is provided “as is”, without warranty of any kind. It hasn’t had an independent security audit. As far as the law allows, ow2, vewler and contributors aren’t liable for lost funds, mistaken transfers, network fees, bugs, outages or other services.'],
+  ['Changes', 'Still can change or stop at any time. If these terms change, the new version will be posted here with a new date. Using Still after that means you accept the new terms.'],
+]
+
+/** Terms of service (footer link). */
+export function TermsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
+  const language = useLanguage()
+  return <div className="landing">
+    <header className="landing-header">
+      <div className="landing-container landing-header-inner">
+        <a className="landing-brand" href="/" aria-label={t('Still home')}><Brand /></a>
+        <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
+      </div>
+    </header>
+
+    <main id="main-content" ref={mainRef} tabIndex={-1} className="landing-main landing-container policy">
+      <h1>{t('Terms of Service')}</h1>
+      <p className="policy-updated">{t('Last updated {date}', { date: termsUpdated.toLocaleDateString(language, { dateStyle: 'long' }) })}</p>
+
+      <p>{t('These terms apply when you use Still Wallet (“Still”) at stillwallet.net. By using Still you agree to them. If you don’t agree, please don’t use it.')}</p>
+
+      {terms.map(([heading, body]) => <Fragment key={heading}>
+        <h2>{t(heading)}</h2>
+        <p>{tx(body, { link: <a href="#privacy">{t('Privacy Policy')}</a> })}</p>
+      </Fragment>)}
+
+      <h2>{t('Contact')}</h2>
+      <p>{tx('Questions? DM {name} on Discord.', { name: <strong>@vewler</strong> })}</p>
     </main>
   </div>
 }

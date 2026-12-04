@@ -3,6 +3,7 @@ import { formatAmount, parseAmount, type Network } from './networks'
 import { validMoneroAddress } from './monero'
 import type { Quote } from './rpc'
 import { moneroWallet, type Session } from './vault'
+import { torOn, workerFetch } from './tor'
 
 // Nothing sent to a Still wallet can be older than XMR support, so scans start here.
 export const launchHeight = 3_812_000
@@ -17,8 +18,17 @@ const wallets = new Map<string, { id: string; endpoint: string; queue: Promise<u
 
 function call<T>(objectId: string, method: string, ...args: unknown[]) {
   if (!worker) {
-    worker = new Worker(workerUrl)
+    // With Tor on, a small wrapper runs the wallet and hands its requests to this page, which sends them through Tor.
+    const current = worker = new Worker(torOn() ? `/monero-tor.js?worker=${encodeURIComponent(new URL(workerUrl, location.href).pathname)}` : workerUrl)
     worker.onmessage = ({ data }: MessageEvent<[string, string, Reply]>) => {
+      if (data?.[0] === 'still-tor') {
+        const [, id, request] = data as unknown as [string, number, Parameters<typeof workerFetch>[0]]
+        void workerFetch(request).then(
+          (response) => current.postMessage(['still-tor', id, response], [response.body]),
+          (problem: unknown) => current.postMessage(['still-tor', id, { error: problem instanceof Error ? problem.message : 'Request failed.' }]),
+        )
+        return
+      }
       const waiting = pending.get(data[1])
       if (!waiting || !data[2] || typeof data[2] !== 'object') return
       pending.delete(data[1])

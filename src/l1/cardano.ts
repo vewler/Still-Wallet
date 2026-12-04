@@ -133,7 +133,7 @@ async function addressInfo(endpoint: string, address: string, fetcher: Fetcher) 
 
 export async function checkCardano(endpoint: string, fetcher: Fetcher) {
   const reply = await rest<{ networkid?: string }[]>(endpoint, '/genesis', fetcher)
-  if (reply?.[0]?.networkid !== 'mainnet') throw new Error('The RPC endpoint is connected to a different network.')
+  if (reply?.[0]?.networkid?.toLowerCase() !== 'mainnet') throw new Error('The RPC endpoint is connected to a different network.')
 }
 
 export async function cardanoBalance(endpoint: string, owner: string, fetcher: Fetcher) {

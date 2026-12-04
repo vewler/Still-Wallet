@@ -18,6 +18,29 @@ import { evmAccount, solanaKeypair, type Session } from './vault'
 
 const responseLimit = 16 * 1024 * 1024
 
+// A balance refresh is a few hundred gateway calls. Fired all at once, the public providers behind it rate limit us, so keep a steady stream instead.
+const gatewaySlots = 24
+let gatewayBusy = 0
+const gatewayWaiting: (() => void)[] = []
+function gatewayCall(input: RequestInfo | URL) {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+  return url.startsWith('/api/rpc/') || (typeof location !== 'undefined' && url.startsWith(`${location.origin}/api/rpc/`))
+}
+async function takeSlot(signal: AbortSignal) {
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+  if (gatewayBusy < gatewaySlots) { gatewayBusy++; return }
+  await new Promise<void>((resolve, reject) => {
+    const start = () => { signal.removeEventListener('abort', stop); gatewayBusy++; resolve() }
+    const stop = () => { gatewayWaiting.splice(gatewayWaiting.indexOf(start), 1); reject(new DOMException('Aborted', 'AbortError')) }
+    gatewayWaiting.push(start)
+    signal.addEventListener('abort', stop, { once: true })
+  })
+}
+function freeSlot() {
+  gatewayBusy--
+  gatewayWaiting.shift()?.()
+}
+
 export function privateFetch(signal: AbortSignal): typeof fetch {
   return async (input, init) => {
     const controller = new AbortController()
@@ -27,8 +50,11 @@ export function privateFetch(signal: AbortSignal): typeof fetch {
       if (source.aborted) abort()
       else source.addEventListener('abort', abort, { once: true })
     })
-    const timeout = setTimeout(abort, 12_000)
+    let limited = false
+    let timeout: ReturnType<typeof setTimeout> | undefined
     try {
+      if (gatewayCall(input)) { await takeSlot(controller.signal); limited = true }
+      timeout = setTimeout(abort, 12_000)
       const response = await fetch(input, { ...init, signal: controller.signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store' })
       // Read the body within the same timeout, and never more than a provider would sensibly send (a bad custom RPC could freeze the tab).
       if (Number(response.headers.get('content-length')) > responseLimit) { abort(); throw new Error('The RPC sent too much data.') }
@@ -48,12 +74,13 @@ export function privateFetch(signal: AbortSignal): typeof fetch {
       return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
     } finally {
       clearTimeout(timeout)
+      if (limited) freeSlot()
       sources.forEach((source) => source.removeEventListener('abort', abort))
     }
   }
 }
 
-export async function evmClient(network: Network, endpoint: string, signal: AbortSignal) {
+export async function evmClient(network: Network, endpoint: string, signal: AbortSignal, recheck = false) {
   const chain = defineChain({
     id: network.chainId!,
     name: `${network.name} ${network.label}`,
@@ -66,9 +93,15 @@ export async function evmClient(network: Network, endpoint: string, signal: Abor
     ccipRead: false,
     transport: http(endpoint, { retryCount: 0, timeout: 12_000, fetchFn: privateFetch(signal) }),
   })
-  if (await client.getChainId() !== chain.id) throw new Error('The RPC endpoint is connected to a different network.')
+  const key = `${network.id}|${endpoint}`
+  if (recheck || !checkedChains.has(key)) {
+    if (await client.getChainId() !== chain.id) throw new Error('The RPC endpoint is connected to a different network.')
+    checkedChains.add(key)
+  }
   return client
 }
+// The chain id of an endpoint never changes, so check it once per visit instead of before every call.
+const checkedChains = new Set<string>()
 
 async function solanaClient(network: Network, endpoint: string, signal: AbortSignal) {
   const fetchRpc = privateFetch(signal)
@@ -127,7 +160,7 @@ export async function testEndpoint(network: Network, endpoint: string, signal: A
   if (l1Chains.has(network.chain)) return (await import('./l1/index')).l1Check(network, endpoint, privateFetch(signal))
   if (network.chain === 'xrp') { await (await import('./ledgerTransfers')).xrpServer(endpoint, privateFetch(signal)); return }
   if (network.chain === 'solana') await (await solanaClient(network, endpoint, signal)).getBlockHeight({ commitment: 'confirmed' }).send()
-  else await evmClient(network, endpoint, signal)
+  else await evmClient(network, endpoint, signal, true)
 }
 
 export async function getBalance(network: Network, endpoint: string, addresses: Addresses, signal: AbortSignal) {
@@ -176,11 +209,22 @@ export async function getTokenBalances(network: Network, endpoint: string, addre
     return result
   }
   const client = await evmClient(network, endpoint, signal)
-  await Promise.all(list.map(async (token) => {
-    result[token.id] = await client.readContract({ address: getAddress(token.contract), abi: erc20Abi, functionName: 'balanceOf', args: [getAddress(owner)] })
+  const contracts = list.map((token) => ({ address: getAddress(token.contract), abi: erc20Abi, functionName: 'balanceOf' as const, args: [getAddress(owner)] as const }))
+  // One Multicall3 call per network instead of one call per token, so a refresh doesn't trip provider rate limits.
+  try {
+    const replies = await client.multicall({ contracts, allowFailure: false, batchSize: 16_384, multicallAddress: network.chain === 'zksync' ? zksyncMulticall : multicall3 })
+    list.forEach((token, index) => { result[token.id] = replies[index] })
+    return result
+  } catch (error) {
+    if (signal.aborted) throw error
+  }
+  await Promise.all(list.map(async (token, index) => {
+    result[token.id] = await client.readContract(contracts[index])
   }))
   return result
 }
+const multicall3 = '0xcA11bde05977b3631167028862bE2a173976CA11'
+const zksyncMulticall = '0xF9cda624FBC7e059355ce98a31693d299FACd963'
 
 export type Prices = Partial<Record<string, number>>
 

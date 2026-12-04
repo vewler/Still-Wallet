@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Activity as ActivityIcon, ArrowUp, BookUser, ChevronLeft, ChevronRight, CircleHelp, Coins, FileKey, ExternalLink, EyeOff, Globe2, Heart, ShieldCheck, Info, KeyRound, Link2, LockKeyhole, PackagePlus, MessageCircle, Percent, ScanFace, Search, X, ShieldAlert, Trash2, WifiOff, Languages } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
+import { Activity as ActivityIcon, ArrowUp, BookUser, ChevronLeft, ChevronRight, CircleHelp, Coins, FileKey, ExternalLink, EyeOff, FileText, Globe2, Heart, ShieldCheck, Info, KeyRound, Link2, LockKeyhole, PackagePlus, MessageCircle, Percent, ScanFace, Search, X, ShieldAlert, Trash2, WifiOff, Languages, Waypoints } from 'lucide-react'
 import { activeNetworks, defaultEndpoint, explorerUrl, networks, validateEndpoint, type Network } from '../networks'
 import { currencies, customSlippageRange, validCustomSlippage, type ActivityItem, type Currency, type Preferences } from '../storage'
 import { RefreshIcon } from './Spinner'
@@ -9,6 +9,7 @@ import { Dialog, ErrorSlot, Notice, Slot } from './Dialog'
 import { tokenById } from '../tokens'
 import { arrangeAssets, popularAssets, type AssetLayout } from '../assets'
 import { deviceLanguage, languageChoice, languages, setLanguage, t, type Language } from '../i18n'
+import { subscribeTor, torStatus } from '../tor'
 
 export function Heading({ title, action }: { title: string; action?: ReactNode }) {
   return <div className="page-title"><h1>{t(title)}</h1>{action}</div>
@@ -175,7 +176,7 @@ export function staggerSettings(root: ParentNode, fromScreen = false) {
   rows.forEach((row, index) => { row.style.animationDelay = `${Math.max(0, index - first) * 17.5}ms` })
 }
 
-export function SettingsPage({ contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, passkey, togglePasskey, changePassword, apps, appCount = 0 }: {
+export function SettingsPage({ contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, passkey, togglePasskey, changePassword, apps, appCount = 0, toggleTor }: {
   /** Opens the custom slippage dialog. */
   slippage: () => void
   /** Import a token by its contract address. */
@@ -189,12 +190,14 @@ export function SettingsPage({ contacts, openContacts, importToken, phrase, slip
   /** Undefined hides the row (desktop, or no wallet open). */
   passkey?: boolean; togglePasskey: () => void
   changePassword: () => void
+  toggleTor: () => void
   /** Confirm before leaving for the ow2 About page or Discord. */
   leave: (to: 'about' | 'discord') => void
 }) {
   // One stagger for the whole page.
   const page = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => staggerSettings(page.current!), [])
+  const tor = useSyncExternalStore(subscribeTor, torStatus)
   return <div ref={page} className="page settings-page">
     <Heading title="Settings" />
     <p className="group-label">{t('Privacy')}</p>
@@ -204,6 +207,9 @@ export function SettingsPage({ contacts, openContacts, importToken, phrase, slip
       </Setting>
       <Setting icon={<WifiOff size={19} />} title="Pause network requests" detail="Receive addresses stay available">
         <button className="toggle" type="button" role="switch" aria-label={t('Pause network requests')} aria-checked={preferences.offline} onClick={() => update({ offline: !preferences.offline })}><span /></button>
+      </Setting>
+      <Setting icon={<Waypoints size={19} />} title="Route through Tor" detail={tor === 'connecting' ? 'Connecting to Tor…' : tor === 'on' ? 'Every request goes through Tor' : tor === 'failed' ? 'Can’t reach Tor, requests wait until it connects' : 'Hide your IP from every server'}>
+        <button className="toggle" type="button" role="switch" aria-label={t('Route through Tor')} aria-checked={tor !== 'off'} onClick={toggleTor}><span /></button>
       </Setting>
       {passkey !== undefined && <Setting icon={<ScanFace size={19} />} title="Face ID unlock" detail="Unlock with a passkey, your password still works">
         <button className="toggle" type="button" role="switch" aria-label={t('Face ID unlock')} aria-checked={passkey} onClick={togglePasskey}><span /></button>
@@ -245,6 +251,7 @@ export function SettingsPage({ contacts, openContacts, importToken, phrase, slip
       <button className="row" onClick={() => leave('discord')}><span className="row-icon"><MessageCircle size={19} /></span><span className="row-text"><strong>Discord</strong></span><ExternalLink size={16} className="row-chevron" /></button>
       <a className="row" href="#faq"><span className="row-icon"><CircleHelp size={19} /></span><span className="row-text"><strong>FAQ</strong></span><ChevronRight size={18} className="row-chevron" /></a>
       <a className="row" href="#privacy"><span className="row-icon"><ShieldCheck size={19} /></span><span className="row-text"><strong>{t('Privacy Policy')}</strong></span><ChevronRight size={18} className="row-chevron" /></a>
+      <a className="row" href="#terms"><span className="row-icon"><FileText size={19} /></span><span className="row-text"><strong>{t('Terms of Service')}</strong></span><ChevronRight size={18} className="row-chevron" /></a>
       <button className="row" onClick={credits}><span className="row-icon"><Heart size={19} /></span><span className="row-text"><strong>{t('Credits')}</strong></span><ChevronRight size={18} className="row-chevron" /></button>
     </div>
     <p className="version">{t('Still Wallet by ow2')}</p>

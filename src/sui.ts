@@ -5,11 +5,18 @@ import { formatAmount, parseAmount, type Network } from './networks'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 import { suiKey } from './vault'
+import { base58, hex } from '@scure/base'
 
 /** Mainnet's chain id (genesis checkpoint digest prefix). */
 const mainnet = '35834a8a'
 const addressPattern = /^0x[a-f\d]{64}$/i
 const digestPattern = /^[1-9A-HJ-NP-Za-km-z]{43,44}$/
+
+// Sui GraphQL now answers with the whole genesis digest (base58), older nodes with its first 4 bytes in hex.
+function chainPrefix(id: string) {
+  if (/^[a-f\d]{8}$/i.test(id)) return id.toLowerCase()
+  try { return hex.encode(base58.decode(id).slice(0, 4)) } catch { return id }
+}
 
 /** Sui GraphQL, through the Still gateway by default. */
 function suiClient(endpoint: string, fetcher: typeof fetch) {
@@ -19,7 +26,7 @@ function suiClient(endpoint: string, fetcher: typeof fetch) {
 export async function checkSui(endpoint: string, fetcher: typeof fetch) {
   const client = suiClient(endpoint, fetcher)
   const { chainIdentifier } = await client.core.getChainIdentifier()
-  if (chainIdentifier !== mainnet) throw new Error('The provider is connected to a different Sui network.')
+  if (chainPrefix(chainIdentifier) !== mainnet) throw new Error('The provider is connected to a different Sui network.')
   return client
 }
 
