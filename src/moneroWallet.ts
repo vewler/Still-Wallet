@@ -1,5 +1,6 @@
 import workerUrl from 'monero-ts/dist/monero.worker.js?url'
 import { formatAmount, parseAmount, type Network } from './networks'
+import { checkFee } from './fees'
 import { validMoneroAddress } from './monero'
 import type { Quote } from './rpc'
 import { moneroWallet, type Session } from './vault'
@@ -66,15 +67,26 @@ function store<T>(mode: IDBTransactionMode, run: (objects: IDBObjectStore) => ID
   })
 }
 
+// Ties a cache to the wallet it was saved for, so one from another wallet of the same phrase can't be put in its place.
+const cacheData = (session: Session) => new TextEncoder().encode(`still/monero/1/${session.id}`)
+
 /** Scan cache, encrypted with the wallet's activity key so nothing readable sits on disk. */
 async function loadCache(session: Session) {
   const saved = await store<{ iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer } | undefined>('readonly', (objects) => objects.get(session.id)).catch(() => undefined)
   if (!saved) return
-  try {
-    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: saved.iv }, session.activityKey, saved.data))
+  const open = async (additionalData?: Uint8Array<ArrayBuffer>) => {
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: saved.iv, ...(additionalData ? { additionalData } : {}) }, session.activityKey, saved.data))
     const split = new DataView(plain.buffer).getUint32(0)
     return [plain.slice(4, 4 + split), plain.slice(4 + split)]
-  } catch { return }
+  }
+  // Caches saved before they were tied to a wallet still open once, the address check after opening covers those.
+  try { return await open(cacheData(session)) } catch { /* Older cache, or not this wallet's. */ }
+  try { return await open() } catch { /* Unreadable. */ }
+  await dropCache(session)
+}
+
+function dropCache(session: Session) {
+  return store('readwrite', (objects) => objects.delete(session.id)).catch(() => {})
 }
 
 async function saveCache(session: Session, keys: Uint8Array, cache: Uint8Array) {
@@ -83,7 +95,7 @@ async function saveCache(session: Session, keys: Uint8Array, cache: Uint8Array) 
   plain.set(keys, 4)
   plain.set(cache, 4 + keys.length)
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, session.activityKey, plain)
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: cacheData(session) }, session.activityKey, plain)
   plain.fill(0)
   await store('readwrite', (objects) => objects.put({ iv, data }, session.id))
 }
@@ -92,16 +104,21 @@ async function saveCache(session: Session, keys: Uint8Array, cache: Uint8Array) 
 function withWallet<T>(session: Session, endpoint: string, run: (id: string) => Promise<T>): Promise<T> {
   let wallet = wallets.get(session.id)
   if (!wallet || wallet.endpoint !== endpoint) {
-    const id = crypto.randomUUID()
-    const opening = (async () => {
+    const entry = { id: crypto.randomUUID(), endpoint, queue: Promise.resolve() as Promise<unknown> }
+    entry.queue = (async () => {
       const server = { uri: endpoint }
       const cached = await loadCache(session)
       if (cached) {
-        try { await call(id, 'openWalletData', '', password, 0, cached[0], cached[1], server) } catch { await create(id, session, server) }
-      } else await create(id, session, server)
-      if (await call<string>(id, 'getAddress', 0, 0) !== session.addresses.monero) throw new Error('The Monero wallet does not match this phrase.')
+        const address = await call(entry.id, 'openWalletData', '', password, 0, cached[0], cached[1], server).then(() => call<string>(entry.id, 'getAddress', 0, 0), () => undefined)
+        if (address === session.addresses.monero) return
+        // Broken, or another wallet's cache put here from outside: drop it and scan again from this wallet's own keys.
+        await dropCache(session)
+        entry.id = crypto.randomUUID()
+      }
+      await create(entry.id, session, server)
+      if (await call<string>(entry.id, 'getAddress', 0, 0) !== session.addresses.monero) throw new Error('The Monero wallet does not match this phrase.')
     })()
-    wallet = { id, endpoint, queue: opening }
+    wallet = entry
     wallets.set(session.id, wallet)
   }
   const current = wallet
@@ -150,6 +167,8 @@ export async function quoteMonero(network: Network, endpoint: string, session: S
   })
   signal.throwIfAborted()
   if (!tx.hash || !tx.metadata || tx.fee === undefined) throw new Error('The Monero wallet returned an incomplete transaction.')
+  // The fee rate comes from the node.
+  checkFee(network, BigInt(tx.fee))
   const { hash, metadata } = tx
   const expires = Date.now() + 120_000
   return {

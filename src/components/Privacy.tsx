@@ -1,4 +1,5 @@
 import { Fragment, useState, type Ref } from 'react'
+import { homeHref } from '../extension'
 import { ArrowLeft, ChevronDown } from 'lucide-react'
 import { Slot } from './Dialog'
 import { Brand } from './Icons'
@@ -6,14 +7,14 @@ import { credits, dataSources, supporters, team } from '../credits'
 import './landing.css'
 import { t, tx, useLanguage } from '../i18n'
 
-const updated = 'November 26, 2026'
+const updated = 'December 8, 2026'
 
 /** Privacy policy. Keep in sync with what the app does. */
 export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
   return <div className="landing">
     <header className="landing-header">
       <div className="landing-container landing-header-inner">
-        <a className="landing-brand" href="/" aria-label={t('Still home')}><Brand /></a>
+        <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
       </div>
     </header>
@@ -30,9 +31,9 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
       <h2>What stays on your device</h2>
       <p>Still saves the following in your browser’s local storage, on your device only:</p>
       <ul>
-        <li>Your recovery phrase, encrypted with your password (AES-256-GCM, key derived with PBKDF2 using 600,000 rounds). It is never sent anywhere.</li>
+        <li>Your recovery phrase, encrypted with your password (AES-256-GCM, key derived with Argon2id using 64 MB of memory). It is never sent anywhere. If you turn on Face ID or fingerprint unlock, a second copy is saved, encrypted with a key that only your device’s passkey can produce.</li>
         <li>Your Home coins and their order, imported and found tokens, the address book, and a history of transactions submitted from Still so Activity can show their status. These are encrypted with a key from your recovery phrase.</li>
-        <li>Wallet names and emojis, your settings (such as hidden balances, currency, auto-lock, account protection and custom RPC addresses), the last prices of listed coins, and a count of wrong password attempts if account protection is on. These aren’t encrypted, so anyone with access to this device can read them, but they don’t show what your wallets hold.</li>
+        <li>Wallet names and emojis, your settings (such as language, hidden balances, currency, auto-lock, account protection, Tor and custom RPC addresses), the coins on your Charts tab, the last prices of listed coins, and a count of wrong password attempts if account protection is on. These aren’t encrypted, so anyone with access to this device can read them, but they don’t show what your wallets hold.</li>
       </ul>
       <p>Your password isn’t stored. If you forget it, nobody can recover it. You can erase everything with <strong>Settings → Delete wallet</strong>, or by clearing this site’s data in your browser.</p>
 
@@ -41,7 +42,10 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
       <ul>
         <li><strong>Network servers.</strong> The Still host forwards requests to the configured providers. It can see your IP address and request contents. Providers can see the wallet addresses, swap quotes, and signed transactions in those requests. If you set a custom RPC under <strong>Networks</strong>, it receives requests and your IP address directly. You can pause requests in <strong>Settings</strong>.</li>
         <li><strong>Helius.</strong> The Still host forwards Solana requests to Helius. Those requests can contain your Solana address and signed transactions, but not your IP address.</li>
+        <li><strong>NEAR Intents.</strong> Only if you swap between coins or networks. The Still host forwards the quote request, which contains the coins, the amount and your wallet addresses for receiving and refunds, but not your IP address. Swaps on the same network on Ethereum and Base use Uniswap contracts through the network servers.</li>
+        <li><strong>Block explorers.</strong> To find tokens your wallet already holds, the Still host asks public explorers (Blockscout, Routescan and TronGrid) about your address. They don’t get your IP address.</li>
         <li><strong>WalletConnect.</strong> Only if you connect an app under <strong>Connected apps</strong>. Your device then talks to the WalletConnect relay directly, so it sees your IP address. Messages between Still and the app are end-to-end encrypted. Still turns off WalletConnect analytics.</li>
+        <li><strong>Tor.</strong> Only if you turn on <strong>Route through Tor</strong> in <strong>Settings</strong>. Every request then goes through the Tor network, so the Still host and the providers see a Tor address instead of your IP address. Your device reaches Tor through a public Snowflake bridge, which sees your IP address but only encrypted traffic. Connected apps are paused while Tor is on.</li>
         <li><strong>CoinGecko.</strong> The Still host requests public market data using token identifiers, currency, and chart ranges. Those requests contain no wallet addresses.</li>
       </ul>
 
@@ -88,7 +92,7 @@ export function TermsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: 
   return <div className="landing">
     <header className="landing-header">
       <div className="landing-container landing-header-inner">
-        <a className="landing-brand" href="/" aria-label={t('Still home')}><Brand /></a>
+        <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
       </div>
     </header>
@@ -115,7 +119,7 @@ export function CreditsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back
   return <div className="landing">
     <header className="landing-header">
       <div className="landing-container landing-header-inner">
-        <a className="landing-brand" href="/" aria-label={t('Still home')}><Brand /></a>
+        <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
       </div>
     </header>
@@ -150,12 +154,12 @@ export function CreditsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back
 
 const faq: [question: string, answer: string][] = [
   ['What is Still?', 'A self-custody crypto wallet that runs in your browser. There is no account or email: your wallet is a recovery phrase that only you hold.'],
-  ['Where are my keys kept?', 'On this device only. Your recovery phrase is encrypted with your password (AES-256-GCM, key derived with PBKDF2 using 600,000 rounds) and saved in this browser. It is never sent anywhere.'],
+  ['Where are my keys kept?', 'On this device only. Your recovery phrase is encrypted with your password (AES-256-GCM, key derived with Argon2id using 64 MB of memory) and saved in this browser. It is never sent anywhere.'],
   ['I forgot my password. What now?', 'Use “Forgot password” on the lock screen and enter your recovery phrase. If it matches, you pick a new password and keep everything. Nobody else has your password, so without the phrase the only way back in is to delete the wallet and import it again.'],
   ['What if I lose my recovery phrase?', 'Nobody can recover it for you. If you lose the phrase and this browser’s data is cleared or the device is lost, the funds are gone. Write it down on paper and keep it somewhere private.'],
-  ['Which networks are supported?', 'Bitcoin, Ethereum, Solana, XRP Ledger, BNB Chain, HyperEVM and Base, all on mainnet, plus popular stablecoins and other tokens on Ethereum, Solana and Base.'],
+  ['Which networks are supported?', 'More than 40 networks, all on mainnet: Bitcoin, Ethereum, Solana, Litecoin, Monero, XRP Ledger, BNB Chain, Tron, Dogecoin, TON and more, plus popular stablecoins and other tokens. The full list is under Networks in Settings.'],
   ['Does Still charge fees?', 'No. You only pay the network fee, which is shown on the review screen before you sign.'],
-  ['How do swaps work?', 'Swaps use Uniswap v2 on Ethereum and Base. You choose the max slippage (0.5% to 3%), and Still warns you when a swap is big enough to move the price.'],
+  ['How do swaps work?', 'Swaps between coins and networks use NEAR Intents: you send your coins to a one-time deposit address and the new coins land in this wallet, usually within a few minutes. Swaps on the same network on Ethereum and Base use Uniswap v2. You choose the max slippage (0.5% to 3%, or Auto), and Still warns you when a swap gets much less than the market price.'],
   ['Can I use my own RPC?', 'Yes. Open Networks in Settings and add a custom RPC URL for any network. Leave it blank to use the Still gateway.'],
   ['What does account protection do?', 'When it’s on, five wrong passwords in a row erase the wallet from this device. Only turn it on if your recovery phrase is backed up.'],
   ['Does Still track me?', 'No. There are no analytics, ads or trackers. The Privacy Policy lists what gets stored and what gets sent.'],
@@ -168,7 +172,7 @@ export function FaqPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: st
   return <div className="landing">
     <header className="landing-header">
       <div className="landing-container landing-header-inner">
-        <a className="landing-brand" href="/" aria-label={t('Still home')}><Brand /></a>
+        <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
       </div>
     </header>
@@ -192,7 +196,7 @@ export function ErrorPage({ mainRef, kind }: { mainRef: Ref<HTMLElement>; kind: 
   return <div className="landing">
     <header className="landing-header">
       <div className="landing-container landing-header-inner">
-        <a className="landing-brand" href="/" aria-label={t('Still home')}><Brand /></a>
+        <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
       </div>
     </header>
 
@@ -200,7 +204,7 @@ export function ErrorPage({ mainRef, kind }: { mainRef: Ref<HTMLElement>; kind: 
       <div className="error-code" aria-hidden="true">{code}</div>
       <h1>{t(title)}</h1>
       <p>{t(text)}</p>
-      <a className="button primary landing-button landing-button--big" href="/"><ArrowLeft size={18} /> {t('Back to Still')}</a>
+      <a className="button primary landing-button landing-button--big" href={homeHref}><ArrowLeft size={18} /> {t('Back to Still')}</a>
     </main>
 
   </div>

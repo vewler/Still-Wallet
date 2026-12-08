@@ -1,6 +1,10 @@
 node_modules/
 dist/
+dist-extension/
+release/
 dev-dist/
+dist-extension/
+release/
 .wrangler/
 .vite/
 coverage/

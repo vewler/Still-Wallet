@@ -1,3 +1,5 @@
+import { extensionOrigins } from './extension.ts'
+
 // Monero daemon proxy. Streams the reply so big block batches don't sit in memory.
 // Served from the site root: the wallet's WASM HTTP client drops any path in the daemon URL.
 const paths = new Set([
@@ -26,7 +28,7 @@ export async function moneroProxy(request: Request, upstream: URL, fetchUpstream
   const url = new URL(request.url)
   const path = url.pathname
   const origin = request.headers.get('origin')
-  if (request.headers.get('sec-fetch-site') === 'cross-site' || (origin && origin !== url.origin)) return reject(403)
+  if (!extensionOrigins.has(origin ?? '') && (request.headers.get('sec-fetch-site') === 'cross-site' || (origin && origin !== url.origin))) return reject(403)
   if (!paths.has(path) || url.search || !['GET', 'POST'].includes(request.method)) return reject(404)
   let body: ArrayBuffer | undefined
   if (request.method === 'POST') {

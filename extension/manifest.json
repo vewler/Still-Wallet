@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Still Wallet",
+  "short_name": "Still Wallet",
+  "description": "__MSG_description__",
+  "version": "0.0.0",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0yUZJOVoJNvG6568+y9detUKsiaXsOwmfbp/vioxUPaJNBN6ln07s7cg03YUEZqdFrhyZCsZ1G93Fx/h/JOwVuO4Tz9NnHWfA+7vKF9vhon7uefQIrA50Xa8g+9yqyUYtQphiA3Cm37XcazfoZRbCAiUWEzboWhhad9iDMF16EDh5vo+WmmVIOsKaS7ydylGDcy01OQLb4QNDeU/GsmcIcZfQBkzIswTRCFJSEdswPpQ9fs0TVGhkZ5PvqyKSrgnChvtIX9GtmC+phO76MIFb6PWUuzrHNgbRw8YqMilWGdjgVCadUyjXCx3bgiXd+paZDjUAGaStcqL6EQYDgWbGwIDAQAB",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Still Wallet",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "host_permissions": [
+    "https://stillwallet.net/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' data: https: wss://relay.walletconnect.org wss://relay.walletconnect.com wss://snowflake.torproject.net wss://snowflake.bamsoftware.com http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  }
+}

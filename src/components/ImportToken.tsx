@@ -38,7 +38,7 @@ export function ImportToken({ environment, lookup, add, cancel }: {
     setBusy(true)
     try {
       const token = await lookup(network, text, controller.signal)
-      if (!controller.signal.aborted) setFound(token)
+      if (!controller.signal.aborted) { setError(''); setFound(token) }
     } catch (problem) {
       if (!controller.signal.aborted) { setError(problem instanceof Error ? problem.message : 'Still could not read this token.'); setAttempt((value) => value + 1) }
     } finally {

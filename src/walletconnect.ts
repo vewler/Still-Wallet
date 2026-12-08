@@ -1,5 +1,6 @@
 import type { IWalletKit, WalletKitTypes } from '@reown/walletkit'
 import type { SessionTypes } from '@walletconnect/types'
+import { api } from './api'
 import { networks, type Addresses, type Network } from './networks'
 
 /** Set while sessions exist, so the client reconnects on unlock without loading WalletConnect for everyone. */
@@ -46,9 +47,12 @@ function refreshSessions(kit: IWalletKit) {
 }
 
 let client: Promise<IWalletKit> | undefined
+let paused: false | 'offline' | 'tor' = false
 export function walletKit() {
+  // Paused: nothing may open the relay again, not even answering a prompt that was already on screen.
+  if (paused) return Promise.reject(new Error(paused === 'tor' ? 'Connected apps are paused while Tor is on. Turn Tor off in Settings to connect apps.' : 'Network requests are paused. Turn them back on in Settings to connect apps.'))
   client ??= (async () => {
-    const response = await fetch('/api/walletconnect', { credentials: 'omit', cache: 'no-store' }).catch(() => undefined)
+    const response = await fetch(api('/api/walletconnect'), { credentials: 'omit', cache: 'no-store' }).catch(() => undefined)
     const { projectId } = (response?.ok ? await response.json() : {}) as { projectId?: string }
     if (!projectId) throw new Error('Connecting to apps isn’t available yet. Check back soon.')
     const [{ Core }, { WalletKit }] = await Promise.all([import('@walletconnect/core'), import('@reown/walletkit')])
@@ -73,9 +77,10 @@ export function walletKit() {
   return client.then(async (kit) => { await resumeApps(kit).catch(() => {}); return kit })
 }
 
-/** Paused network requests: close the relay connection until they're back on. */
-export function pauseApps() {
-  void client?.then((kit) => kit.core.relayer.transportClose()).catch(() => {})
+/** Requests paused or Tor on: close the relay connection and keep it closed until both are back. */
+export function pauseApps(on: false | 'offline' | 'tor') {
+  paused = on
+  if (on) void client?.then((kit) => kit.core.relayer.transportClose()).catch(() => {})
 }
 async function resumeApps(kit: IWalletKit) {
   if (kit.core.relayer.transportExplicitlyClosed) await kit.core.relayer.transportOpen()

@@ -4,6 +4,7 @@ import './styles.css'
 import App from './App'
 import { languageReady, t } from './i18n'
 import { installTor } from './tor'
+import { VAULT_KEY } from './storage'
 
 // Before anything can make a request: with Tor on, every request goes through it.
 installTor()
@@ -43,6 +44,9 @@ document.addEventListener('input', (event) => { (event.target as HTMLElement).cl
 const touchScreen = matchMedia('(pointer: coarse)')
 let lastPress: EventTarget | null = null
 document.addEventListener('pointerdown', (event) => { lastPress = event.target }, true)
+// Tablets with a keyboard: Tab into a field is as real as a tap.
+let lastTab = -1000
+document.addEventListener('keydown', (event) => { if (event.key === 'Tab') lastTab = performance.now() }, true)
 document.addEventListener('focusin', (event) => {
   const field = event.target as HTMLElement
   if (!touchScreen.matches || !field.matches?.('input:not([readonly]), textarea:not([readonly])')) return
@@ -50,7 +54,8 @@ document.addEventListener('focusin', (event) => {
   // The keyboard's Next key counts as a real tap.
   const from = (event as FocusEvent).relatedTarget
   const fromField = from instanceof HTMLElement && from.matches('input, textarea')
-  if (!tapped && !fromField) field.blur()
+  const tabbed = performance.now() - lastTab < 100
+  if (!tapped && !fromField && !tabbed) field.blur()
 }, true)
 
 // Action tiles and the manage button replay their icon animation on every tap.
@@ -76,5 +81,14 @@ document.addEventListener('pointerup', (event) => {
 // Only the icon's own animationend clears the tap.
 document.addEventListener('animationend', (event) => { const target = event.target as Element; if (target instanceof SVGSVGElement) target.classList.remove('tap') })
 
+// www keeps its own storage, so a wallet made on stillwallet.net doesn't exist there. With nothing saved on www, go to the one home.
+// A wallet that was made on www stays reachable there, the app says where to move it.
+function leaveWww() {
+  if (location.hostname !== 'www.stillwallet.net') return false
+  try { if (localStorage.getItem(VAULT_KEY)) return false } catch { /* No storage, no wallet. */ }
+  location.replace(`https://stillwallet.net${location.pathname}${location.search}${location.hash}`)
+  return true
+}
+
 // Load the saved or device language first so the first paint is already translated.
-void languageReady.then(() => createRoot(document.getElementById('root')!).render(<App />))
+if (!leaveWww()) void languageReady.then(() => createRoot(document.getElementById('root')!).render(<App />))

@@ -9,6 +9,14 @@ if (!(await stat(new URL('index.html', dist)).catch(() => undefined))?.isFile())
   throw new Error('Run npm run build before starting Still.')
 }
 const gateway = createGateway()
+// Names this server answers to. Any other name in the Host header is refused, so a web page can't point its own
+// domain at this machine and then talk to the gateway as if it were the app (DNS rebinding).
+// Plain IP addresses are fine, that trick needs a name. Set STILL_HOST to your domain(s), comma separated, when serving on one.
+const hostNames = new Set(['localhost', ...(process.env.STILL_HOST ?? '').split(',').map((name) => name.trim().toLowerCase()).filter(Boolean)])
+function knownHost(header: string | undefined) {
+  const name = (header ?? '').toLowerCase().replace(/:\d+$/, '')
+  return hostNames.has(name) || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(name) || /^\[[\da-f:.]+\]$/.test(name)
+}
 const types: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -28,9 +36,13 @@ const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, 
   response.setHeader('Content-Security-Policy', "frame-ancestors 'none'")
   response.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   response.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
-  response.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()')
+  response.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()')
   // Only meaningful behind HTTPS (the usual deployment); browsers ignore it on plain HTTP.
   response.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+  if (!knownHost(request.headers.host)) {
+    response.writeHead(421, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end('This server does not answer to that host name. Set STILL_HOST to allow it.')
+    return
+  }
   void gateway(request, response, async () => {
     const method = request.method
     if (method !== 'GET' && method !== 'HEAD') {

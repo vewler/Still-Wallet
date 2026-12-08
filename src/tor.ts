@@ -8,6 +8,8 @@ import type { TorEngine } from './torEngine'
  * the Tor network through a public Snowflake bridge, which only ever sees encrypted Tor traffic.
  * It fails closed: if Tor can't connect, requests fail, they never fall back to a direct connection.
  * WebSockets have no Tor path here, so they're blocked while it's on (that pauses connected apps).
+ * The block sits in the WebSocket class itself, installed at startup, so code that keeps its own
+ * reference to WebSocket (WalletConnect does) is blocked too, even when Tor is turned on mid visit.
  */
 
 // Same-origin paths that reach the network through our worker. Everything else same-origin is the app's own files.
@@ -102,29 +104,41 @@ const routedFetch: typeof fetch = (input, init) => {
   return target ? torFetch(target, request) : nativeFetch(input, init)
 }
 
-class BlockedWebSocket {
-  constructor() { throw new DOMException('WebSockets are off while Tor is on.', 'SecurityError') }
+let socketsPaused = false
+/** Network requests paused: no new WebSockets either. */
+export function pauseSockets(on: boolean) { socketsPaused = on }
+
+const GuardedWebSocket = NativeWebSocket && class extends NativeWebSocket {
+  constructor(url: string | URL, protocols?: string | string[]) {
+    if (enabled) throw new DOMException('WebSockets are off while Tor is on.', 'SecurityError')
+    if (socketsPaused) throw new DOMException('Network requests are paused.', 'SecurityError')
+    super(url, protocols)
+  }
 }
 
 /** Called once at startup, before anything else can make a request. */
 export function installTor() {
   try { enabled = localStorage.getItem(TOR_KEY) === '1' } catch { enabled = false }
   globalThis.fetch = routedFetch
+  if (GuardedWebSocket) globalThis.WebSocket = GuardedWebSocket
   if (enabled) applyTor()
 }
 
 function applyTor() {
   if (enabled) {
-    globalThis.WebSocket = BlockedWebSocket as unknown as typeof WebSocket
     void torClient().catch(() => {})
   } else {
-    globalThis.WebSocket = NativeWebSocket
     const open = client
     client = undefined
     attempts++
     void open?.then((tor) => tor.close()).catch(() => {})
     setStatus('off')
   }
+}
+
+/** What's saved, which another tab or something outside the app may have changed since this page loaded. */
+export function torSaved() {
+  try { return localStorage.getItem(TOR_KEY) === '1' } catch { return enabled }
 }
 
 export function setTor(on: boolean) {

@@ -1,5 +1,6 @@
 import { encodeFunctionData, erc20Abi, getAddress, parseAbi } from 'viem'
 import { addressFor, crossNetworks, formatAmount, networks, parseAmount, type Addresses, type Network, type NetworkId } from './networks'
+import { api } from './api'
 import { evmClient, quoteEvm, type Prices, type Quote } from './rpc'
 import { validCustomSlippage } from './storage'
 import { tokenById } from './tokens'
@@ -55,8 +56,7 @@ export async function quoteSwap(network: Network, endpoint: string, owner: strin
   // The pool itself can be thin or off, so also compare with market prices: how much less this gets than the market rate.
   const sellPrice = prices[sell?.priceId ?? network.priceId]
   const buyPrice = prices[buy?.priceId ?? network.priceId]
-  const sellValue = sellPrice ? Number(formatAmount(input, sell?.decimals ?? network.decimals)) * sellPrice : 0
-  const market = sellValue > 0 && buyPrice ? 1 - Number(formatAmount(best.output, outputDecimals)) * buyPrice / sellValue : undefined
+  const market = marketGap(Number(formatAmount(input, sell?.decimals ?? network.decimals)), sellPrice, Number(formatAmount(best.output, outputDecimals)), buyPrice)
   // Auto: 0.5% for stable pairs, 1% normally, 2% when impact is 1% or more.
   const chosen = slippage || (sell && buy && stablecoins.includes(sell.symbol) && stablecoins.includes(buy.symbol) ? 50 : (impact ?? 0) >= .01 ? 200 : 100)
   const minimum = (best.output * BigInt(10_000 - chosen) + 9_999n) / 10_000n
@@ -79,7 +79,7 @@ export async function quoteSwap(network: Network, endpoint: string, owner: strin
     ? encodeFunctionData({ abi: routerAbi, functionName: 'swapExactETHForTokens', args })
     : encodeFunctionData({ abi: routerAbi, functionName: buy ? 'swapExactTokensForTokens' : 'swapExactTokensForETH', args: [input, ...args] })
   return quoteEvm(network, client, from, { to: router, value: sell ? 0n : input, data }, {
-    to: router, value: display, asset: sell?.id, kind: 'swap',
+    to: router, value: display, asset: sell?.id, kind: 'swap', buy: buyId,
     receive: { amount: formatAmount(best.output, outputDecimals), minimum: formatAmount(minimum, outputDecimals), symbol: buy?.symbol ?? network.symbol, slippage: chosen, auto: !slippage, impact, market, unchecked: market === undefined },
   })
 }
@@ -95,7 +95,7 @@ type IntentAsset = { assetId: string; blockchain: string; symbol: string; decima
 let intentAssets: Promise<IntentAsset[]> | undefined
 
 async function swapApi<T>(path: string, signal: AbortSignal, body?: unknown): Promise<T> {
-  const response = await fetch(`/api/swap/${path}`, {
+  const response = await fetch(api(`/api/swap/${path}`), {
     method: body ? 'POST' : 'GET', signal, cache: 'no-store', credentials: 'omit',
     headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined,
   })
@@ -115,8 +115,10 @@ export function assetNetwork(asset: string) {
 async function intentAsset(asset: string, signal: AbortSignal) {
   const network = assetNetwork(asset)
   const token = tokenById(asset)
-  intentAssets ??= swapApi<IntentAsset[]>('tokens', signal).catch((error) => { intentAssets = undefined; throw error })
+  // Every quote shares this one list, so it loads on its own clock: a quote that gets cancelled must not cancel it for the next one.
+  intentAssets ??= swapApi<IntentAsset[]>('tokens', AbortSignal.timeout(20_000)).catch((error) => { intentAssets = undefined; throw error })
   const list = await intentAssets
+  signal.throwIfAborted()
   const chain = blockchains[network.id]
   const match = list.filter((item) => item.blockchain === chain && !/deprecated/i.test(item.symbol) &&
     (token ? item.contractAddress?.toLowerCase() === token.contract.toLowerCase() : (!item.contractAddress || nativeContracts.has(item.contractAddress.toLowerCase())) && item.symbol === network.symbol))
@@ -125,12 +127,25 @@ async function intentAsset(asset: string, signal: AbortSignal) {
   return match
 }
 
-type IntentQuote = { quote: { depositAddress?: string; depositMemo?: string; amountOut: string; minAmountOut: string; amountInUsd?: string; amountOutUsd?: string; timeEstimate?: number } }
+/** Where a swap between networks stands after the deposit. The swap service does that part, so Still asks it. */
+export async function swapProgress(depositAddress: string, memo: string | undefined, signal: AbortSignal): Promise<'pending' | 'done' | 'refunded' | 'failed'> {
+  const { status } = await swapApi<{ status?: string }>(`status?${new URLSearchParams(memo ? { depositAddress, depositMemo: memo } : { depositAddress })}`, signal)
+  return status === 'SUCCESS' ? 'done' : status === 'REFUNDED' ? 'refunded' : status === 'FAILED' ? 'failed' : 'pending'
+}
+
+type IntentRequest = { originAsset?: unknown; destinationAsset?: unknown; amount?: unknown; recipient?: unknown; refundTo?: unknown }
+type IntentQuote = { quoteRequest?: IntentRequest; quote: { depositAddress?: string; depositMemo?: string; amountOut: string; minAmountOut: string; amountInUsd?: string; amountOutUsd?: string; timeEstimate?: number } }
+
+/** How much less than the market rate a swap gets, from Still's own prices. Undefined when a price is missing. */
+export function marketGap(sold: number, sellPrice: number | undefined, bought: number, buyPrice: number | undefined) {
+  const value = sellPrice ? sold * sellPrice : 0
+  return value > 0 && buyPrice && Number.isFinite(bought) ? 1 - bought * buyPrice / value : undefined
+}
 
 /** Any-to-any swap through NEAR Intents: send the coins to a one-time deposit address, the swapped coins land in this wallet.
  *  `transfer` builds the normal send to that address, so signing is the same as Send. */
 export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId: string, amount: string, signal: AbortSignal, slippage: number,
-  transfer: (network: Network, to: string, amount: string, asset?: string, tag?: string) => Promise<Quote>) {
+  transfer: (network: Network, to: string, amount: string, asset?: string, tag?: string) => Promise<Quote>, prices: Prices = {}) {
   if (!slippageOptions.includes(slippage) && !validCustomSlippage(slippage)) throw new Error('Choose a supported slippage.')
   if (sellId === buyId) throw new Error('Pick two different coins.')
   const sellNetwork = assetNetwork(sellId)
@@ -141,24 +156,44 @@ export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId
   const input = parseAmount(amount, sell?.decimals ?? sellNetwork.decimals)
   const [origin, destination] = await Promise.all([intentAsset(sellId, signal), intentAsset(buyId, signal)])
   const chosen = slippage || (sell && buy && stablecoins.includes(sell.symbol) && stablecoins.includes(buy.symbol) ? 50 : 100)
-  const { quote } = await swapApi<IntentQuote>('quote', signal, {
+  const refundTo = addressFor(sellNetwork, addresses)
+  const recipient = addressFor(buyNetwork, addresses)
+  const asked = { originAsset: origin.assetId, destinationAsset: destination.assetId, amount: input.toString(), recipient, refundTo }
+  const reply = await swapApi<IntentQuote>('quote', signal, {
     dry: false, swapType: 'EXACT_INPUT', slippageTolerance: chosen,
-    originAsset: origin.assetId, depositType: 'ORIGIN_CHAIN', ...sellNetwork.chain === 'stellar' ? { depositMode: 'MEMO' } : {}, destinationAsset: destination.assetId, amount: input.toString(),
-    refundTo: addressFor(sellNetwork, addresses), refundType: 'ORIGIN_CHAIN',
-    recipient: addressFor(buyNetwork, addresses), recipientType: 'DESTINATION_CHAIN',
+    originAsset: asked.originAsset, depositType: 'ORIGIN_CHAIN', ...sellNetwork.chain === 'stellar' ? { depositMode: 'MEMO' } : {}, destinationAsset: asked.destinationAsset, amount: asked.amount,
+    refundTo, refundType: 'ORIGIN_CHAIN',
+    recipient, recipientType: 'DESTINATION_CHAIN',
     deadline: new Date(Date.now() + 30 * 60_000).toISOString(),
   })
-  if (!quote.depositAddress) throw new Error('The swap service did not return a deposit address. Try again.')
+  const quote = reply?.quote
+  const wrong = () => new Error('The swap service’s answer doesn’t match what was asked. Nothing was sent. Try again.')
+  if (!quote || typeof quote !== 'object') throw wrong()
+  if (!quote.depositAddress || typeof quote.depositAddress !== 'string') throw new Error('The swap service did not return a deposit address. Try again.')
   if (quote.depositMemo && sellNetwork.chain !== 'xrp' && !sellNetwork.memo) throw new Error('This swap needs a memo Still can’t send yet.')
+  // The service says what it understood: it has to be this wallet as receiver and for refunds, and the same coins and amount.
+  // Compared without case and without a "bitcoincash:" style prefix, which services write either way.
+  const plain = (value: unknown) => String(value).toLowerCase().replace(/^[a-z]+:(?=[a-z0-9]+$)/, '')
+  const sameRequest = (request?: IntentRequest) => !request || typeof request !== 'object' || (Object.keys(asked) as (keyof typeof asked)[]).every((key) =>
+    request[key] === undefined || request[key] === null || (key === 'recipient' || key === 'refundTo' ? plain(request[key]) === plain(asked[key]) : String(request[key]) === asked[key]))
+  if (!sameRequest(reply.quoteRequest)) throw wrong()
+  // The amounts have to be whole numbers that make sense. How far the floor sits under the estimate is shown and checked on the review.
+  if (typeof quote.amountOut !== 'string' || typeof quote.minAmountOut !== 'string' || !/^\d{1,60}$/.test(quote.amountOut) || !/^\d{1,60}$/.test(quote.minAmountOut)) throw wrong()
+  const amountOut = BigInt(quote.amountOut)
+  const minAmountOut = BigInt(quote.minAmountOut)
+  if (amountOut <= 0n || minAmountOut <= 0n || minAmountOut > amountOut) throw wrong()
   const depositAddress = quote.depositAddress
   const base = await transfer(sellNetwork, depositAddress, formatAmount(input, sell?.decimals ?? sellNetwork.decimals), sell?.id, quote.depositMemo)
   const outputDecimals = buy?.decimals ?? buyNetwork.decimals
   const usdIn = Number(quote.amountInUsd)
   const usdOut = Number(quote.amountOutUsd)
   const impact = usdIn > 0 && usdOut > 0 ? Math.max(0, 1 - usdOut / usdIn) : undefined
+  // The service's own dollar figures can't vouch for its rate. Still's prices can: same red note and second tap as on Uniswap swaps.
+  const market = marketGap(Number(formatAmount(input, sell?.decimals ?? sellNetwork.decimals)), prices[sell?.priceId ?? sellNetwork.priceId],
+    Number(formatAmount(amountOut, outputDecimals)), prices[buy?.priceId ?? buyNetwork.priceId])
   return {
-    ...base, kind: 'swap' as const, via: 'NEAR Intents deposit', eta: quote.timeEstimate,
-    receive: { amount: formatAmount(BigInt(quote.amountOut), outputDecimals), minimum: formatAmount(BigInt(quote.minAmountOut), outputDecimals), symbol: buy?.symbol ?? buyNetwork.symbol, network: buyNetwork.name, slippage: chosen, auto: !slippage, impact },
+    ...base, kind: 'swap' as const, buy: buyId, via: 'NEAR Intents deposit', eta: quote.timeEstimate, deposit: { memo: quote.depositMemo },
+    receive: { amount: formatAmount(amountOut, outputDecimals), minimum: formatAmount(minAmountOut, outputDecimals), symbol: buy?.symbol ?? buyNetwork.symbol, network: buyNetwork.name, slippage: chosen, auto: !slippage, impact, market, unchecked: market === undefined },
     sign: async (session: Parameters<Quote['sign']>[0]) => {
       const signed = await base.sign(session)
       return {

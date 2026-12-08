@@ -51,6 +51,12 @@ export function arrangeAssets(environment: Environment, layout: AssetLayout) {
 
 /** Sort by a saved layout (Home, Charts). */
 export function arrangeList(all: Asset[], layout: AssetLayout) {
-  const rank = (id: string) => { const index = layout.order.indexOf(id); return index === -1 ? 1000 + all.findIndex((asset) => asset.id === id) : index }
-  return [...all].sort((a, b) => rank(a.id) - rank(b.id)).map((asset) => ({ asset, shown: layout.shown.includes(asset.id) }))
+  // Looked up by map: this runs on every Home render over a few hundred assets.
+  const saved = new Map<string, number>()
+  layout.order.forEach((id, index) => { if (!saved.has(id)) saved.set(id, index) })
+  const listed = new Map<string, number>()
+  all.forEach((asset, index) => { if (!listed.has(asset.id)) listed.set(asset.id, 1000 + index) })
+  const rank = (id: string) => saved.get(id) ?? listed.get(id)!
+  const shown = new Set(layout.shown)
+  return [...all].sort((a, b) => rank(a.id) - rank(b.id)).map((asset) => ({ asset, shown: shown.has(asset.id) }))
 }

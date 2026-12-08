@@ -14,6 +14,10 @@
     { "name": "PRICE_LIMIT", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } },
     { "name": "MONERO_LIMIT", "namespace_id": "1003", "simple": { "limit": 600, "period": 60 } }
   ],
+  "kv_namespaces": [
+    { "binding": "MARKET_PICKS", "id": "9fbcb6785a5b489ba60c170c4d01d209" }
+  ],
+  "triggers": { "crons": ["0,10,20 4,5 * * *"] },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

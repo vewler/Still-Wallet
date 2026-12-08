@@ -2,6 +2,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha3_256 } from '@noble/hashes/sha3.js'
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import { formatAmount, parseAmount, type Network } from './networks'
+import { checkFee } from './fees'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 import { aptosAddress, aptosKey } from './vault'
@@ -122,6 +123,8 @@ export async function quoteAptos(network: Network, endpoint: string, from: strin
     throw new Error(/INSUFFICIENT_BALANCE|EINSUFFICIENT/.test(simulation?.vm_status ?? '') ? 'Insufficient APT to cover the amount and network fee.' : 'The network rejected this transaction in a test run. Check the amount and balance, then try again.')
   }
   const maxGas = used * 3n / 2n + 50n
+  // The price and the gas used come from the node, this is the most the transfer can be charged.
+  checkFee(network, maxGas * gasPrice)
   if (balance < value + maxGas * gasPrice) throw new Error('Insufficient APT to cover the amount and network fee.')
   const raw = encodeTransfer({ sender, sequence, to: target, amount: value, maxGas, gasPrice, expiration })
   const expires = Date.now() + 45_000

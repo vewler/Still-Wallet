@@ -1,14 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
-import { Activity as ActivityIcon, ArrowUp, BookUser, ChevronLeft, ChevronRight, CircleHelp, Coins, FileKey, ExternalLink, EyeOff, FileText, Globe2, Heart, ShieldCheck, Info, KeyRound, Link2, LockKeyhole, PackagePlus, MessageCircle, Percent, ScanFace, Search, X, ShieldAlert, Trash2, WifiOff, Languages, Waypoints } from 'lucide-react'
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
+import { ChevronLeft, ChevronRight, ExternalLink, Search, X } from 'lucide-react'
 import { activeNetworks, defaultEndpoint, explorerUrl, networks, validateEndpoint, type Network } from '../networks'
 import { currencies, customSlippageRange, validCustomSlippage, type ActivityItem, type Currency, type Preferences } from '../storage'
 import { RefreshIcon } from './Spinner'
 import { Coin } from './Icons'
 import { Picker } from './Picker'
 import { Dialog, ErrorSlot, Notice, Slot } from './Dialog'
+import { shortAddress } from './Contacts'
+import { isDebugItem } from '../debug'
 import { tokenById } from '../tokens'
 import { arrangeAssets, popularAssets, type AssetLayout } from '../assets'
-import { deviceLanguage, languageChoice, languages, setLanguage, t, type Language } from '../i18n'
+import { dateLocale, deviceLanguage, languageChoice, languages, setLanguage, t, type Language } from '../i18n'
 import { subscribeTor, torStatus } from '../tor'
 
 export function Heading({ title, action }: { title: string; action?: ReactNode }) {
@@ -19,21 +21,34 @@ export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, refr
   mode: 'none' | 'locked' | 'wallet'; items: ActivityItem[]; hidden: boolean; canRefresh: boolean; refreshing: boolean; refresh: () => void
 }) {
   const labels = { confirmed: 'Confirmed', submitted: 'Pending', failed: 'Failed', unknown: 'Unverified', expired: 'Expired' }
+  const when = (created: number) => new Date(created).toLocaleString(dateLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   return <div className="page">
     <Heading title="Activity" action={mode === 'wallet' && <button className="round-button" aria-label={t('Check transaction status')} disabled={!canRefresh || refreshing} onClick={refresh}><RefreshIcon size={18} spinning={refreshing} /></button>} />
-    {mode === 'wallet' && items.length > 0 && <div className="token-list">{items.map((item) => {
+    {mode === 'wallet' && items.length > 0 && <div className="token-list activity-list">{items.map((item) => {
       const network = networks[item.network]
-      const symbol = tokenById(item.asset ?? '')?.symbol ?? network.symbol
-      return <a href={explorerUrl(network, 'tx', item.hash)} target="_blank" rel="noreferrer" className="token" key={item.network + item.hash}>
-        <span className="tx-icon"><Coin chain={network.chain} /><i className="tx-badge"><ArrowUp size={11} /></i></span>
-        <span className="token-name"><strong>{item.kind === 'dapp' ? item.app || t('App transaction') : item.kind === 'approval' ? t('Token permission') : item.kind === 'swap' ? t('Swap to {symbol}', { symbol: item.receive?.symbol ?? t('token') }) : t('Sent')}</strong><small>{network.name} {network.label} · {new Date(item.created).toLocaleDateString()}</small></span>
-        <span className="token-value"><strong>{hidden ? '••••' : `${item.kind === 'approval' || (item.kind === 'dapp' && /^0(\.0*)?$/.test(item.value)) ? '' : '−'}${item.value} ${symbol}`}</strong><small key={item.status} className={`tx-status tx-status--${item.status}`}>{t(labels[item.status])}</small></span>
-      </a>
+      const token = tokenById(item.asset ?? '')
+      const symbol = token?.symbol ?? network.symbol
+      const amount = `${hidden ? '••••' : item.value} ${symbol}`
+      const empty = /^0(\.0*)?$/.test(item.value)
+      // Says what happened in plain words: "Sent 0.01 BTC to bc1q…".
+      const title = item.kind === 'receive' ? t('Received {amount}', { amount })
+        : item.kind === 'dapp' ? item.app || t('App transaction')
+        : item.kind === 'approval' ? t('Token permission')
+        : item.kind === 'swap' ? t('Swapped {amount} for {symbol}', { amount, symbol: item.receive?.symbol ?? t('token') })
+        : t('Sent {amount} to {address}', { amount, address: shortAddress(item.to) })
+      // A swap between networks isn't done when its deposit confirms: it shows Swapping until the coins arrive, or Refunded if they came back.
+      const swapState = item.kind === 'swap' && item.status === 'confirmed' ? item.swap?.state : undefined
+      const status = swapState === 'pending' ? 'submitted' : swapState === 'refunded' || swapState === 'failed' ? 'failed' : item.status
+      const statusLabel = swapState === 'pending' ? 'Swapping' : swapState === 'refunded' ? 'Refunded' : labels[status]
+      const row = <>
+        <Coin chain={network.chain} />
+        <span className="token-name"><strong>{title}</strong><small>{item.kind === 'dapp' ? !empty && `${amount} · ` : (token || item.kind === 'approval') && `${network.name} · `}{when(item.created)} · <span key={statusLabel} className={`tx-status tx-status--${status}`}>{t(statusLabel)}</span></small></span>
+      </>
+      // Debug mode transfers never happened: same row, it just doesn't open the explorer.
+      return <a href={explorerUrl(network, 'tx', item.hash)} target="_blank" rel="noreferrer" className="token" key={item.network + item.hash} onClick={(event) => { if (isDebugItem(item)) event.preventDefault() }}>{row}</a>
     })}</div>}
     {(mode !== 'wallet' || items.length === 0) && <div className="empty-state">
-      <span className="empty-icon">{mode === 'locked' ? <LockKeyhole size={26} /> : <ActivityIcon size={26} />}</span>
-      <h2>{mode === 'locked' ? t('Unlock to view activity') : mode === 'none' ? t('No wallet yet') : t('No activity yet')}</h2>
-      <p>{mode === 'locked' ? t('Your activity shows up after you unlock Still.') : mode === 'none' ? t('Set up a wallet to send and receive.') : t('Transfers you send from Still will show up here.')}</p>
+      <p>{mode === 'locked' ? t('Your activity shows up after you unlock Still.') : mode === 'none' ? t('Set up a wallet to send and receive.') : t('Nothing sent yet. Received coins show up on Home, not here.')}</p>
     </div>}
   </div>
 }
@@ -103,11 +118,10 @@ export function NetworksPage({ preferences, layout, edit }: {
         return <button key={network.id} className="row network-row" onClick={() => edit(network)}>
           <Coin chain={network.chain} />
           <span className="row-text">
-            <strong>{network.name}{custom && <span className="network-badge">{t('Custom')}</span>}</strong>
-            <small>{custom ? new URL(custom).host : t('Still gateway')}</small>
+            <strong>{network.name}</strong>
+            <small>{custom ? `${t('Custom')} · ${new URL(custom).host}` : t('Still gateway')}</small>
           </span>
           <span className={`network-status network-status--${status.state}`}>
-            <span className="network-dot" />
             {status.state === 'ok' ? `${status.ms} ms` : status.state === 'down' ? t('Offline') : status.state === 'paused' ? t('Paused') : t('Checking')}
           </span>
           <ChevronRight size={18} className="row-chevron" />
@@ -116,7 +130,7 @@ export function NetworksPage({ preferences, layout, edit }: {
     </div>
     </>}
     {!needle && <p className="manage-more">{t('Search to find more networks')}</p>}
-    <div className="network-note"><Info size={16} /><p>{t('The Still gateway and its chain provider can see your network requests. A custom RPC connects straight from your browser to the provider you choose. Tap a network to change it.')}</p></div>
+    <div className="network-note"><p>{t('The Still gateway and its chain provider can see your network requests. A custom RPC connects straight from your browser to the provider you choose. Tap a network to change it.')}</p></div>
   </div>
 }
 
@@ -165,18 +179,21 @@ export function RpcDialog({ network, current, offline, close, save, test }: {
   </Dialog>
 }
 
-function Setting({ icon, title, detail, children }: { icon: ReactNode; title: string; detail?: string; children: ReactNode }) {
-  return <div className="row"><span className="row-icon">{icon}</span><span className="row-text"><strong>{t(title)}</strong>{detail && <small>{t(detail)}</small>}</span>{children}</div>
+function Setting({ title, detail, children }: { title: string; detail?: string; children: ReactNode }) {
+  return <div className="row"><span className="row-text"><strong>{t(title)}</strong>{detail && <small>{t(detail)}</small>}</span>{children}</div>
 }
 
-/** Rows ripple in top to bottom. With fromScreen the ripple starts at the first row on screen, so coming back low on the page doesn't wait on the rows above. */
-export function staggerSettings(root: ParentNode, fromScreen = false) {
-  const rows = [...root.querySelectorAll<HTMLElement>('.group-label, .group > *')]
-  const first = fromScreen ? Math.max(0, rows.findIndex((row) => row.getBoundingClientRect().bottom > 0)) : 0
-  rows.forEach((row, index) => { row.style.animationDelay = `${Math.max(0, index - first) * 17.5}ms` })
+/** A row that opens something. The value, when there is one, sits on the right. */
+function Link({ title, value, detail, danger, external, href, open }: { title: string; value?: string; detail?: string; danger?: boolean; external?: boolean; href?: string; open?: () => void }) {
+  const body = <><span className="row-text"><strong className={danger ? 'danger-text' : undefined}>{title}</strong>{detail && <small>{detail}</small>}</span>{value && <span className="row-value">{value}</span>}{external ? <ExternalLink size={16} className="row-chevron" /> : <ChevronRight size={18} className="row-chevron" />}</>
+  return href ? <a className="row" href={href}>{body}</a> : <button className="row" onClick={open}>{body}</button>
 }
 
-export function SettingsPage({ contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, passkey, togglePasskey, changePassword, apps, appCount = 0, toggleTor }: {
+export function SettingsPage({ languageFailed, contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, passkey, togglePasskey, changePassword, apps, appCount = 0, toggleTor, debug, openDebug }: {
+  /** Debug mode: fake balances and transfers. */
+  debug: boolean; openDebug: () => void
+  /** The picked language's file didn't load. */
+  languageFailed: () => void
   /** Opens the custom slippage dialog. */
   slippage: () => void
   /** Import a token by its contract address. */
@@ -194,65 +211,66 @@ export function SettingsPage({ contacts, openContacts, importToken, phrase, slip
   /** Confirm before leaving for the ow2 About page or Discord. */
   leave: (to: 'about' | 'discord') => void
 }) {
-  // One stagger for the whole page.
-  const page = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => staggerSettings(page.current!), [])
   const tor = useSyncExternalStore(subscribeTor, torStatus)
-  return <div ref={page} className="page settings-page">
+  return <div className="page settings-page">
     <Heading title="Settings" />
     <p className="group-label">{t('Privacy')}</p>
     <div className="group">
-      <Setting icon={<EyeOff size={19} />} title="Hide balances" detail="Mask amounts across the app">
+      <Setting title="Hide balances">
         <button className="toggle" type="button" role="switch" aria-label={t('Hide balances')} aria-checked={preferences.hide} onClick={() => update({ hide: !preferences.hide })}><span /></button>
       </Setting>
-      <Setting icon={<WifiOff size={19} />} title="Pause network requests" detail="Receive addresses stay available">
+      <Setting title="Hide addresses">
+        <button className="toggle" type="button" role="switch" aria-label={t('Hide addresses')} aria-checked={preferences.hideAddresses} onClick={() => update({ hideAddresses: !preferences.hideAddresses })}><span /></button>
+      </Setting>
+      <Setting title="Pause network requests" detail="Receive addresses stay available">
         <button className="toggle" type="button" role="switch" aria-label={t('Pause network requests')} aria-checked={preferences.offline} onClick={() => update({ offline: !preferences.offline })}><span /></button>
       </Setting>
-      <Setting icon={<Waypoints size={19} />} title="Route through Tor" detail={tor === 'connecting' ? 'Connecting to Tor…' : tor === 'on' ? 'Every request goes through Tor' : tor === 'failed' ? 'Can’t reach Tor, requests wait until it connects' : 'Hide your IP from every server'}>
+      <Setting title="Route through Tor" detail={tor === 'connecting' ? 'Connecting to Tor…' : tor === 'on' ? 'Every request goes through Tor' : tor === 'failed' ? 'Can’t reach Tor, requests wait until it connects' : 'Hide your IP from every server'}>
         <button className="toggle" type="button" role="switch" aria-label={t('Route through Tor')} aria-checked={tor !== 'off'} onClick={toggleTor}><span /></button>
       </Setting>
-      {passkey !== undefined && <Setting icon={<ScanFace size={19} />} title="Face ID unlock" detail="Unlock with a passkey, your password still works">
+      {passkey !== undefined && <Setting title="Face ID unlock" detail="Unlock with a passkey, your password still works">
         <button className="toggle" type="button" role="switch" aria-label={t('Face ID unlock')} aria-checked={passkey} onClick={togglePasskey}><span /></button>
       </Setting>}
-      <Setting icon={<ShieldAlert size={19} />} title="Account protection" detail="Erase this wallet after 5 wrong passwords">
+      <Setting title="Account protection" detail="Erase this wallet after 5 wrong passwords">
         <button className="toggle" type="button" role="switch" aria-label={t('Account protection')} aria-checked={preferences.protect} onClick={protect}><span /></button>
       </Setting>
-      <Setting icon={<Coins size={19} />} title="Currency">
+      <Setting title="Currency">
         <Picker compact label={t('Display currency')} value={preferences.currency} onChange={(currency: Currency) => update({ currency })}
           options={currencies.map((code) => ({ value: code, label: code.toUpperCase() }))} />
       </Setting>
-      <Setting icon={<Languages size={19} />} title="Language">
-        <Picker compact label={t('Language')} value={languageChoice()} onChange={(value: Language | 'auto') => void setLanguage(value)}
+      <Setting title="Language">
+        <Picker compact label={t('Language')} value={languageChoice()} onChange={(value: Language | 'auto') => void setLanguage(value).catch(languageFailed)}
           options={[{ value: 'auto' as const, label: t('Auto'), sub: languages.find(([code]) => code === deviceLanguage())![1] }, ...languages.map(([value, label]) => ({ value, label }))]} />
       </Setting>
-      <Setting icon={<LockKeyhole size={19} />} title="Auto-lock">
+      <Setting title="Auto-lock">
         <Picker compact label={t('Auto-lock interval')} value={preferences.autoLock} onChange={(autoLock: number) => update({ autoLock })}
           options={[0, 1, 5, 15, 30].map((value) => ({ value, label: value ? t('{count} min', { count: value }) : t('Instant') }))} />
       </Setting>
     </div>
-    <p className="group-label">{t('Advanced')}</p>
+    <p className="group-label">{t('Tools')}</p>
     <div className="group">
-      {mode === 'wallet' && <button className="row" onClick={openContacts}><span className="row-icon"><BookUser size={19} /></span><span className="row-text"><strong>{t('Address book')}</strong><small>{contacts === 1 ? t('1 contact') : contacts ? t('{count} contacts', { count: contacts }) : t('Save addresses you send to')}</small></span><ChevronRight size={18} className="row-chevron" /></button>}
-      {mode === 'wallet' && <button className="row" onClick={importToken}><span className="row-icon"><PackagePlus size={19} /></span><span className="row-text"><strong>{t('Import token')}</strong><small>{t('Add a token by its contract address')}</small></span><ChevronRight size={18} className="row-chevron" /></button>}
-      <button className="row" onClick={slippage}><span className="row-icon"><Percent size={19} /></span><span className="row-text"><strong>{t('Custom slippage')}</strong><small>{preferences.slippage ? t('{value} in Max slippage', { value: slippagePercent(preferences.slippage) }) : t('Not set')}</small></span><ChevronRight size={18} className="row-chevron" /></button>
-      {mode === 'wallet' && apps && <button className="row" onClick={apps}><span className="row-icon"><Link2 size={19} /></span><span className="row-text"><strong>{t('Connected apps')}</strong><small>{appCount ? t('{count} connected', { count: appCount }) : 'WalletConnect'}</small></span><ChevronRight size={18} className="row-chevron" /></button>}
-      <a className="row" href="#networks"><span className="row-icon"><Globe2 size={19} /></span><span className="row-text"><strong>{t('Networks')}</strong><small>{t('RPC providers')}</small></span><ChevronRight size={18} className="row-chevron" /></a>
+      {mode === 'wallet' && <Link title={t('Address book')} value={contacts === 1 ? t('1 contact') : contacts ? t('{count} contacts', { count: contacts }) : undefined} open={openContacts} />}
+      {mode === 'wallet' && <Link title={t('Import token')} open={importToken} />}
+      <Link title={t('Custom slippage')} value={preferences.slippage ? slippagePercent(preferences.slippage) : t('Not set')} open={slippage} />
+      {mode === 'wallet' && apps && <Link title={t('Connected apps')} value={appCount ? t('{count} connected', { count: appCount }) : 'WalletConnect'} open={apps} />}
+      <Link title={t('Networks')} href="#networks" />
+      {mode === 'wallet' && <Link title={t('Debug mode')} value={debug ? t('On') : undefined} open={openDebug} />}
     </div>
     <p className="group-label">{t('This device')}</p>
     <div className="group">
-      <button className="row" onClick={mode === 'wallet' ? lock : setup}><span className="row-icon"><KeyRound size={19} /></span><span className="row-text"><strong>{mode === 'none' ? t('Set up wallet') : mode === 'locked' ? t('Unlock wallet') : t('Lock wallet')}</strong><small>{mode === 'none' ? t('Create or restore a wallet') : t('Vault is password protected')}</small></span><ChevronRight size={18} className="row-chevron" /></button>
-      {mode === 'wallet' && <button className="row" onClick={changePassword}><span className="row-icon"><LockKeyhole size={19} /></span><span className="row-text"><strong>{t('Change pass\u2060word')}</strong><small>{t('Enter your current one to set a new one')}</small></span><ChevronRight size={18} className="row-chevron" /></button>}
-      {mode === 'wallet' && <button className="row" onClick={phrase}><span className="row-icon"><FileKey size={19} /></span><span className="row-text"><strong>{t('Recovery phrase')}</strong><small>{t('View your secret words, needs your password')}</small></span><ChevronRight size={18} className="row-chevron" /></button>}
-      {mode === 'wallet' && <button className="row" onClick={remove}><span className="row-icon danger-text"><Trash2 size={19} /></span><span className="row-text"><strong className="danger-text">{t('Delete wallet')}</strong><small>{t('Erase all wallets and data from this browser')}</small></span><ChevronRight size={18} className="row-chevron" /></button>}
+      <Link title={mode === 'none' ? t('Set up wallet') : mode === 'locked' ? t('Unlock wallet') : t('Lock wallet')} open={mode === 'wallet' ? lock : setup} />
+      {mode === 'wallet' && <Link title={t('Change pass⁠word')} open={changePassword} />}
+      {mode === 'wallet' && <Link title={t('Recovery phrase')} open={phrase} />}
+      {mode === 'wallet' && <Link title={t('Delete wallet')} detail={t('Erase all wallets and data from this browser')} danger open={remove} />}
     </div>
     <p className="group-label">{t('About')}</p>
     <div className="group">
-      <button className="row" onClick={() => leave('about')}><span className="row-icon"><Info size={19} /></span><span className="row-text"><strong>{t('About Still')}</strong></span><ExternalLink size={16} className="row-chevron" /></button>
-      <button className="row" onClick={() => leave('discord')}><span className="row-icon"><MessageCircle size={19} /></span><span className="row-text"><strong>Discord</strong></span><ExternalLink size={16} className="row-chevron" /></button>
-      <a className="row" href="#faq"><span className="row-icon"><CircleHelp size={19} /></span><span className="row-text"><strong>FAQ</strong></span><ChevronRight size={18} className="row-chevron" /></a>
-      <a className="row" href="#privacy"><span className="row-icon"><ShieldCheck size={19} /></span><span className="row-text"><strong>{t('Privacy Policy')}</strong></span><ChevronRight size={18} className="row-chevron" /></a>
-      <a className="row" href="#terms"><span className="row-icon"><FileText size={19} /></span><span className="row-text"><strong>{t('Terms of Service')}</strong></span><ChevronRight size={18} className="row-chevron" /></a>
-      <button className="row" onClick={credits}><span className="row-icon"><Heart size={19} /></span><span className="row-text"><strong>{t('Credits')}</strong></span><ChevronRight size={18} className="row-chevron" /></button>
+      <Link title={t('About Still')} external open={() => leave('about')} />
+      <Link title="Discord" external open={() => leave('discord')} />
+      <Link title="FAQ" href="#faq" />
+      <Link title={t('Privacy Policy')} href="#privacy" />
+      <Link title={t('Terms of Service')} href="#terms" />
+      <Link title={t('Credits')} open={credits} />
     </div>
     <p className="version">{t('Still Wallet by ow2')}</p>
   </div>

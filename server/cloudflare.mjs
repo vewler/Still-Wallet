@@ -1,6 +1,7 @@
 import { createServer } from 'node:http'
 import { httpServerHandler } from 'cloudflare:node'
-import { createGateway } from './gateway.ts'
+import { env as bindings } from 'cloudflare:workers'
+import { clientKey, createGateway } from './gateway.ts'
 import { isMoneroPath, moneroProxy, moneroUpstream } from './monero.ts'
 import { networks } from '../src/networks.ts'
 
@@ -14,7 +15,8 @@ const gateway = createGateway(
     ...(String(input).includes('coingecko.com') ? { cf: { cacheEverything: true, cacheTtlByStatus: { '200-299': coingeckoTtl(String(input)), '400-599': 0 } } } : {}),
     // Token lists for discovery: short edge cache, these APIs rate-limit shared IPs too.
     ...(/blockscout\.com|routescan\.io|trongrid\.io|pancakeswap\.finance|tokens\.uniswap\.org/.test(String(input)) ? { cf: { cacheEverything: true, cacheTtl: 60, cacheTtlByStatus: { '200-299': 60, '400-599': 0 } } } : {}),
-  }),
+  }),  // Landing market lists, picked once a day and kept in KV so every location shows the same ones.
+  bindings.MARKET_PICKS,
 )
 const monero = moneroUpstream(process.env, networks['monero-main'].rpc)
 // Edge cache as long as the data stays useful: charts barely move, spot prices do.
@@ -50,18 +52,48 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 `
 
 // Per-IP budgets in Cloudflare's shared rate limiter. Imported-token prices each cost a CoinGecko call, so they get a tight one.
+// Same numbers as wrangler.jsonc, used per isolate when the shared limiter errors.
+const limits = { MONERO_LIMIT: 600, PRICE_LIMIT: 30, API_LIMIT: 1200 }
+const fallback = new Map()
+function overFallback(name, client) {
+  const now = Date.now()
+  if (fallback.size > 10_000) for (const [key, entry] of fallback) if (entry.reset <= now) fallback.delete(key)
+  const key = `${name} ${client}`
+  const entry = fallback.get(key)
+  if (!entry || entry.reset <= now) { fallback.set(key, { count: 1, reset: now + 60_000 }); return false }
+  return ++entry.count > limits[name]
+}
 async function overLimit(request, env, url) {
-  const client = request.headers.get('cf-connecting-ip') ?? 'unknown'
-  const limiter = isMoneroPath(url.pathname) ? env.MONERO_LIMIT : url.pathname === '/api/market/token-prices' ? env.PRICE_LIMIT : env.API_LIMIT
-  if (!limiter) return false
-  try { return !(await limiter.limit({ key: client })).success } catch { return false }
+  // IPv6 counted per /64, one user's block.
+  const client = clientKey(request.headers.get('cf-connecting-ip') ?? 'unknown')
+  const name = isMoneroPath(url.pathname) ? 'MONERO_LIMIT' : url.pathname === '/api/market/token-prices' ? 'PRICE_LIMIT' : 'API_LIMIT'
+  const limiter = env[name]
+  if (!limiter) return overFallback(name, client)
+  try { return !(await limiter.limit({ key: client })).success } catch { return overFallback(name, client) }
 }
 const tooMany = () => new Response('{"error":"RPC request rejected"}', {
   status: 429, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '60', 'X-Content-Type-Options': 'nosniff' },
 })
 
+// Same value as public/_headers, which only reaches static files. API replies and errors get it here.
+const hsts = 'max-age=63072000; includeSubDomains; preload'
+
+const gone = () => new Response('Not found', {
+  status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Strict-Transport-Security': hsts },
+})
+
+// Monero replies go straight through as streams, the node adapter would copy every block batch.
+async function answer(request, env, context, url) {
+  if (url.pathname !== '/api/health' && await overLimit(request, env, url)) return tooMany()
+  if (isMoneroPath(url.pathname)) return moneroProxy(request, monero)
+  return node.fetch(request, env, context)
+}
+
 export default {
-  // Monero replies go straight through as streams, the node adapter would copy every block batch.
+  // Crons at 04:xx and 05:xx UTC, one of them is 00:xx in New York (summer or winter time). The run picks the day's lists.
+  async scheduled(controller, env, context) {
+    context.waitUntil(gateway.refreshPicks(controller.scheduledTime))
+  },
   async fetch(request, env, context) {
     const url = new URL(request.url)
     if (!homeHosts.has(url.hostname)) {
@@ -69,9 +101,15 @@ export default {
       return Response.redirect(home + url.pathname + url.search, 301)
     }
     if (url.protocol === 'http:') return Response.redirect(home + url.pathname + url.search, 301)
-    if (!workerPath.test(url.pathname)) return env.ASSETS.fetch(request)
-    if (url.pathname !== '/api/health' && await overLimit(request, env, url)) return tooMany()
-    if (isMoneroPath(url.pathname)) return moneroProxy(request, monero)
-    return node.fetch(request, env, context)
+    if (!workerPath.test(url.pathname)) {
+      const file = await env.ASSETS.fetch(request)
+      // A build file that is gone (a tab from before a deploy asks for it) must not get the single page fallback: that is the home page with a script's URL.
+      if (url.pathname.startsWith('/assets/') && (file.headers.get('content-type') ?? '').includes('text/html')) return gone()
+      return file
+    }
+    const reply = await answer(request, env, context, url)
+    const secured = new Response(reply.body, reply)
+    secured.headers.set('Strict-Transport-Security', hsts)
+    return secured
   },
 }

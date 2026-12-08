@@ -8,13 +8,16 @@ import { privateFetch } from './rpc'
 
 type Params = unknown
 
-/** personal_sign carries hex; show it as text when it is text. */
+// Right-to-left overrides and invisible characters can make text read differently from what gets signed.
+const hiddenCharacters = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/
+
+/** personal_sign carries hex; show it as text when it is plain text, otherwise as the hex itself. */
 export function readableMessage(value: string) {
-  if (!isHex(value)) return value
+  if (!isHex(value)) return hiddenCharacters.test(value) ? `0x${Array.from(new TextEncoder().encode(value), (byte) => byte.toString(16).padStart(2, '0')).join('')}` : value
   try {
     const text = hexToString(value)
     // eslint-disable-next-line no-control-regex
-    if (!/[\u0000-\u0008\u000e-\u001f�]/.test(text)) return text
+    if (!/[\u0000-\u0008\u000e-\u001f�]/.test(text) && !hiddenCharacters.test(text)) return text
   } catch { /* Fall back to hex. */ }
   return value
 }
@@ -140,6 +143,8 @@ type Compiled = {
   instructions?: { programAddressIndex: number; data?: Uint8Array }[]
   instructionHeaders?: { programAccountIndex: number }[]
   instructionPayloads?: { instructionData: Uint8Array }[]
+  /** Version 0: accounts pulled in from lookup tables, not listed in staticAccounts. */
+  addressTableLookups?: unknown[]
 }
 
 /** Programs and risky instructions a transaction calls directly. */
@@ -160,7 +165,7 @@ function readInstructions(value: string) {
       if (kind === 1 || kind === 10) authority = true
     } else if (!KNOWN_PROGRAMS.has(program)) unknown++
   }
-  return { approve, authority, unknown, accounts: message.staticAccounts }
+  return { approve, authority, unknown, accounts: message.staticAccounts, lookups: (message.addressTableLookups?.length ?? 0) > 0 }
 }
 
 type TokenState = { mint: string; owner: string; amount: bigint; delegate?: string }
@@ -176,7 +181,11 @@ function readTokenAccount(data?: [string, string] | string[]): TokenState | unde
 }
 
 type RpcAccount = { lamports: number; owner: string; data: [string, string] } | null
-type SolanaPreview = { fails: boolean; failed: boolean; change?: bigint; tokens: { mint: string; symbol?: string; decimals?: number; change: bigint }[]; approve: boolean; authority: boolean; unknown: number }
+type SolanaPreview = {
+  fails: boolean; failed: boolean; change?: bigint; tokens: { mint: string; symbol?: string; decimals?: number; change: bigint }[]; approve: boolean; authority: boolean; unknown: number
+  /** Not every token account could be watched, so a token could leave without showing here. */
+  partial?: boolean
+}
 
 /** Test-run Solana transactions and show what leaves the wallet: SOL, tokens, and permissions handed out. */
 export async function previewSolana(owner: string, endpoint: string, transactions: string[], signal: AbortSignal): Promise<SolanaPreview> {
@@ -191,9 +200,12 @@ export async function previewSolana(owner: string, endpoint: string, transaction
   ])
   // Accounts the transactions name first, the simulation only returns up to 100.
   const named = new Set(read.flatMap((entry) => entry.accounts))
-  const accounts = owned.flatMap((list) => list.value).map((entry) => ({ address: entry.pubkey, before: readTokenAccount(entry.account.data) }))
+  const held = owned.flatMap((list) => list.value).map((entry) => ({ address: entry.pubkey, before: readTokenAccount(entry.account.data) }))
     .filter((entry): entry is { address: string; before: TokenState } => Boolean(entry.before))
-    .sort((a, b) => Number(named.has(b.address)) - Number(named.has(a.address))).slice(0, 60)
+    .sort((a, b) => Number(named.has(b.address)) - Number(named.has(a.address)))
+  const accounts = held.slice(0, 60)
+  // Accounts from lookup tables aren't named above, so with more than 60 one of them could be left out.
+  if (held.length > accounts.length && (read.some((entry) => entry.lookups) || held.slice(60).some((entry) => named.has(entry.address)))) result.partial = true
   const changes = new Map<string, bigint>()
   let change = 0n
   for (const transaction of transactions) {
@@ -257,12 +269,31 @@ export function solanaMessage(params: Params) {
   if (typeof message !== 'string' || !message) throw new Error('The app sent an unreadable message.')
   let bytes: Uint8Array
   try { bytes = base58.decode(message) } catch { throw new Error('The app sent an unreadable message.') }
-  if (offchainPrefix.every((byte, index) => bytes[index] === byte)) return { bytes, text: message }
+  const offchain = offchainPrefix.every((byte, index) => bytes[index] === byte)
+  // An off-chain message carries its text inside: show that text, never the encoded blob.
+  const body = offchain ? offchainText(bytes) : bytes
   let text: string
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { text = '' }
+  try { text = body ? new TextDecoder('utf-8', { fatal: true }).decode(body) : '' } catch { text = '' }
   // eslint-disable-next-line no-control-regex
-  if (!text.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text)) throw new Error('This message isn’t readable text, so Still won’t sign it. It could be a hidden transaction.')
+  if (!text.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text) || hiddenCharacters.test(text)) throw new Error('This message isn’t readable text, so Still won’t sign it. It could be a hidden transaction.')
   return { bytes, text }
+}
+
+/** Off-chain message version 0: prefix, version, app domain, format, signers, length, text. Undefined if it doesn't parse. */
+function offchainText(bytes: Uint8Array) {
+  let at = offchainPrefix.length
+  if (bytes[at++] !== 0) return
+  at += 32
+  const format = bytes[at++]
+  if (format === undefined || format > 2) return
+  const signers = bytes[at++]
+  if (!signers) return
+  at += signers * 32
+  if (at + 2 > bytes.length) return
+  const length = bytes[at] | bytes[at + 1] << 8
+  at += 2
+  if (!length || at + length !== bytes.length) return
+  return bytes.subarray(at)
 }
 
 export async function signSolanaMessage(session: Session, params: Params) {

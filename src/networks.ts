@@ -1,3 +1,4 @@
+import { gatewayOrigin } from './api.ts'
 export type Chain = 'bitcoin' | 'ethereum' | 'solana' | 'bnb' | 'xrp' | 'hyperevm' | 'base' | 'monero' | 'dogecoin' | 'tron' | 'litecoin' | 'avalanche' | 'polygon' | 'arbitrum' | 'optimism'
   | 'ethereumclassic' | 'sonic' | 'cronos' | 'mantle' | 'flare' | 'zksync' | 'scroll' | 'sui' | 'aptos' | L1Chain
   | 'bitcoincash' | 'dash' | 'zcash' | 'kaspa'
@@ -58,7 +59,7 @@ export const networks: Record<NetworkId, Network> = {
   'optimism-main': { id: 'optimism-main', chain: 'optimism', name: 'Optimism', label: 'Mainnet', symbol: 'ETH', priceId: 'ethereum', decimals: 18, rpc: 'https://optimism-rpc.publicnode.com', chainId: 10, explorer: 'https://optimistic.etherscan.io' },
   'zksync-main': { id: 'zksync-main', chain: 'zksync', name: 'ZKsync', label: 'Era', symbol: 'ETH', priceId: 'ethereum', decimals: 18, rpc: 'https://mainnet.era.zksync.io', chainId: 324, explorer: 'https://explorer.zksync.io' },
   'scroll-main': { id: 'scroll-main', chain: 'scroll', name: 'Scroll', label: 'Mainnet', symbol: 'ETH', priceId: 'ethereum', decimals: 18, rpc: 'https://rpc.scroll.io', chainId: 534352, explorer: 'https://scrollscan.com' },
-  'ethereumclassic-main': { id: 'ethereumclassic-main', chain: 'ethereumclassic', name: 'Ethereum Classic', label: 'Mainnet', symbol: 'ETC', priceId: 'ethereum-classic', decimals: 18, rpc: 'https://etc.drpc.org', chainId: 61, explorer: 'https://etc.blockscout.com' },
+  'ethereumclassic-main': { id: 'ethereumclassic-main', chain: 'ethereumclassic', name: 'Ethereum Classic', label: 'Mainnet', symbol: 'ETC', priceId: 'ethereum-classic', decimals: 18, rpc: 'https://etc.etcdesktop.com', chainId: 61, explorer: 'https://etc.blockscout.com' },
   'sonic-main': { id: 'sonic-main', chain: 'sonic', name: 'Sonic', label: 'Mainnet', symbol: 'S', priceId: 'sonic-3', decimals: 18, rpc: 'https://rpc.soniclabs.com', chainId: 146, explorer: 'https://sonicscan.org' },
   'cronos-main': { id: 'cronos-main', chain: 'cronos', name: 'Cronos', label: 'EVM', symbol: 'CRO', priceId: 'crypto-com-chain', decimals: 18, rpc: 'https://evm.cronos.org', chainId: 25, explorer: 'https://explorer.cronos.org' },
   'mantle-main': { id: 'mantle-main', chain: 'mantle', name: 'Mantle', label: 'Mainnet', symbol: 'MNT', priceId: 'mantle', decimals: 18, rpc: 'https://rpc.mantle.xyz', chainId: 5000, explorer: 'https://mantlescan.xyz' },
@@ -114,8 +115,8 @@ export function addressFor(network: Network, addresses: Addresses) {
 
 export function defaultEndpoint(network: Network) {
   // The Still proxy for monerod sits at the site root, see server/monero.ts.
-  if (network.chain === 'monero') return location.origin
-  return new URL(`/api/rpc/${network.id}`, location.origin).href
+  if (network.chain === 'monero') return gatewayOrigin()
+  return new URL(`/api/rpc/${network.id}`, gatewayOrigin()).href
 }
 
 export function explorerUrl(network: Network, type: 'address' | 'tx', value: string) {
@@ -140,9 +141,21 @@ export function explorerUrl(network: Network, type: 'address' | 'tx', value: str
   return `${network.explorer}/${type}/${encodeURIComponent(value)}${network.explorerQuery ?? ''}`
 }
 
+/** What people type as an amount: "0,5", ".5", "5." and spaces around it all mean a plain decimal. Thousands separators are refused, they can't be told apart from decimals. */
+export function cleanAmount(text: string) {
+  let value = text.trim()
+  if (value.length > 36) throw new Error('Enter a positive amount using a decimal point.')
+  const marks = value.match(/[.,]/g)?.length ?? 0
+  if (marks > 1 && /^\d[\d.,]*\d$/.test(value)) throw new Error('Enter the amount without thousands separators, like 1000.5.')
+  value = value.replace(',', '.')
+  if (/^\.\d/.test(value)) value = `0${value}`
+  if (/^\d+\.$/.test(value)) value = value.slice(0, -1)
+  if (!/^\d+(?:\.\d+)?$/.test(value)) throw new Error('Enter a positive amount using a decimal point.')
+  return value
+}
+
 export function parseAmount(text: string, decimals: number) {
-  if (text.length > 36 || !/^\d+(?:\.\d+)?$/.test(text)) throw new Error('Enter a positive amount using a decimal point.')
-  const [whole, fraction = ''] = text.split('.')
+  const [whole, fraction = ''] = cleanAmount(text).split('.')
   if (fraction.length > decimals) throw new Error(`Use up to ${decimals} decimal places.`)
   const amount = BigInt(whole + fraction.padEnd(decimals, '0'))
   if (!amount) throw new Error('Enter an amount greater than zero.')
@@ -166,4 +179,18 @@ export function validateEndpoint(value: string, chain?: Chain) {
   // The Monero wallet's HTTP client drops any path, so a node behind one would silently fail.
   if (chain === 'monero' && (url.pathname !== '/' || url.search)) throw new Error('Monero nodes can’t have a path. Use just the address and port, like https://node.example:18089.')
   return url.href
+}
+
+/** Rough address shapes for the address book and debug mode, the real check runs when you send. */
+export const addressShapes: Partial<Record<Network['chain'], RegExp>> = {
+  bitcoin: /^(bc1[02-9ac-hj-np-z]{8,87}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/i,
+  litecoin: /^(ltc1[02-9ac-hj-np-z]{8,87}|[LM3][1-9A-HJ-NP-Za-km-z]{25,34})$/i,
+  dogecoin: /^[DA9][1-9A-HJ-NP-Za-km-z]{25,34}$/,
+  solana: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/,
+  tron: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
+  xrp: /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/,
+  monero: /^[48][1-9A-HJ-NP-Za-km-z]{94,105}$/,
+  sui: /^0x[\da-fA-F]{1,64}$/,
+  aptos: /^0x[\da-fA-F]{1,64}$/,
+  cardano: /^addr1[02-9ac-hj-np-z]{53,150}$/,
 }

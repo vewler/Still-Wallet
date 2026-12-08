@@ -58,10 +58,11 @@ let dictionary: Dictionary = {}
 let request = 0
 const listeners = new Set<() => void>()
 
-async function apply(language: Language) {
+async function apply(language: Language, loaded?: () => void) {
   const id = ++request
   const next = language === 'en' ? {} : (await loaders[language]()).default
   if (id !== request) return
+  loaded?.()
   dictionary = next
   current = language
   document.documentElement.lang = language
@@ -74,17 +75,25 @@ export const languageReady = apply(choice === 'auto' ? deviceLanguage() : choice
 /** 'auto' follows the device. */
 export function languageChoice() { return choice }
 
+/** Loads the language first and only then saves the choice. Throws when its file can't load (no connection), with nothing changed. */
 export async function setLanguage(next: Language | 'auto') {
-  choice = next
-  try {
-    if (next === 'auto') localStorage.removeItem(KEY)
-    else localStorage.setItem(KEY, next)
-  } catch { /* Keep it for this visit. */ }
-  await apply(next === 'auto' ? deviceLanguage() : next)
+  await apply(next === 'auto' ? deviceLanguage() : next, () => {
+    choice = next
+    try {
+      if (next === 'auto') localStorage.removeItem(KEY)
+      else localStorage.setItem(KEY, next)
+    } catch { /* Keep it for this visit. */ }
+  })
 }
 
 // The device language can change while the app is open.
 addEventListener('languagechange', () => { if (choice === 'auto') void apply(deviceLanguage()).catch(() => undefined) })
+
+/** Locale for dates and times: the app language, in the device's own flavor of it when they match (en-GB keeps 24h time). `english` is what English falls back to. */
+export function dateLocale(english?: string) {
+  if (current === 'en' && english) return english
+  return (navigator.languages?.length ? navigator.languages : [navigator.language]).find((tag) => tag?.toLowerCase().split('-')[0] === current) ?? current
+}
 
 /** Re-render on language change. */
 export function useLanguage() {
@@ -95,6 +104,64 @@ export function useLanguage() {
 export function t(text: string, values?: Record<string, string | number>) {
   const out = dictionary[text] ?? text
   return values ? out.replace(/\{(\w+)\}/g, (match, key: string) => key in values ? String(values[key]) : match) : out
+}
+
+// Errors with a coin, a network or an amount inside are thrown as finished English text, so they match no key.
+// These are the sentences they were built from. More specific ones first.
+const errorShapes = [
+  'Use up to {decimals} decimal places.',
+  'Enter at least {amount} {symbol}.',
+  'Enter a valid {name} mainnet address.',
+  'Enter a valid {name} address ({hint}).',
+  'Enter a valid {network} address.',
+  'Enter a valid address starting with {prefix}1.',
+  'Enter a valid {network} token contract address.',
+  'No token found at this address on {network}. Check the network and address.',
+  "That is the {symbol} contract itself. Tokens sent there are lost; use the recipient's wallet address.",
+  'Insufficient {symbol} to cover the amount and network fee.',
+  'Insufficient {symbol} to cover the network fee.',
+  'Insufficient {symbol} to cover this transfer.',
+  'Insufficient {symbol} to cover this swap.',
+  'Insufficient {symbol} in your associated token account.',
+  'Insufficient ALGO. {amount} ALGO stays locked as the minimum balance.',
+  'Insufficient NEAR. {amount} NEAR stays locked for account storage.',
+  'Insufficient XLM. Stellar keeps {amount} XLM locked as the account reserve.',
+  'Insufficient {symbol}. Receive some first to activate this address.',
+  'Insufficient {symbol}. Receive some {coin} first to activate this address.',
+  'Insufficient confirmed {symbol} in the available inputs to cover this amount and fee.',
+  'There is no confirmed {symbol} to spend from this address.',
+  'Send at least {amount} XRP to activate this address.',
+  'Keep the memo under {count} bytes.',
+  '{name} memos fit up to {count} bytes.',
+  '{name} transfers from Still don’t carry a memo.',
+  '{name} transfers don’t carry a memo.',
+  'The {name} fee quote expired. Request another quote.',
+  'The {name} quote expired. Request another quote.',
+  '{name} network fees are currently unavailable.',
+  'The {name} provider returned an unsuccessful response.',
+  'The {name} provider could not load transaction data.',
+  'The {name} provider could not load your coins.',
+  'The {name} provider could not load the balance.',
+  'The {name} provider did not return a balance.',
+  'The provider is connected to a different {name} network.',
+  '{name} submission is unverified.',
+  "{symbol} on {network} can't be swapped right now.",
+]
+let shapes: { key: string; match: RegExp; names: string[] }[] | undefined
+
+/** t for errors and toasts: also translates a sentence that was thrown with its values already filled in. */
+export function tError(text: string) {
+  if (current === 'en' || text in dictionary) return dictionary[text] ?? text
+  shapes ??= errorShapes.map((key) => ({
+    key,
+    names: [...key.matchAll(/\{(\w+)\}/g)].map((found) => found[1]),
+    match: new RegExp(`^${key.split(/\{\w+\}/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(.+?)')}$`),
+  }))
+  for (const { key, match, names } of shapes) {
+    const found = key in dictionary && match.exec(text)
+    if (found) return t(key, Object.fromEntries(names.map((name, index) => [name, found[index + 1]])))
+  }
+  return text
 }
 
 /** Same as t, but placeholders can be elements (bold names, links). */

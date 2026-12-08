@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { ArrowUp, Box, QrCode, ShieldCheck, Shuffle, SlidersHorizontal } from 'lucide-react'
+import { ArrowUp, QrCode, ShieldCheck, Shuffle, SlidersHorizontal } from 'lucide-react'
 import { activeNetworks, formatAmount, type Network, type NetworkId } from '../networks'
 import type { Prices } from '../rpc'
 import { type Preferences } from '../storage'
@@ -24,7 +24,6 @@ type Props = {
   /** 24-hour change in percent per coin id. */
   changes: Prices
   swap: () => void
-  scramble: () => void
   openTransfer: (action: 'send' | 'receive', network?: Network) => void
   openAsset: (network: Network) => void
   tokenBalances: Record<string, Balance>
@@ -33,7 +32,7 @@ type Props = {
   manage: () => void
 }
 
-export function Overview({ mode, preferences, balances, refreshing, pulled, refresh, prices, changes, swap, scramble, openTransfer, openAsset, tokenBalances, openToken, layout, manage }: Props) {
+export function Overview({ mode, preferences, balances, refreshing, pulled, refresh, prices, changes, swap, openTransfer, openAsset, tokenBalances, openToken, layout, manage }: Props) {
   const hidden = preferences.hide
   // Only animate amounts right after the eye toggle, not on first load.
   const toggles = useRef({ hidden, count: 0 })
@@ -54,11 +53,16 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
     const price = prices[asset.priceId]
     return price === undefined ? undefined : Number(formatAmount(amount, asset.decimals)) * price
   }
-  const values = shown.map(fiat)
-  const total = values.every((value) => value !== undefined) ? values.reduce<number>((sum, value) => sum + value!, 0) : undefined
+  // The total is all the money in the wallet: coins on Home plus hidden ones that hold something.
+  const counted = [...shown, ...arrangeAssets(preferences.environment, layout).filter((entry) => !entry.shown && (balanceOf(entry.asset)?.amount ?? 0n) > 0n && prices[entry.asset.priceId] !== undefined).map((entry) => entry.asset)]
+  const values = counted.map(fiat)
+  // A coin without a price (an imported token, or one the price service left out) is left out of the sum and counted below it.
+  // Only when nothing that holds money has a price is the total unknown.
+  const unpriced = values.filter((value) => value === undefined).length
+  const total = unpriced && !values.some((value) => value) ? undefined : values.reduce<number>((sum, value) => sum + (value ?? 0), 0)
   // Yesterday's total = each value before its 24h change.
-  const yesterday = total === undefined || shown.some((asset, index) => values[index] && changes[asset.priceId] === undefined) ? undefined
-    : shown.reduce((sum, asset, index) => sum + (values[index] ? values[index]! / (1 + changes[asset.priceId]! / 100) : 0), 0)
+  const yesterday = total === undefined || counted.some((asset, index) => values[index] && changes[asset.priceId] === undefined) ? undefined
+    : counted.reduce((sum, asset, index) => sum + (values[index] ? values[index]! / (1 + changes[asset.priceId]! / 100) : 0), 0)
   const dayChange = total !== undefined && yesterday !== undefined ? total - yesterday : undefined
   const dayPercent = dayChange !== undefined && yesterday ? dayChange / yesterday * 100 : 0
 
@@ -72,17 +76,15 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
     <div className="summary">
     <section className="hero" aria-label={t('Portfolio balance')}>
       <div className="hero-amount"><span key={String(hidden)} className="mask-swap mask-swap--hero">{hidden ? <span className="redacted">••••••</span> : total === undefined ? <span className="hero-amount--empty">{t('Prices unavailable')}</span> : <BalanceAmount value={total} currency={preferences.currency} />}</span></div>
-      <div key={String(hidden)} className="hero-change mask-row">{mode === 'wallet' && !preferences.offline && dayChange !== undefined
+      <div key={String(hidden)} className="hero-change mask-row">{mode === 'wallet' && !preferences.offline && dayChange !== undefined && !unpriced
         ? hidden ? <span>{t('Balances hidden')}</span> : <><span className={dayChange < 0 ? 'down' : 'up'}>{dayChange < 0 ? '−' : '+'}{formatFiat(Math.abs(dayChange), preferences.currency)}</span><span className={dayChange < 0 ? 'pill-down' : 'pill-up'}>{percentText(dayPercent)}</span><span>{t('today')}</span></>
-        : <span>{mode === 'none' ? t('Set up a wallet to get started') : preferences.offline ? t('Network requests paused') : t('Total balance')}</span>}</div>
+        : <span>{mode === 'none' ? t('Set up a wallet to get started') : preferences.offline ? t('Network requests paused') : unpriced && total !== undefined ? unpriced === 1 ? t('1 coin has no price') : t('{count} coins have no price', { count: unpriced }) : t('Total balance')}</span>}</div>
     </section>
 
     <div className="actions" role="group" aria-label={t('Wallet actions')}>
       <button className="action" onClick={() => afterTap(() => openTransfer('receive'))}><span><QrCode size={22} /></span>{t('Receive')}</button>
       <button className="action" onClick={() => afterTap(() => openTransfer('send'))}><span><ArrowUp size={22} /></span>{t('Send')}</button>
       <button className="action" onClick={() => afterTap(swap)}><span><Shuffle size={22} /></span>{t('Swap')}</button>
-      <button className="action action--desktop" onClick={() => afterTap(scramble)}><span><Box size={22} /></span>{t('Scramble')}</button>
-      <button className={pulled ? 'action action--pulled' : 'action'} onClick={refresh} disabled={!canRefresh}><span><RefreshIcon size={21} spinning={refreshing && !pulled} /></span>{t('Refresh')}</button>
     </div>
     </div>
 
@@ -98,7 +100,10 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
     </aside>
 
     <section className="tokens" aria-labelledby="tokens-heading">
-      <div className="list-head"><h2 id="tokens-heading" className="list-title">{t('Tokens')}</h2>{mode === 'wallet' && <button type="button" className="round-button small" onClick={manage} aria-label={t('Manage tokens')}><SlidersHorizontal size={16} /></button>}</div>
+      <div className="list-head"><h2 id="tokens-heading" className="list-title">{t('Tokens')}</h2>{mode === 'wallet' && <span className="list-tools">
+        <button type="button" className={pulled ? 'round-button small refresh-button refresh-button--pulled' : 'round-button small refresh-button'} onClick={refresh} disabled={!canRefresh} aria-label={t('Refresh')}><RefreshIcon size={16} spinning={refreshing && !pulled} /></button>
+        <button type="button" className="round-button small" onClick={manage} aria-label={t('Manage tokens')}><SlidersHorizontal size={16} /></button>
+      </span>}</div>
       <div className="token-list">
         {shown.map((asset, index) => {
           const network = networks.find((entry) => entry.id === asset.network)!
@@ -109,7 +114,7 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
           const notice = state?.unavailable ? t('RPC unavailable') : preferences.offline && mode === 'wallet' ? t('Requests paused') : asset.chain === 'monero' && !state && mode === 'wallet' ? t('Scanning blocks…') : undefined
           return <button key={asset.id} className="token" onClick={() => asset.token ? openToken(asset.token) : openAsset(network)}>
             {asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} />}
-            <span className="token-name"><strong>{asset.token ? asset.symbol : asset.name}</strong><small>{notice && !hidden ? notice : <>{where} · <span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? '••••' : quantity}</span></>}</small></span>
+            <span className="token-name"><strong>{asset.token ? asset.symbol : asset.name}</strong><small>{notice && !hidden ? notice : <><span className={asset.token ? undefined : 'token-where'}>{where} · </span><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? '••••' : quantity}</span></>}</small></span>
             <span className="token-value">
               <strong><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? '••••' : value === undefined ? quantity : <Rolling value={value} ms={600} format={(amount) => formatFiat(amount, preferences.currency)} />}</span></strong>
               {changes[asset.priceId] !== undefined && !preferences.offline && <small className={changes[asset.priceId]! < 0 ? 'down' : 'up'}>{percentText(changes[asset.priceId]!)}</small>}

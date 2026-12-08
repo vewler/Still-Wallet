@@ -1,4 +1,10 @@
+/* fade-in and rise-in for the first thing a page shows, starting a hair above 0 (too faint to see). Browsers leave fully see-through text out when they time how fast a page shows up, so these pages measured slower than they are. */
+@keyframes page-fade-in { from { opacity: .001; } }
+@keyframes page-rise-in { from { opacity: .001; transform: translateY(8px); } }
+
 .landing {
+  --focus: 2px solid #80aaff;
+  --muted: #92929c;
   --landing-gutter: clamp(20px, 5.5vw, 84px);
   --landing-line: #232329;
   --ease-out: cubic-bezier(.22, 1, .36, 1);
@@ -8,7 +14,7 @@
   padding-bottom: env(safe-area-inset-bottom);
   background: #050505;
   overflow-x: clip;
-  animation: fade-in .2s ease-out backwards;
+  animation: page-fade-in .2s ease-out backwards;
 }
 
 .landing-container {
@@ -35,7 +41,7 @@
 .landing-nav-link::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: var(--blue); transform: scaleX(0); transform-origin: left; transition: transform .35s var(--ease-out); }
 .landing-nav-link[aria-current='true']::after { transform: scaleX(1); }
 .landing-nav-link[aria-current='true'] { color: #fff; }
-.landing .landing-button { min-height: 44px; padding-inline: 18px; border-radius: 999px; font-size: 15px; transition: background .2s, transform .25s var(--ease-out); }
+.landing .landing-button { min-height: 44px; padding-inline: 18px; border-radius: 999px; font-size: 15px; font-weight: 620; transition: background .2s, transform .25s var(--ease-out); }
 .landing .landing-button--big { min-height: 56px; padding-inline: 26px; font-size: 16px; }
 .landing .landing-button.secondary { background: #ffffff0a; border-color: #ffffff1f; }
 
@@ -43,7 +49,7 @@
 /* Hero. Title never shrinks as the window grows: 100px where the single column tops out, same in two columns */
 .landing-hero { padding-block: clamp(24px, 4vw, 64px) clamp(48px, 7vw, 100px); }
 .landing-hero-inner { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); align-items: start; gap: clamp(32px, 5vw, 80px); }
-.landing-copy { padding-top: clamp(0px, 3vw, 44px); animation: rise-in .7s var(--ease-out) both; }
+.landing-copy { padding-top: clamp(0px, 3vw, 44px); animation: page-rise-in .7s var(--ease-out) both; }
 .landing-copy h1 { margin: 0; font-size: clamp(100px, 8.2vw, 124px); font-weight: 780; line-height: .95; letter-spacing: -.065em; }
 .landing-copy p { max-width: 40ch; margin-top: 24px; color: #b9b9c4; font-size: clamp(17px, 1.6vw, 21px); line-height: 1.55; }
 .landing-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 32px; }
@@ -170,7 +176,7 @@
 /* Privacy policy */
 .policy { max-width: 760px; padding-block: clamp(36px, 6vw, 80px); }
 /* Privacy/Credits lines rise in one by one, like the Home token rows */
-.policy > * { animation: rise-in .34s var(--ease-out) backwards; }
+.policy > * { animation: page-rise-in .34s var(--ease-out) backwards; }
 .policy > :nth-child(2) { animation-delay: 40ms; }
 .policy > :nth-child(3) { animation-delay: 80ms; }
 .policy > :nth-child(4) { animation-delay: 120ms; }
@@ -188,6 +194,11 @@
 .landing-section, .landing-security { scroll-margin-top: 90px; }
 .is-auto-scrolling, .is-auto-scrolling body { overscroll-behavior: none; }
 .landing-footer a { transition: color .2s; }
+/* Touch: a bigger area to hit around the small footer links, nothing looks different. */
+@media (pointer: coarse) {
+  .landing-footer-links a { position: relative; }
+  .landing-footer-links a::after { content: ''; position: absolute; inset: -12px -10px; }
+}
 
 /* Touch devices get the phone layout, on PC it follows the window width */
 @media (max-width: 960px), (pointer: coarse) {
@@ -220,18 +231,20 @@
 .float-card { transition: border-color .1s; }
 
 /* Credits page */
-.credits-page-list { display: grid; margin: 16px 0 0; padding: 0; list-style: none; border: 1px solid var(--landing-line); border-radius: 18px; overflow: hidden; }
+.credits-page-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 16px 0 0; padding: 0; list-style: none; border: 1px solid var(--landing-line); border-radius: 18px; overflow: hidden; }
 .credits-page-list li { display: flex; justify-content: space-between; gap: 16px; padding: 14px 18px; color: #d8d8de; font-size: 15px; }
 .credits-page-list li + li { border-top: 1px solid var(--landing-line); }
 .credits-page-list small { color: #6c6c76; font-size: 13px; }
-.credits-page-list em { color: #6c6c76; font-size: 13px; font-style: normal; white-space: nowrap; }
+.credits-page-list li > span { min-width: 0; }
+.credits-page-list em { flex: none; max-width: 46%; color: #6c6c76; font-size: 13px; font-style: normal; text-align: right; }
 /* Hover only for real mice */
 @media (hover: hover) and (pointer: fine) {
   .landing-nav-link:hover, .landing-footer a:hover { color: #fff; }
+  .landing-nav .landing-nav-link:active { opacity: 1; color: #fff; }
   .landing .landing-button.secondary:hover { background: #ffffff14; }
   .landing-community:hover { color: var(--link); }
   .build-steps button:hover { color: #fff; }
-  .float-card.is-hover { border-color: #397bff55; }
+  .float-card.is-hover { border-color: #4d4d52; }
   /* Hovered market card gets a 1px outline drawn right on its edge lines */
   .market-stage .market-card::before { content: ''; position: absolute; z-index: 1; inset: -1px; border: 1px solid #4d4d52; opacity: 0; transition: opacity .1s; pointer-events: none; }
   .market-stage .market-card.is-hover { z-index: 2; }

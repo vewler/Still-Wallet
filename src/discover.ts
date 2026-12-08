@@ -1,5 +1,6 @@
 import { decodeAbiParameters, erc20Abi, getAddress, hexToString, type Hex } from 'viem'
 import { addressFor, tokenExplorers, type Addresses, type Network, type NetworkId } from './networks'
+import { api } from './api'
 import { evmClient, privateFetch, type Prices } from './rpc'
 import { cleanLabel, knownToken, looksLikeSpam, type Token, type UserToken } from './tokens'
 
@@ -13,7 +14,7 @@ type PriceRow = Record<string, number | undefined>
 async function contractPrices(network: NetworkId, contracts: string[], currency: string, signal: AbortSignal) {
   const result: Record<string, PriceRow> = {}
   const load = async (batch: string[]) => {
-    const response = await privateFetch(signal)(`/api/market/token-prices?currency=${encodeURIComponent(currency)}&network=${network}&contracts=${batch.map(encodeURIComponent).join(',')}`)
+    const response = await privateFetch(signal)(api(`/api/market/token-prices?currency=${encodeURIComponent(currency)}&network=${network}&contracts=${batch.map(encodeURIComponent).join(',')}`))
     if (!response.ok) throw Object.assign(new Error('Token prices are unavailable.'), { status: response.status })
     const data = await response.json() as Record<string, PriceRow | undefined>
     // CoinGecko may change the case of keys, so match case-insensitively.
@@ -125,24 +126,32 @@ export async function lookupToken(network: Network, endpoint: string, input: str
 
 export type Found = { token: UserToken; amount: bigint }
 
-/** balanceOf for many tokens through Multicall3 (same address on every EVM chain Still supports). */
+/** balanceOf for many tokens through Multicall3 (same address on every EVM chain Still supports). Small chunks: a big curated list in one call is over the gateway's 128 KB body limit (the 413s). */
 async function readBalances(network: Network, endpoint: string, owner: string, entries: Found[], signal: AbortSignal) {
   const client = await evmClient(network, endpoint, signal)
   const results = await client.multicall({
-    multicallAddress: '0xcA11bde05977b3631167028862bE2a173976CA11', allowFailure: true, batchSize: 12_000,
+    multicallAddress: '0xcA11bde05977b3631167028862bE2a173976CA11', allowFailure: true, batchSize: 4_096,
     contracts: entries.map((entry) => ({ address: entry.token.contract as `0x${string}`, abi: erc20Abi, functionName: 'balanceOf' as const, args: [getAddress(owner)] as const })),
   })
   results.forEach((result, index) => { entries[index].amount = result.status === 'success' ? result.result : 0n })
 }
 
-/** Tokens this wallet holds that Still doesn't list yet. Spam (unpriced, phishing names) is skipped. */
-export async function discoverTokens(network: Network, endpoint: string, addresses: Addresses, signal: AbortSignal): Promise<Found[]> {
+/** Tokens this wallet holds that Still doesn't list yet. Spam (unpriced, phishing names) is skipped.
+ * Built-in tokens it holds go into `known` (id -> amount), so ones hidden from Home can still show up when they arrive. */
+export async function discoverTokens(network: Network, endpoint: string, addresses: Addresses, signal: AbortSignal, known: Record<string, bigint> = {}): Promise<Found[]> {
+  const noteKnown = (contract: string, amount: bigint) => { const token = knownToken(network.id, contract); if (token && !token.user && amount > 0n) known[token.id] = amount }
   const owner = addressFor(network, addresses)
   type Candidate = Found & { priced: boolean }
   let candidates: Candidate[] = []
   if (network.chain === 'solana') {
-    const result = await solanaCall<{ items?: DasAsset[] }>(endpoint, 'searchAssets', { ownerAddress: owner, tokenType: 'fungible', limit: 100, page: 1 }, signal)
-    candidates = (result.items ?? []).flatMap((asset): Candidate[] => {
+    // 100 a page is the most the gateway passes on. A wallet full of airdrops has more, so keep reading, up to 500.
+    const items: DasAsset[] = []
+    for (let page = 1; page <= 5; page++) {
+      const result = await solanaCall<{ items?: DasAsset[] }>(endpoint, 'searchAssets', { ownerAddress: owner, tokenType: 'fungible', limit: 100, page }, signal)
+      items.push(...result.items ?? [])
+      if ((result.items?.length ?? 0) < 100) break
+    }
+    candidates = items.flatMap((asset): Candidate[] => {
       const info = asset.token_info
       const symbol = cleanLabel(asset.content?.metadata?.symbol || info?.symbol, 12)
       const name = cleanLabel(asset.content?.metadata?.name, 40) || symbol
@@ -153,11 +162,12 @@ export async function discoverTokens(network: Network, endpoint: string, address
       return [{ token: { network: network.id, contract: asset.id, symbol, name, decimals: info.decimals, user: 'found', verified: false }, amount, priced: typeof info.price_info?.price_per_token === 'number' }]
     })
   } else if (network.chain === 'tron') {
-    const response = await privateFetch(signal)(`/api/tokens/${network.id}/${owner}`)
+    const response = await privateFetch(signal)(api(`/api/tokens/${network.id}/${owner}`))
     if (!response.ok) throw new Error('Token discovery is unavailable.')
     const list = await response.json() as { contract?: string; value?: string }[]
     if (!Array.isArray(list)) throw new Error('Token discovery is unavailable.')
     // Tron is full of fake-token airdrops: only look at contracts CoinGecko lists before reading them.
+    for (const entry of list) if (typeof entry.contract === 'string' && typeof entry.value === 'string' && /^\d+$/.test(entry.value)) noteKnown(entry.contract, BigInt(entry.value))
     const held = list.filter((entry) => typeof entry.contract === 'string' && typeof entry.value === 'string' && /^\d+$/.test(entry.value) && !knownToken(network.id, entry.contract)).slice(0, 40)
     const listed = await verified(network.id, held.map((entry) => entry.contract!), signal)
     const { tronTokenInfo } = await import('./tron')
@@ -169,7 +179,7 @@ export async function discoverTokens(network: Network, endpoint: string, address
     }))
     return found.filter((entry): entry is Found => !!entry && entry.amount > 0n)
   } else if (tokenExplorers[network.id]) {
-    const response = await privateFetch(signal)(`/api/tokens/${network.id}/${owner}`)
+    const response = await privateFetch(signal)(api(`/api/tokens/${network.id}/${owner}`))
     if (!response.ok) throw new Error('Token discovery is unavailable.')
     const list = await response.json() as { contract?: string; value?: string; name?: string; symbol?: string; decimals?: number; priced?: boolean; scam?: boolean; curated?: boolean }[]
     if (!Array.isArray(list)) throw new Error('Token discovery is unavailable.')
@@ -184,6 +194,7 @@ export async function discoverTokens(network: Network, endpoint: string, address
     const curated = candidates.filter((entry) => entry.amount < 0n && entry.priced)
     if (curated.length) await readBalances(network, endpoint, owner, curated.slice(0, 800), signal)
   } else return []
+  for (const entry of candidates) noteKnown(entry.token.contract, entry.amount)
   candidates = candidates.filter((entry) => entry.amount !== 0n && !knownToken(network.id, entry.token.contract) && !looksLikeSpam(entry.token.name, entry.token.symbol)).slice(0, 40)
   const listed = await verified(network.id, candidates.map((entry) => entry.token.contract), signal)
   // Transfer-history lists (Routescan) come without balances: read them for listed tokens only.

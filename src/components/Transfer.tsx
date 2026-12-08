@@ -1,26 +1,28 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { ArrowLeft, ArrowRight, ArrowUp, Box, Check, Copy, ExternalLink, QrCode, ShieldAlert, Shuffle } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, ExternalLink, QrCode, ShieldAlert, Shuffle } from 'lucide-react'
 import { addressFor, crossNetworks, explorerUrl, networks as mainnets, type Addresses, type Network, type NetworkId } from '../networks'
 import type { Quote } from '../rpc'
-import type { ActivityItem, Contact } from '../storage'
+import { wideSlippage, type ActivityItem, type Contact } from '../storage'
 import { ContactAvatar, contactsFor, findContact, SaveContact, shortAddress, type EditContact } from './Contacts'
 import { Coin, TokenIcon } from './Icons'
 import { tokenById, tokens, unswappable, type Token } from '../tokens'
 import { afterTap, Dialog, ErrorSlot, Glide, Notice, Slot } from './Dialog'
 import { Picker } from './Picker'
 import { priorityAssets, priorityNetworks } from '../assets'
+import { t } from '../i18n'
 
 /** Priority tokens as symbols (USDC), for the token list of one network. Its own coin always counts. */
 const prioritySymbols = new Set(priorityAssets.flatMap((id) => tokenById(id)?.symbol ?? []))
-import { t } from '../i18n'
 import { copyText } from '../clipboard'
+import { RevealButton } from './Address'
+import { isDebugItem } from '../debug'
 
 function NetworkField({ networks, selected, change }: { networks: Network[]; selected: Network; change: (network: Network) => void }) {
   return <div className="field"><span>{t('Network')}</span>
     <Picker label={t('Network')} value={selected.id} onChange={(id) => change(networks.find((network) => network.id === id)!)}
       search={t('Search networks')} empty={t('No networks found')} priority={priorityNetworks} more={t('Search to find more networks')}
-      options={networks.map((network) => ({ value: network.id, label: network.name, sub: `${network.label} · ${network.symbol}`, icon: <Coin chain={network.chain} /> }))} />
+      options={networks.map((network) => ({ value: network.id, label: network.name, sub: network.symbol, icon: <Coin chain={network.chain} /> }))} />
   </div>
 }
 
@@ -34,13 +36,25 @@ function AssetField({ network, label, value, change }: { network: Network; label
   </div>
 }
 
-export function Receive({ initial, initialAsset, networks, addresses, close }: { initial?: Network; initialAsset?: string; networks: Network[]; addresses: Addresses; close: () => void }) {
+export function Receive({ initial, initialAsset, networks, addresses, hideAddresses = false, close }: { initial?: Network; initialAsset?: string; networks: Network[]; addresses: Addresses; hideAddresses?: boolean; close: () => void }) {
   const [selected, setSelected] = useState(initial ?? networks[0])
   const [asset, setAsset] = useState(initialAsset ?? selected.id)
   const [qr, setQr] = useState<{ address: string; image: string }>()
   const address = addressFor(selected, addresses)
   const [copyResult, setCopyResult] = useState<{ network: NetworkId; copied: boolean }>()
   const result = copyResult?.network === selected.id ? copyResult : undefined
+  // Hide addresses: each network's address stays dots until its eye is tapped, for as long as the sheet is open.
+  const [revealed, setRevealed] = useState<Set<NetworkId>>(() => new Set())
+  const [toggled, setToggled] = useState(false)
+  const visible = !hideAddresses || revealed.has(selected.id)
+  const toggleShown = () => {
+    setToggled(true)
+    setRevealed((current) => {
+      const next = new Set(current)
+      if (!next.delete(selected.id)) next.add(selected.id)
+      return next
+    })
+  }
 
   useEffect(() => {
     let current = true
@@ -54,14 +68,20 @@ export function Receive({ initial, initialAsset, networks, addresses, close }: {
     <div className="form">
       <NetworkField networks={networks} selected={selected} change={(network) => { setSelected(network); setAsset(network.id) }} />
       <Slot open={tokens.some((token) => token.network === selected.id)}><AssetField label="Asset" network={selected} value={asset} change={setAsset} /></Slot>
-      <div className="qr-wrap">{qr?.address === address && qr.image ? <img src={qr.image} alt={t('QR code for your {network} address', { network: selected.name })} width="196" height="196" /> : <span>{qr?.address === address ? t('QR code unavailable') : t('Preparing QR code…')}</span>}</div>
-      <label className="field">{t('Your {network} address', { network: selected.name })}<input className="mono address-field" value={address} readOnly onFocus={(event) => event.target.select()} /></label>
+      <div className={visible ? 'qr-wrap' : 'qr-wrap qr-wrap--hidden'}>{qr?.address === address && qr.image ? <img src={qr.image} alt={visible ? t('QR code for your {network} address', { network: selected.name }) : ''} width="196" height="196" /> : <span>{qr?.address === address ? t('QR code unavailable') : t('Preparing QR code…')}</span>}</div>
+      <label className="field">{t('Your {network} address', { network: selected.name })}<span className={hideAddresses ? 'address-input address-input--eye' : 'address-input'}>
+        {/* A block, not a one line field: long addresses wrap so the whole thing can be read and compared. */}
+        <span key={visible ? 'shown' : 'hidden'} className={`address-text ${visible ? 'mono address-field' : 'address-field address-hidden'}${toggled ? ' text-fade' : ''}`}>{visible ? address : t('Hidden')}</span>
+        {hideAddresses && <RevealButton shown={visible} toggle={toggleShown} />}
+      </span></label>
       <Glide><p className="field-note">{selected.chain === 'xrp' ? t('Use the XRP Ledger. This wallet receives XRP without a destination tag. A new address needs the ledger’s current account reserve to activate.') : selected.chain === 'bitcoin' ? t('Send BTC on the Bitcoin network to this native SegWit (bc1) address.') : selected.chain === 'litecoin' ? t('Send LTC on the Litecoin network to this native SegWit (ltc1) address.') : selected.chain === 'dogecoin' ? t('Send DOGE on the Dogecoin network to this address.') : selected.chain === 'bitcoincash' ? t('Send BCH on the Bitcoin Cash network to this CashAddr address.') : selected.chain === 'dash' ? t('Send DASH on the Dash network to this address.') : selected.chain === 'zcash' ? t('Send ZEC to this transparent (t1) address. Shielded wallets can send here too, the coins arrive unshielded.') : selected.chain === 'kaspa' ? t('Send KAS on the Kaspa network to this address.') : selected.chain === 'tron' ? t('Use the Tron network (TRC-20 for tokens) to receive {symbol}. Sending tokens from Still needs some TRX for fees.', { symbol: tokenById(asset)?.symbol ?? 'TRX' }) : selected.chain === 'monero' ? t('Send XMR on the Monero network. Your view key scans new blocks on this device, incoming XMR shows after a refresh and unlocks after 10 blocks, about 20 minutes.') : t('Use {network} to receive {symbol}.', { network: `${selected.name} ${selected.label}`, symbol: tokenById(asset)?.symbol ?? selected.symbol })}</p></Glide>
       <button className="button primary wide" onClick={async () => {
         try {
           await copyText(address)
           setCopyResult({ network: selected.id, copied: true })
         } catch {
+          // The message says to select the address, so it has to be on screen.
+          if (!visible) toggleShown()
           setCopyResult({ network: selected.id, copied: false })
         }
       }}><span key={String(!!result?.copied)} className="label-swap">{result?.copied ? <Check size={18} /> : <Copy size={18} />}{result?.copied ? t('Address copied') : t('Copy address')}</span></button>
@@ -97,7 +117,7 @@ export function Send({ initial, initialAsset, networks, quote, contacts, editCon
         ...saved.map((contact) => ({ value: contact.id, label: contact.name, sub: `${shortAddress(contact.address)} · ${mainnets[contact.network].name}`, icon: <ContactAvatar contact={contact} /> })),
       ]} />
     </div></Slot>
-    <label className="field">{token && selected.chain === 'solana' ? t('Recipient wallet address') : t('Recipient address')}<input className="mono" name="recipient" placeholder={selected.addressHint ?? (selected.chain === 'bitcoin' ? t('{network} address', { network: 'Bitcoin' }) : selected.chain === 'litecoin' ? t('{network} address', { network: 'Litecoin' }) : selected.chain === 'dogecoin' ? t('{network} address', { network: 'Dogecoin' }) + ' (D…)' : selected.chain === 'tron' ? t('{network} address', { network: 'Tron' }) + ' (T…)' : selected.chain === 'xrp' ? t('{network} address', { network: 'XRP' }) : selected.chain === 'monero' ? t('{network} address', { network: 'Monero' }) + ' (4…, 8…)' : selected.chain === 'solana' ? t('{network} address', { network: 'Solana' }) : selected.chain === 'sui' ? t('{network} address', { network: 'Sui' }) + ' (0x…)' : selected.chain === 'aptos' ? t('{network} address', { network: 'Aptos' }) + ' (0x…)' : '0x…')} value={recipient} onChange={(event) => setRecipient(event.target.value)} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={100} required /></label>
+    <label className="field">{token && selected.chain === 'solana' ? t('Recipient wallet address') : t('Recipient address')}<input className="mono" name="recipient" placeholder={selected.addressHint ?? (selected.chain === 'bitcoin' ? t('{network} address', { network: 'Bitcoin' }) : selected.chain === 'litecoin' ? t('{network} address', { network: 'Litecoin' }) : selected.chain === 'dogecoin' ? t('{network} address', { network: 'Dogecoin' }) + ' (D…)' : selected.chain === 'tron' ? t('{network} address', { network: 'Tron' }) + ' (T…)' : selected.chain === 'xrp' ? t('{network} address', { network: 'XRP' }) : selected.chain === 'monero' ? t('{network} address', { network: 'Monero' }) + ' (4…, 8…)' : selected.chain === 'solana' ? t('{network} address', { network: 'Solana' }) : selected.chain === 'sui' ? t('{network} address', { network: 'Sui' }) + ' (0x…)' : selected.chain === 'aptos' ? t('{network} address', { network: 'Aptos' }) + ' (0x…)' : '0x…')} value={recipient} onChange={(event) => setRecipient(event.target.value)} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={160} required /></label>
     <Slot open={selected.chain === 'xrp'}><label className="field">{t('Destination tag (if required)')}<input name="tag" inputMode="numeric" autoComplete="off" value={tag} onChange={(event) => setTag(event.target.value)} maxLength={10} /></label></Slot>
     <Slot open={Boolean(selected.memo)}><label className="field">{t('Memo (if required)')}<input name="memo" autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false} value={tag} onChange={(event) => setTag(event.target.value)} maxLength={selected.chain === 'stellar' ? 28 : selected.chain === 'stacks' ? 34 : 200} /></label></Slot>
     <label className="field">{t('Amount in {symbol}', { symbol: token?.symbol ?? selected.symbol })}<input name="amount" inputMode="decimal" autoComplete="off" autoCorrect="off" placeholder="0.00" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={36} required /></label>
@@ -173,46 +193,11 @@ export function Swap({ quote, from, customSlippage, ...actions }: TransactionAct
     <SwapAssetField label="You receive" value={buy} change={(next) => { if (next === sell) setSell(buy); setBuy(next) }} />
     <label className="field">{t('Amount in {symbol}', { symbol: tokenById(sell)?.symbol ?? mainnets[sell as NetworkId].symbol })}<input name="amount" inputMode="decimal" autoComplete="off" placeholder="0.00" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={36} required /></label>
     <div className="field"><span>{t('Max slippage')}</span>
-      <Picker label={t('Max slippage')} value={slippage} onChange={setSlippage} options={[...[0, 50, 100, 200, 300].map((value) => ({ value, label: value ? `${value / 100}%` : t('Auto'), sub: !value ? t('Recommended, picked for each swap') : value < 100 ? t('May fail when prices move') : value > 100 ? t('Fills more often, can cost more') : t('Standard') })),
+      <Picker label={t('Max slippage')} value={slippage} onChange={setSlippage} options={[...[0, 50, 100, 200, 300].map((value) => ({ value, label: value ? `${value / 100}%` : t('Auto'), sub: !value ? t('Picked for each swap') : value < 100 ? t('May fail when prices move') : value > 100 ? t('Fills more often, can cost more') : t('Standard') })),
         ...(customSlippage ? [{ value: -1, label: `${t('Custom')} ${customSlippage / 100}%`, sub: t('Set in Settings') }] : [])]} />
     </div>
     <Glide><p key={String(uniswap)} className="field-note">{uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. The new coins land in this wallet, usually within a few minutes.')}</p></Glide>
   </TransactionDialog>
-}
-
-/** Scramble, front end only for now: pick a token and amount and see the flow. Nothing is sent, no addresses are made
- *  and no network requests run; the button is disabled. */
-export function Scramble({ networks, initial, initialAsset, close }: { networks: Network[]; initial?: Network; initialAsset?: string; close: () => void }) {
-  const [network, setNetwork] = useState(initial ?? networks[0])
-  const [asset, setAsset] = useState(initialAsset ?? network.id)
-  const [amount, setAmount] = useState('')
-  const [level, setLevel] = useState('balanced')
-  const [target, setTarget] = useState('wallet')
-  const [address, setAddress] = useState('')
-  const symbol = tokenById(asset)?.symbol ?? network.symbol
-  return <Dialog title={t('Scramble')} close={close}>
-    <form className="form" onSubmit={(event) => event.preventDefault()}>
-      <p className="dialog-intro">{t('Move tokens to a brand-new wallet through a mix, so the new wallet can’t be linked to this one.')}</p>
-      <NetworkField networks={networks} selected={network} change={(next) => { setNetwork(next); setAsset(next.id) }} />
-      <AssetField network={network} label="Token" value={asset} change={setAsset} />
-      <label className="field">{t('Amount in {symbol}', { symbol })}<input name="amount" inputMode="decimal" autoComplete="off" autoCorrect="off" placeholder="0.00" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={36} /></label>
-      <div className="field"><span>{t('Privacy')}</span>
-        <Picker label={t('Privacy')} value={level} onChange={setLevel} options={[
-          { value: 'fast', label: t('Fast'), sub: t('Fewer hops, done in minutes') },
-          { value: 'balanced', label: t('Balanced'), sub: t('Recommended') },
-          { value: 'max', label: t('Maximum'), sub: t('More hops spread over hours') },
-        ]} />
-      </div>
-      <div className="field"><span>{t('Goes to')}</span>
-        <Picker label={t('Goes to')} value={target} onChange={setTarget} options={[
-          { value: 'wallet', label: t('New wallet'), sub: t('Created on this device') },
-          { value: 'address', label: t('Address'), sub: t('Type or paste it below') },
-        ]} />
-      </div>
-      <Slot open={target === 'address'}><label className="field">{t('Recipient address')}<input className="mono" name="recipient" placeholder={network.addressHint ?? t('{network} address', { network: network.name })} value={address} onChange={(event) => setAddress(event.target.value)} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={100} /></label></Slot>
-      <button className="button unavailable wide" type="submit" disabled>{t('Unavailable')}</button>
-    </form>
-  </Dialog>
 }
 
 function TransactionDialog({ title, close, prepare, submit, finished, contactName, after, children }: TransactionActions & {
@@ -228,7 +213,9 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
   const request = useRef<AbortController | null>(null)
   useEffect(() => () => request.current?.abort(), [])
   useEffect(() => setSure(false), [review])
-  const offMarket = (review?.receive?.market ?? 0) >= .1
+  // So does a fee that's out of proportion, a floor far under the estimate (wide slippage, or a service that set it low), and a rate between networks that can't be checked.
+  const lowFloor = !!review?.receive && ((review.receive.slippage ?? 0) >= wideSlippage || 1 - Number(review.receive.minimum) / Number(review.receive.amount) >= wideSlippage / 10_000 + .001)
+  const offMarket = (review?.receive?.market ?? 0) >= .1 || !!review?.highFee || !!review?.bigFee || lowFloor || (!!review?.via && !!review.receive?.unchecked)
 
   async function reviewTransfer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -265,11 +252,12 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
     } finally { setBusy(false) }
   }
 
-  if (item) return <Dialog title={item.status === 'submitted' ? t('Transaction submitted') : t('Submission unverified')} close={close}>
+  if (item) return <Dialog title={item.status === 'submitted' ? t('Transaction submitted') : t('Submission unverified')} close={close} exitFade>
     <div className="form">
-      <span className="empty-icon">{item.status === 'submitted' ? <Check size={25} /> : <ShieldAlert size={25} />}</span>
+      <span className="empty-icon done-icon">{item.status === 'submitted' ? <Check size={25} /> : <ShieldAlert size={25} />}</span>
       <p className="dialog-intro">{item.status === 'submitted' ? item.kind === 'approval' ? t('Wait for confirmation, then review the swap again.') : t('The RPC accepted the transaction. Check Activity for confirmation.') : t('Submission is unverified. Check Activity before trying again.')}</p>
-      <a className="text-link" href={explorerUrl(mainnets[item.network], 'tx', item.hash)} target="_blank" rel="noreferrer">{t('Open transaction in explorer')} <ExternalLink size={15} /></a>
+      {/* Debug mode transfers never happened: same link, it just doesn't open. */}
+      <a className="text-link" href={explorerUrl(mainnets[item.network], 'tx', item.hash)} target="_blank" rel="noreferrer" onClick={(event) => { if (isDebugItem(item)) event.preventDefault() }}>{t('Open transaction in explorer')} <ExternalLink size={15} /></a>
       {after?.(item)}
       {item.kind === 'approval' && <button className="button secondary wide" onClick={() => { setItem(undefined); edit() }}>{t('Return to swap')}</button>}
       <button className="button primary wide" onClick={finished}>{t('View activity')} <ArrowRight size={17} /></button>
@@ -279,7 +267,7 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
   const approval = review?.kind === 'approval'
   const swapping = review?.kind === 'swap'
   const symbol = review && (tokenById(review.asset ?? '')?.symbol ?? review.network.symbol)
-  return <Dialog title={review ? approval ? t('Review token permission') : swapping ? t('Review swap') : t('Review transaction') : t(title)} close={close} busy={busy}>
+  return <Dialog title={review ? approval ? t('Review token permission') : swapping ? t('Review swap') : t('Review transaction') : t(title)} close={close} busy={busy} exitFade={false}>
     {review ? <div className="form">
       <dl className="review-list">
         <div><dt>{t('Network')}</dt><dd>{review.network.name} · {review.network.label}</dd></div>
@@ -296,10 +284,13 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
       </dl>
       <Notice>{approval ? review.value === '0' ? t('This clears the router’s current allowance. Confirm it before granting a new one.') : t('This lets Uniswap spend the amount shown. The swap requires a separate confirmation.') : swapping ? review.via ? t('Your coins go to a one-time deposit address and the swapped coins come back to this wallet. If the swap can’t fill at the minimum, it refunds to this wallet.') : t('The swap returns assets to this wallet. If the price falls below the minimum or the quote expires on-chain, the swap can fail and still cost gas.') : t('This is a mainnet transfer. Check the full address and network. Broadcast transfers cannot be recalled.')}</Notice>
       {(review.receive?.market ?? 0) >= .03 ? <Notice error>{t('This rate is about {percent}% worse than the market price. Check the amount and coins before you swap.', { percent: Math.round(review.receive!.market! * 100) })}</Notice>
-        : review.receive?.unchecked && !review.via && <Notice>{t('Still can’t check this rate against the market price.')}</Notice>}
+        : review.receive?.unchecked && <Notice>{t('Still can’t check this rate against the market price.')}</Notice>}
+      {lowFloor && <Notice error>{t('The minimum is {percent}% below the estimate. If the price moves or a bot steps in, the minimum is what you get.', { percent: Math.round((1 - Number(review.receive!.minimum) / Number(review.receive!.amount)) * 100) })}</Notice>}
+      {review.highFee ? <Notice error>{t('The network fee is as big as the amount or bigger. Check it before you send.')}</Notice>
+        : review.bigFee && <Notice error>{t('The network fee is unusually high. Check it before you send.')}</Notice>}
       {(review.receive?.impact ?? 0) >= .03 && <Notice error>{t('Big price hit: you get about {percent}% less than the current price. Try a smaller amount.', { percent: Math.round(review.receive!.impact! * 100) })}</Notice>}
       <ErrorSlot error={error} />
-      <button className="button primary wide" onClick={() => void confirm()} disabled={busy}>{busy ? t('Submitting transaction…') : approval ? review.value === '0' ? t('Clear allowance') : t('Approve spending') : swapping ? offMarket && sure ? t('Tap again to swap') : t('Sign and swap') : t('Sign and send')}</button>
+      <button className="button primary wide" onClick={() => void confirm()} disabled={busy}>{busy ? t('Submitting transaction…') : approval ? review.value === '0' ? t('Clear allowance') : t('Approve spending') : swapping ? offMarket && sure ? t('Tap again to swap') : t('Sign and swap') : offMarket && sure ? t('Tap again to send') : t('Sign and send')}</button>
       <button className="button text-button wide" onClick={edit} disabled={busy}><ArrowLeft size={16} /> {title === 'Swap' ? t('Edit swap') : t('Edit transfer')}</button>
     </div> : <form className="form" onSubmit={reviewTransfer}>
       <fieldset className="form" disabled={busy}>{children}</fieldset>
@@ -309,9 +300,11 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
   </Dialog>
 }
 
-export function AssetDetails({ network, token, amount, noWallet, close, send, receive, swap, scramble }: {
-  network: Network; token?: Token; amount?: string; noWallet: boolean; close: () => void; send: (id: NetworkId) => void; receive: (id: NetworkId) => void; swap: () => void; scramble: () => void
+export function AssetDetails({ network, token, amount, noWallet, close, send, receive, swap }: {
+  network: Network; token?: Token; amount?: string; noWallet: boolean; close: () => void; send: (id: NetworkId) => void; receive: (id: NetworkId) => void; swap: () => void
 }) {
+  // Coins that can't be swapped (Monero, HyperEVM, TON and others) get a dimmed Swap tile, instead of a Swap sheet for some other coin.
+  const swappable = swapAssets.includes(token && !token.user ? token.id : network.id)
   return <Dialog title={token ? t('{symbol} on {network}', { symbol: token.symbol, network: network.name }) : network.name} close={close} className="dialog--asset">
     <div className="asset-detail">
       {token ? <TokenIcon token={token} /> : <Coin chain={network.chain} />}
@@ -321,9 +314,7 @@ export function AssetDetails({ network, token, amount, noWallet, close, send, re
     <div className="actions actions--sheet">
       <button className="action" onClick={() => afterTap(() => receive(network.id))}><span><QrCode size={22} /></span>{t('Receive')}</button>
       <button className="action" onClick={() => afterTap(() => send(network.id))}><span><ArrowUp size={22} /></span>{t('Send')}</button>
-      <button className="action" onClick={() => afterTap(swap)}><span><Shuffle size={22} /></span>{t('Swap')}</button>
-      {/* Placeholder: moves funds to a fresh wallet through a mixer later. For now it only opens a WIP sheet. */}
-      <button className="action" onClick={() => afterTap(scramble)}><span><Box size={22} /></span>{t('Scramble')}</button>
+      <button className="action" onClick={() => afterTap(swap)} disabled={!swappable}><span><Shuffle size={22} /></span>{t('Swap')}</button>
     </div>
     <p className="field-note center">{noWallet ? t('Set up a wallet to send and receive on this network.') : t('Only use {network} addresses with this asset.', { network: `${network.name} ${network.label}` })}</p>
   </Dialog>

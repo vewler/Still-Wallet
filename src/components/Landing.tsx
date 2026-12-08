@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type CSSProperties, type Ref } from 'react
 import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, QrCode, RefreshCw, ShieldCheck, Shuffle } from 'lucide-react'
 import { Brand, Coin, TokenIcon } from './Icons'
 import { CrossFade, MorphLine } from './Charts'
+import { api } from '../api'
+import { extension, homeHref } from '../extension'
 import { networks, type Chain } from '../networks'
 import { tokens } from '../tokens'
 import { smoothScrollTo } from '../scroll'
@@ -26,6 +28,7 @@ const worksWith = worksWithOrder.flatMap(([id, name]): WorksWithCoin[] => {
 
 export const discord = 'https://discord.gg/ow2'
 const github = 'https://github.com/vewler/Still-Wallet'
+const extensionRepo = 'https://github.com/vewler/Still-Wallet-Extension'
 // Same steps as the README.
 const buildSteps = [`git clone ${github}`, 'cd Still-Wallet', 'npm ci', 'npm run dev']
 
@@ -51,17 +54,17 @@ const doesnt = [
   'No account, no email, no sign up.',
   'No analytics, ads or trackers.',
   'No buy with card, because that needs KYC.',
-  'No independent audit yet, so start small.',
+  'No independent audit yet, we’re working on getting one. Start small for now.',
 ]
 
 // Label, value. Values with real words get translated, the rest read the same everywhere.
 const spec: [label: string, value: string, words?: boolean][] = [
   ['Vault encryption', 'AES-256-GCM'],
-  ['PBKDF2 rounds on your password', '600,000'],
+  ['Argon2id memory per password guess', '64 MB'],
   ['Where your phrase is kept', 'This device only', true],
   ['Trackers or analytics', '0'],
   ['Open-source license', 'MIT'],
-  ['Independent audit', 'Coming', true],
+  ['Independent audit', 'In progress', true],
 ]
 
 export function Landing({ mode, mainRef, openWallet }: LandingProps) {
@@ -140,7 +143,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     return () => observer.disconnect()
   }, [])
 
-  // Track hover manually while the page scrolls under a still mouse (:hover only updates after scrolling stops).
+  // Track hover manually while the page or market row scrolls under a still mouse (:hover only updates after scrolling stops).
   useEffect(() => {
     if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return
     let x = -1, y = -1, frame = 0
@@ -158,9 +161,10 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     const move = (event: PointerEvent) => { if (event.pointerType !== 'mouse') return; x = event.clientX; y = event.clientY; schedule() }
     const leave = () => { x = -1; schedule() }
     addEventListener('pointermove', move, { passive: true })
-    addEventListener('scroll', schedule, { passive: true })
+    // Capture so sideways scrolls inside the market row count too (scroll doesn't bubble up to window)
+    addEventListener('scroll', schedule, { passive: true, capture: true })
     document.addEventListener('pointerleave', leave)
-    return () => { cancelAnimationFrame(frame); removeEventListener('pointermove', move); removeEventListener('scroll', schedule); document.removeEventListener('pointerleave', leave) }
+    return () => { cancelAnimationFrame(frame); removeEventListener('pointermove', move); removeEventListener('scroll', schedule, { capture: true }); document.removeEventListener('pointerleave', leave) }
   }, [])
 
   // Header shadow on scroll, plus the active section.
@@ -202,7 +206,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
   return <div className="landing" ref={root}>
     <header className={`landing-header${scrolled ? ' is-scrolled' : ''}`}>
       <div className="landing-container landing-header-inner">
-        <a className="landing-brand" href="/" aria-label={t('Still home')} onClick={(event) => { if (['/', '/about'].includes(location.pathname)) { event.preventDefault(); navTarget.current = null; smoothScrollTo(0) } }}><Brand /></a>
+        <a className="landing-brand" href={homeHref} aria-label={t('Still home')} onClick={(event) => { if (extension ? ['', '#about'].includes(location.hash) : ['/', '/about'].includes(location.pathname)) { event.preventDefault(); navTarget.current = null; smoothScrollTo(0) } }}><Brand /></a>
         <nav aria-label={t('Site')} className="landing-nav">
           <a className="landing-nav-link" aria-current={active === 'features' ? 'true' : undefined} href="#features" onClick={scrollToSection('features')}>{t('Features')}</a>
           <a className="landing-nav-link" aria-current={active === 'security-section' ? 'true' : undefined} href="#security-section" onClick={scrollToSection('security-section')}>{t('Security')}</a>
@@ -216,7 +220,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
       <section className="landing-hero" aria-labelledby="landing-title">
         <div className="landing-container landing-hero-inner">
           <div className="landing-copy">
-            <h1 id="landing-title">{t('Crypto')}<br />{t('kept still.')}</h1>
+            <h1 id="landing-title">{t('Crypto')}{' '}<br />{t('kept still.')}</h1>
             <p>{t('A privacy first wallet for Bitcoin, Ethereum, Solana and more. Your keys stay on your device and there is no account to make.')}</p>
             <div className="landing-actions">
               <button className="button primary landing-button landing-button--big" type="button" onClick={openWallet}>{action}<ArrowRight size={19} /></button>
@@ -264,6 +268,18 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
       </section>
 
       <MarketSection action={mode === 'none' ? t('Watch it in Still') : action} openWallet={openWallet} />
+
+      <section className="landing-section landing-container open-source" aria-labelledby="extension-title">
+        <div>
+          <h2 id="extension-title">{t('Still as an extension')}</h2>
+          <p>{t('Still also runs as an extension for Chrome, Brave, Edge and other Chromium browsers. All of its code ships inside the extension, so none of it loads from a website when you open it.')}</p>
+          <p>{t('Same wallet, same look. The download and install steps are on GitHub.')}</p>
+          <a className="landing-community" href={extensionRepo} target="_blank" rel="noreferrer">
+            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+            vewler/Still-Wallet-Extension <ArrowRight size={18} />
+          </a>
+        </div>
+      </section>
 
       <section className="landing-section landing-container open-source" aria-labelledby="open-source-title">
         <div>
@@ -351,61 +367,85 @@ function PhoneMockup() {
 type MarketCoin = { id: string; name: string; symbol: string; price: number; change: number; rank: number; points: number[] }
 const changeOver = (points: number[]) => (points[points.length - 1] - points[0]) / points[0] * 100
 type MarketEntry = { id?: unknown; name?: unknown; symbol?: unknown; current_price?: unknown; price_change_percentage_24h?: unknown; market_cap_rank?: unknown; sparkline_in_7d?: { price?: unknown } }
+type Picks = { top: string[]; movers: string[] }
 const stable = new Set(['usd-coin', 'tether', 'dai'])
-/** The landing page keeps its original coin list, newer wallet coins stay in the app. */
+/** Only used if the daily lists can't load: the original coin list, sorted live. */
 const landingCoins = new Set(['bitcoin', 'ethereum', 'solana', 'binancecoin', 'ripple', 'hyperliquid', 'monero', 'usd-coin', 'tether', 'chainlink', 'dai'])
 
-/** Market row: every supported coin with its 7d line, price and 24h change. */
+/** Market row: the day's Top tokens and Top movers with their 7d line, price and change. */
 function MarketSection({ action, openWallet }: { action: string; openWallet: () => void }) {
   const [coins, setCoins] = useState<MarketCoin[]>()
   const [tab, setTab] = useState<'top' | 'movers'>('top')
+  // Card keys run from this offset, so a card keeps the coin that was on screen there (see switchTab).
+  const [keyShift, setKeyShift] = useState(0)
+  const [picks, setPicks] = useState<Picks>()
+  // Paused network requests cover the landing page too: say so instead of loading forever.
+  const [paused] = useState(() => readPreferences().offline)
   const stage = useRef<HTMLDivElement>(null)
   const glide = useRef(0)
   // Card index the arrows are heading to, null when the row is at rest.
   const target = useRef<number | null>(null)
 
   useEffect(() => {
-    // Paused network requests cover the landing page too.
-    if (readPreferences().offline) return
+    if (paused) return
     const controller = new AbortController()
     // A busy price provider fails the odd call, try twice more before showing the message.
-    const load = async (): Promise<MarketEntry[]> => {
+    const load = async <T,>(path: string, tries = 3): Promise<T> => {
       for (let attempt = 0; ; attempt++) {
         try {
-          const response = await fetch('/api/market/sparklines?currency=usd', { signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer' })
-          if (response.ok) return await response.json() as MarketEntry[]
+          const response = await fetch(api(path), { signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer' })
+          if (response.ok) return await response.json() as T
           await response.body?.cancel()
           throw new Error('Market data unavailable')
         } catch (problem) {
-          if (controller.signal.aborted || attempt >= 2) throw problem
+          if (controller.signal.aborted || attempt >= tries - 1) throw problem
           await new Promise((done) => setTimeout(done, attempt ? 6000 : 2500))
         }
       }
     }
-    load()
-      .then((data) => {
+    // The day's lists, picked by the server at 00:00 New York time. Without them the row sorts itself like before.
+    const daily = load<Picks>('/api/market/picks', 2).catch(() => undefined)
+    load<MarketEntry[]>('/api/market/sparklines?currency=usd')
+      .then(async (data) => {
         if (!Array.isArray(data)) throw new Error('Market data unavailable')
         const week: MarketCoin[] = data.flatMap((entry) => {
           const raw = entry.sparkline_in_7d?.price
           const points = Array.isArray(raw) ? raw.map(Number).filter(Number.isFinite) : []
-          if (typeof entry.id !== 'string' || !landingCoins.has(entry.id) || typeof entry.current_price !== 'number' || points.length < 2) return []
+          if (typeof entry.id !== 'string' || typeof entry.current_price !== 'number' || points.length < 2) return []
           return [{
             id: entry.id, name: String(entry.name ?? entry.id), symbol: String(entry.symbol ?? '').toUpperCase(), price: entry.current_price,
             change: changeOver(points), rank: Number(entry.market_cap_rank) || 9999, points,
           }]
         })
+        const lists = await daily
+        if (controller.signal.aborted) return
         // Line and % both cover 7d.
         setCoins(week)
+        setPicks(Array.isArray(lists?.top) && Array.isArray(lists?.movers) ? lists : undefined)
       })
       .catch(() => { if (!controller.signal.aborted) setCoins([]) })
     return () => controller.abort()
   }, [])
 
-  const list = (coins ?? []).filter((coin) => tab === 'top' || !stable.has(coin.id))
-    .sort((a, b) => tab === 'top' ? a.rank - b.rank : Math.abs(b.change) - Math.abs(a.change))
+  const byId = new Map((coins ?? []).map((coin) => [coin.id, coin]))
+  const listFor = (which: 'top' | 'movers') => picks ? (which === 'top' ? picks.top : picks.movers).flatMap((id) => byId.get(id) ?? [])
+    : (coins ?? []).filter((coin) => landingCoins.has(coin.id) && (which === 'top' || !stable.has(coin.id)))
+      .sort((a, b) => which === 'top' ? a.rank - b.rank : Math.abs(b.change) - Math.abs(a.change))
+  const list = listFor(tab)
   // Tab switch: cards stay put and each one crossfades to the new tab's coin.
   const switchTab = (next: 'top' | 'movers') => {
     if (next === tab) return
+    // A shorter list clamps the scroll and pulls cards into view that showed another coin off screen.
+    // Shift the keys by the same number of cards so each visible card fades from the coin that was really shown there.
+    const row = stage.current?.querySelector<HTMLElement>('.market-row')
+    const cards = row ? row.querySelectorAll<HTMLElement>('.market-card') : []
+    const nextLength = listFor(next).length
+    if (row && cards.length > 1 && nextLength > 0 && nextLength < cards.length) {
+      const width = cards[1].offsetLeft - cards[0].offsetLeft
+      const max = row.scrollWidth - row.clientWidth - (cards.length - nextLength) * width
+      const moved = width > 0 ? Math.round((row.scrollLeft - Math.max(0, max)) / width) : 0
+      if (moved > 0) setKeyShift((shift) => shift + moved)
+    }
     setTab(next)
   }
   // Arrows: a press while gliding retargets from where the row is headed, so fast clicks keep moving without snapping back.
@@ -463,15 +503,16 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
       </div>
     </div>
     <div ref={stage} className="market-stage reveal"><div className="market-row" role="list">
-      {coins === undefined ? Array.from({ length: 4 }, (_, index) => <div key={index} className="market-card market-card--loading" role="listitem" />)
+      {paused ? <p className="market-empty">{t('Network requests are paused, so charts can’t load. Turn them back on in Settings.')}</p>
+        : coins === undefined ? Array.from({ length: 4 }, (_, index) => <div key={index} className="market-card market-card--loading" role="listitem" />)
         : list.length === 0 ? <p className="market-empty">{t('Prices are unavailable right now.')}</p>
         : list.map((coin, index) => {
           const network = Object.values(networks).find((entry) => entry.priceId === coin.id)
           const token = network ? undefined : tokens.find((entry) => entry.priceId === coin.id)
           const up = coin.change >= 0
-          const priceText = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: coin.price < 1 ? 4 : 2 }).format(coin.price)
+          const priceText = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', ...(coin.price < .01 ? { maximumSignificantDigits: 4 } : { maximumFractionDigits: coin.price < 1 ? 4 : 2 }) }).format(coin.price)
           const changeText = `${up ? '+' : '−'}${Math.abs(coin.change).toFixed(2)}%`
-          return <article key={index} className="market-card hover-card" role="listitem">
+          return <article key={index + keyShift} className="market-card hover-card" role="listitem">
             <header><CrossFade id={coin.id} ms={250}>{network ? <Coin chain={network.chain} /> : token ? <TokenIcon token={token} /> : null}</CrossFade><span><strong><CrossFade id={coin.name} ms={250}>{coin.name}</CrossFade></strong><small><CrossFade id={coin.symbol} ms={250}>{coin.symbol}</CrossFade></small></span></header>
             <CrossFade id={coin.id} ms={250}><MorphLine points={coin.points} up={up} label={t('{name} price over 7 days', { name: coin.name })} /></CrossFade>
             <footer>

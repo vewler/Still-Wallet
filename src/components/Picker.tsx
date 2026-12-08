@@ -64,6 +64,26 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     }
   }, [open])
 
+  // Keys work wherever the focus is while the list is open. Safari on Mac doesn't focus a clicked button, so Esc used to close the whole sheet.
+  // Same for the Android back button: it closes the list first, not the sheet under it.
+  const onKeys = useRef<(event: globalThis.KeyboardEvent) => void>(() => {})
+  useEffect(() => {
+    if (!open) return
+    const sheet = button.current?.closest('dialog')
+    const key = (event: globalThis.KeyboardEvent) => {
+      const target = event.target as Node
+      if (button.current?.contains(target) || target === field.current) return
+      if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) onKeys.current(event)
+    }
+    const cancel = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation(); setOpen(false) }
+    document.addEventListener('keydown', key, true)
+    sheet?.addEventListener('cancel', cancel, true)
+    return () => {
+      document.removeEventListener('keydown', key, true)
+      sheet?.removeEventListener('cancel', cancel, true)
+    }
+  }, [open])
+
   // Scrolling inside the open list never moves the page behind it, also once the list hits its end or has nothing to scroll.
   useEffect(() => {
     const box = float.current
@@ -152,7 +172,8 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     setOpen(false)
     if (document.activeElement === field.current) button.current?.focus({ preventScroll: true })
   }
-  function keys(event: KeyboardEvent) {
+  onKeys.current = keys
+  function keys(event: KeyboardEvent | globalThis.KeyboardEvent) {
     if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); button.current?.focus({ preventScroll: true }); return }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()

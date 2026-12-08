@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
-import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Pencil, Plus, ScanFace, Settings, ShieldAlert, SlidersHorizontal, Trash2, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Maximize2, Pencil, Plus, RectangleEllipsis, ScanFace, Settings, ShieldAlert, SlidersHorizontal, Trash2, WifiOff, X } from 'lucide-react'
 import { Brand } from './components/Icons'
 import { passwordRules } from './passwords'
 import { registerSW } from 'virtual:pwa-register'
@@ -11,14 +11,14 @@ import { Contacts } from './components/Contacts'
 import type { Session } from './vault'
 import { disablePasskey, enablePasskey, passkeyDevice, passkeyOn, unlockWithPasskey, type PasskeySetup } from './passkey'
 import { Overview } from './components/Overview'
-import { ActivityPage, NetworksPage, RpcDialog, SettingsPage, SlippageDialog, staggerSettings } from './components/Pages'
+import { ActivityPage, NetworksPage, RpcDialog, SettingsPage, SlippageDialog } from './components/Pages'
 import { ChartsPage, prefetchCharts } from './components/Charts'
 import { Landing, discord } from './components/Landing'
 import { credits, dataSources, supporters, team } from './credits'
 import { ManageCoins } from './components/Manage'
 import { ImportToken } from './components/ImportToken'
 import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy, TermsPage } from './components/Privacy'
-import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, closeAnimated } from './components/Dialog'
+import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, closeAnimated, resetPageScroll } from './components/Dialog'
 import { useWallet } from './useWallet'
 import { PullRefresh } from './components/PullRefresh'
 import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
@@ -26,9 +26,11 @@ import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
 // Sheets are tiny, so bundle them up front. No loader flash on open.
 import { Access } from './components/Access'
 import { RecoveryPhrase } from './components/RecoveryPhrase'
-import { AssetDetails, Receive, Scramble, Send, Swap } from './components/Transfer'
-import { t, useLanguage } from './i18n'
+import { AssetDetails, Receive, Send, Swap } from './components/Transfer'
+import { DebugSheet } from './components/Debug'
+import { t, tError, useLanguage } from './i18n'
 import { setTor, subscribeTor, torOn } from './tor'
+import { extension, homeHref, openInTab, popup } from './extension'
 
 const navigation = [
   { id: 'overview', label: 'Home', icon: House },
@@ -81,8 +83,7 @@ type Modal =
   | { type: 'receive' | 'send' | 'asset'; network?: NetworkId; token?: string }
   | { type: 'rpc'; network: NetworkId }
   | { type: 'swap'; network?: NetworkId; token?: string }
-  | { type: 'scramble'; network: NetworkId; token?: string }
-  | { type: 'manage' | 'credits' | 'protect' | 'remove' | 'offline' | 'wallets' | 'contacts' | 'passkey' | 'password' | 'phrase' | 'slippage' | 'import' }
+  | { type: 'manage' | 'credits' | 'protect' | 'remove' | 'offline' | 'wallets' | 'contacts' | 'passkey' | 'password' | 'phrase' | 'slippage' | 'import' | 'debug' | 'stale' }
   | { type: 'leave'; to: 'about' | 'discord' }
   | { type: 'dapps'; link?: string }
 
@@ -90,11 +91,12 @@ type Modal =
 // Clean paths (/activity). Old #links get rewritten on load. / is always the landing page, the wallet lives at /wallet.
 const pages = ['about', 'privacy', 'terms', 'credits', 'faq']
 const isRoute = (name: string) => pages.includes(name) || navigation.some(({ id }) => id === name)
-const pathOf = (name: string) => name === '' ? '/' : name === 'overview' ? '/wallet' : `/${name}`
+const pathOf = (name: string) => extension ? location.pathname + (name === '' ? '' : name === 'overview' ? '#wallet' : `#${name}`) : name === '' ? '/' : name === 'overview' ? '/wallet' : `/${name}`
 function currentRoute(): Route {
-  const name = location.pathname.slice(1).replace(/\/+$/, '')
+  const name = (extension ? location.hash : location.pathname).slice(1).replace(/\/+$/, '')
   if (name === 'about' || name === 'privacy' || name === 'terms' || name === 'credits' || name === 'faq') return name
-  if (name === '' || name === 'index.html') return 'landing'
+  // The extension opens straight into the wallet once there is one.
+  if (name === '' || name === 'index.html') return extension && savedVaultId() ? 'home' : 'landing'
   if (name === 'wallet') return 'home'
   return navigation.find(({ id }) => id === name && id !== 'overview')?.id ?? 'notfound'
 }
@@ -147,7 +149,8 @@ export default function App() {
   const language = useLanguage()
   const [route, setRoute] = useState(currentRoute)
   const [modal, setModal] = useState<Modal>()
-  const [toast, setToast] = useState('')
+  // Whether a toast is a notice (info icon) or a done mark is decided on the English text, or said by the caller for text that is already translated.
+  const [toast, setToast] = useState({ text: '', warn: false })
   const [updateReady, setUpdateReady] = useState(false)
   const updateWorker = useRef<ReturnType<typeof registerSW> | null>(null)
   const toastTimer = useRef<number | undefined>(undefined)
@@ -180,15 +183,15 @@ export default function App() {
     const done = window.setTimeout(() => setUnder(undefined), 240)
     return () => window.clearTimeout(done)
   }, [under])
-  const notify = useCallback((message: string) => {
+  const notify = useCallback((message: string, warn = message.endsWith('.')) => {
     window.clearTimeout(toastTimer.current)
-    setToast(message)
-    toastTimer.current = window.setTimeout(() => setToast(''), 4200)
+    setToast({ text: message, warn })
+    toastTimer.current = window.setTimeout(() => setToast({ text: '', warn: false }), 4200)
   }, [])
   const wallet = useWallet(close, notify)
   // WalletConnect needs a WebSocket, which has no Tor path, so connected apps pause while Tor is on.
   const tor = useSyncExternalStore(subscribeTor, torOn)
-  const dapps = useDapps(wallet.mode === 'wallet' && !wallet.preferences.offline && !tor, wallet.preferences.offline || tor)
+  const dapps = useDapps(wallet.mode === 'wallet' && !wallet.preferences.offline && !tor, wallet.preferences.offline ? 'offline' : tor ? 'tor' : false)
   // A pull-to-refresh only grays the Refresh button (the pull arrow spins). Cleared a bit after loading so the fade back matches.
   const [pulled, setPulled] = useState(false)
   useEffect(() => {
@@ -197,6 +200,7 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [wallet.refreshing, pulled])
   const { preferences, mode, session } = wallet
+  const hasWallet = mode !== 'none'
   const [passkey, setPasskey] = useState(passkeyOn)
   useEffect(() => { setPasskey(passkeyOn()) }, [mode])
   const displayedNetworks = activeNetworks(preferences.environment)
@@ -207,6 +211,13 @@ export default function App() {
     const timer = window.setTimeout(() => setPauseIcon(false), 200)
     return () => window.clearTimeout(timer)
   }, [preferences.offline])
+  // Same for Hide addresses: an icon pops in while addresses are hidden, tap to show them again.
+  const [addressIcon, setAddressIcon] = useState(preferences.hideAddresses)
+  useEffect(() => {
+    if (preferences.hideAddresses) { setAddressIcon(true); return }
+    const timer = window.setTimeout(() => setAddressIcon(false), 200)
+    return () => window.clearTimeout(timer)
+  }, [preferences.hideAddresses])
   const landing = route === 'about' || route === 'landing'
   useEffect(() => applyMeta(route), [route, language])
   const page = route === 'home' ? 'overview' : route
@@ -222,9 +233,9 @@ export default function App() {
     // In-app #links become path changes.
     const onClick = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-      const href = (event.target as Element).closest?.('a[href^="#"], a[href="/"]')?.getAttribute('href')
+      const href = (event.target as Element).closest?.(`a[href^="#"], a[href="${homeHref}"]`)?.getAttribute('href')
       if (!href) return
-      const name = href === '/' ? '' : href.slice(1)
+      const name = href === homeHref ? '' : href.slice(1)
       if (name && !isRoute(name)) return
       event.preventDefault()
       go(name)
@@ -238,7 +249,22 @@ export default function App() {
     const hadWorker = !!navigator.serviceWorker?.controller
     const onTakeover = () => { if (hadWorker) setUpdateReady(true) }
     navigator.serviceWorker?.addEventListener('controllerchange', onTakeover)
+    // A part of the app failed to load. After an update the old files are gone from the server, so this tab can only reload.
+    // Checked against the server first: with no connection the same error is not a reason to reload.
+    let staleAsked = -60_000
+    const onLoadError = () => {
+      const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.src
+      if (extension || !entry || navigator.onLine === false || performance.now() - staleAsked < 30_000) return
+      void fetch(entry, { method: 'HEAD', cache: 'no-store' }).then((reply) => {
+        if (reply.ok && /javascript/.test(reply.headers.get('content-type') ?? '')) return
+        if (reply.status !== 404 && !reply.ok) return
+        staleAsked = performance.now()
+        setModal({ type: 'stale' })
+      }).catch(() => undefined)
+    }
+    addEventListener('vite:preloadError', onLoadError)
     return () => {
+      removeEventListener('vite:preloadError', onLoadError)
       removeEventListener('hashchange', onHash)
       removeEventListener('popstate', onRoute)
       removeEventListener('routechange', onRoute)
@@ -260,8 +286,6 @@ export default function App() {
     const saved = scrolls.current.get(scrollKey(route))
     if ((from === 'privacy' || from === 'terms' || from === 'credits' || from === 'faq') && saved !== undefined) {
       holdPlace(saved, content.current)
-      const settings = document.querySelector('.settings-page')
-      if (settings) staggerSettings(settings, true)
       content.current?.focus({ preventScroll: true })
       restored.current = true
     }
@@ -277,9 +301,11 @@ export default function App() {
         const header = document.querySelector<HTMLElement>('.landing-header')?.offsetHeight ?? 0
         window.scrollTo({ top: Math.max(0, about.getBoundingClientRect().top + window.scrollY - header - 16), behavior: 'instant' })
       })
-    } else if (route !== 'home') {
+    } else {
+      // Every page opens at its top, Home too. With a sheet still open the page is pinned, so the sheet is told as well.
       window.scrollTo(0, 0)
-      content.current?.focus({ preventScroll: true })
+      resetPageScroll()
+      if (route !== 'home') content.current?.focus({ preventScroll: true })
     }
   }, [route])
 
@@ -297,11 +323,12 @@ export default function App() {
 
   // Prefetch every chart range while idle.
   useEffect(() => {
-    if (preferences.offline) return
+    // Charts only open with a wallet, so visitors on the landing page don't load them.
+    if (preferences.offline || !hasWallet) return
     const idle = window.requestIdleCallback ?? ((callback: () => void) => window.setTimeout(callback, 1500))
     const handle = idle(() => void prefetchCharts(preferences.environment, preferences.currency))
     return () => { if (window.cancelIdleCallback && typeof handle === 'number') window.cancelIdleCallback(handle) }
-  }, [preferences.offline, preferences.environment, preferences.currency])
+  }, [preferences.offline, preferences.environment, preferences.currency, hasWallet])
 
   function openWallet() {
     if (mode === 'wallet') go('overview')
@@ -317,16 +344,18 @@ export default function App() {
 
   // Unlock and new wallets always open on Home, not the last page.
   function toHome() {
-    if (location.pathname !== '/wallet') history.replaceState(null, '', '/wallet')
+    if (extension || location.pathname !== '/wallet') history.replaceState(null, '', pathOf('overview'))
     setRoute('home')
     window.scrollTo(0, 0)
+    resetPageScroll()
   }
 
   // No wallet left, so /wallet would be No access. Back to the landing page.
   function toLanding() {
-    history.replaceState(null, '', '/')
+    history.replaceState(null, '', pathOf(''))
     setRoute('landing')
     window.scrollTo(0, 0)
+    resetPageScroll()
   }
 
   function start(value: Session) {
@@ -344,13 +373,13 @@ export default function App() {
       // Unlock / Wallet ready sheet closes like its X while the wallet opens behind it.
       closeSheet()
     }
-    notify('Wallet unlocked')
+    // www has its own storage: a wallet made there is only there.
+    if (location.hostname === 'www.stillwallet.net') notify('This wallet is saved on www.stillwallet.net only. Back up your recovery phrase, then add it on stillwallet.net.')
   }
 
 
   function lock() {
     wallet.lock()
-    notify('Wallet locked')
   }
 
   function assetAmount(network: typeof networks[NetworkId]) {
@@ -388,27 +417,30 @@ export default function App() {
           <span className="account-text"><strong>{mode === 'none' ? t('No wallet') : wallet.name || t('Wallet')}{mode === 'wallet' && <ChevronDown size={14} className="account-edit" />}</strong>{mode === 'none' && <small>{t('Set up to start')}</small>}</span>
         </button>
         <div className="header-icons">
-          {pauseIcon && <button className={preferences.offline ? 'round-button pause-button' : 'round-button pause-button leaving'} onClick={() => wallet.update({ offline: false })} aria-label={t('Network requests paused. Tap to turn them back on')} disabled={!preferences.offline}><WifiOff size={18} /></button>}
-          <button className="round-button" onClick={() => wallet.update({ hide: !preferences.hide })} aria-label={preferences.hide ? t('Show balances') : t('Hide balances')}><span key={String(preferences.hide)} className="icon-swap">{preferences.hide ? <EyeOff size={19} /> : <Eye size={19} />}</span></button>
-          {mode === 'wallet' ? <button className="round-button lock-button" onClick={(event) => {
+          {popup && <button className="round-button small" onClick={openInTab} aria-label={t('Open in a tab')}><Maximize2 size={16} /></button>}
+          {pauseIcon && <button className={preferences.offline ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ offline: false })} aria-label={t('Network requests paused. Tap to turn them back on')} disabled={!preferences.offline}><WifiOff size={16} /></button>}
+          {addressIcon && <button className={preferences.hideAddresses ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ hideAddresses: false })} aria-label={t('Addresses hidden. Tap to show them')} disabled={!preferences.hideAddresses}><RectangleEllipsis size={16} /></button>}
+          <button className="round-button small" onClick={() => wallet.update({ hide: !preferences.hide })} aria-label={preferences.hide ? t('Show balances') : t('Hide balances')}><span key={String(preferences.hide)} className="icon-swap">{preferences.hide ? <EyeOff size={16} /> : <Eye size={16} />}</span></button>
+          {mode === 'wallet' ? <button className="round-button small lock-button" onClick={(event) => {
             // Let the padlock close first.
             event.currentTarget.classList.add('locking')
             window.setTimeout(lock, 220)
-          }} aria-label={t('Lock wallet')}><LockKeyhole size={18} /></button>
+          }} aria-label={t('Lock wallet')}><LockKeyhole size={16} /></button>
             : <button className="button primary pill" onClick={() => setModal({ type: 'access' })}>{t('Set up')}</button>}
         </div>
       </header>
 
       <main ref={content} id="main-content" className="app-main" tabIndex={-1}>
         <PullRefresh enabled={(page === 'overview' || page === 'activity') && mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => { setPulled(true); void wallet.refresh(page === 'activity' ? 'activity' : 'balances') }} />
-        {page === 'overview' && <Overview key={session?.id} mode={mode} preferences={preferences} balances={wallet.balances} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('balances')} prices={wallet.prices} changes={wallet.changes} swap={() => openTransfer('swap')} scramble={() => setModal({ type: 'scramble', network: displayedNetworks[0].id })} openTransfer={(action, network) => openTransfer(action, network?.id)} openAsset={(network) => setModal({ type: 'asset', network: network.id })} tokenBalances={wallet.tokenBalances} openToken={(token) => setModal({ type: 'asset', network: token.network, token: token.id })} layout={wallet.layout} manage={() => setModal({ type: 'manage' })} />}
+        {page === 'overview' && <Overview key={session?.id} mode={mode} preferences={preferences} balances={wallet.balances} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('balances')} prices={wallet.prices} changes={wallet.changes} swap={() => openTransfer('swap')} openTransfer={(action, network) => openTransfer(action, network?.id)} openAsset={(network) => setModal({ type: 'asset', network: network.id })} tokenBalances={wallet.tokenBalances} openToken={(token) => setModal({ type: 'asset', network: token.network, token: token.id })} layout={wallet.layout} manage={() => setModal({ type: 'manage' })} />}
         {page === 'activity' && <ActivityPage mode={mode} items={wallet.items} hidden={preferences.hide} canRefresh={mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => void wallet.refresh('activity')} />}
         {page === 'networks' && <NetworksPage preferences={preferences} layout={wallet.layout} edit={(network) => setModal({ type: 'rpc', network: network.id })} />}
         {page === 'charts' && <ChartsPage preferences={preferences} />}
-        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lock} protect={() => preferences.protect ? wallet.update({ protect: false }) && notify('Account protection off') : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) { wallet.reconnect(); notify(torOn() ? 'Tor on' : 'Tor off') } else notify('This browser could not save your preferences.') }}
+        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lock} protect={() => preferences.protect ? wallet.update({ protect: false }) : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) wallet.reconnect(); else notify('This browser could not save your preferences.') }}
           passkey={mode === 'wallet' && passkeyDevice() ? passkey : undefined}
-          togglePasskey={() => { if (passkey) { disablePasskey(); setPasskey(false); notify(t('Face ID unlock off')) } else setModal({ type: 'passkey' }) }}
-          changePassword={() => setModal({ type: 'password' })} />}
+          togglePasskey={() => { if (passkey) { disablePasskey(); setPasskey(false) } else setModal({ type: 'passkey' }) }}
+          languageFailed={() => notify('Couldn’t load that language. Check your connection and try again.')}
+          changePassword={() => setModal({ type: 'password' })} debug={wallet.debug} openDebug={() => setModal({ type: 'debug' })} />}
       </main>
       </div>
 
@@ -419,9 +451,10 @@ export default function App() {
     </div>}
 
     {updateReady && <div className="update-banner button secondary" role="status"><Download size={16} /> {t('Reload to update Still')}</div>}
-    <div className={`toast ${toast ? 'visible' : ''}${toast.endsWith('.') ? ' toast--warn' : ''}`} role="status">{toast && <>{toast.endsWith('.') ? <Info size={18} /> : <Check size={18} />}{t(toast)}</>}</div>
+    <div className={`toast ${toast.text ? 'visible' : ''}${toast.warn ? ' toast--warn' : ''}`} role="status">{toast.text && <>{toast.warn ? <Info size={18} /> : <Check size={18} />}{tError(toast.text)}</>}</div>
 
-    {mode === 'wallet' && session && !preferences.offline && <DappPrompts prompts={dapps.prompts} wallet={{ session, name: wallet.name, prepareDapp: wallet.prepareDapp, withEndpoint: wallet.withEndpoint, submit: wallet.submit, notify }} />}
+    {mode === 'wallet' && session && wallet.settingsNotice && <SettingsNotice notice={wallet.settingsNotice} answer={wallet.answerSettingsNotice} />}
+    {mode === 'wallet' && session && !preferences.offline && !tor && <DappPrompts prompts={dapps.prompts} wallet={{ session, name: wallet.name, hideAddresses: preferences.hideAddresses, prepareDapp: wallet.prepareDapp, withEndpoint: wallet.withEndpoint, submit: wallet.submit, notify }} />}
     {[under?.modal, modal].map((sheet) => sheet && <div key={sheetKey(sheet)} className={sheet === modal ? (under ? 'sheet-over' : undefined) : under?.fading ? 'sheet-under fading' : 'sheet-under'}>{renderSheet(sheet)}</div>)}
   </div>
 
@@ -430,11 +463,10 @@ export default function App() {
     const transferNetwork = selected && displayedNetworks.some((network) => network.id === selected.id) ? selected : undefined
     return <>
         {modal.type === 'access' && <Access locked={mode === 'locked'} protect={preferences.protect} intent={modal.intent} onSession={start} close={close} erased={(message) => { wallet.removed(); closeSheet(); notify(message) }} />}
-        {modal.type === 'receive' && session && <Receive addresses={session.addresses} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
+        {modal.type === 'receive' && session && <Receive addresses={session.addresses} hideAddresses={preferences.hideAddresses} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
         {modal.type === 'swap' && session && <Swap customSlippage={preferences.slippage} from={modal.network ? { network: modal.network, asset: modal.token ?? modal.network } : undefined} close={close} quote={wallet.prepareAnySwap} submit={wallet.submit} finished={() => { closeSheet(); go('activity') }} />}
         {modal.type === 'send' && session && <Send contacts={wallet.contacts} editContact={wallet.editContact} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} quote={wallet.prepare} submit={wallet.submit} finished={() => { closeSheet(); go('activity') }} />}
-        {modal.type === 'asset' && selected && <AssetDetails network={selected} token={modal.token ? tokenById(modal.token) : undefined} amount={modal.token ? tokenAmount(modal.token) : assetAmount(selected)} noWallet={mode !== 'wallet'} close={close} send={(id) => openTransfer('send', id, modal.token)} receive={(id) => openTransfer('receive', id, modal.token)} swap={() => openTransfer('swap', selected.id, modal.token && tokenById(modal.token)?.user ? undefined : modal.token)} scramble={() => setModal({ type: 'scramble', network: selected.id, token: modal.token })} />}
-        {modal.type === 'scramble' && <Scramble networks={displayedNetworks} initial={networks[modal.network]} initialAsset={modal.token ?? modal.network} close={close} />}
+        {modal.type === 'asset' && selected && <AssetDetails network={selected} token={modal.token ? tokenById(modal.token) : undefined} amount={modal.token ? tokenAmount(modal.token) : assetAmount(selected)} noWallet={mode !== 'wallet'} close={close} send={(id) => openTransfer('send', id, modal.token)} receive={(id) => openTransfer('receive', id, modal.token)} swap={() => openTransfer('swap', selected.id, modal.token && tokenById(modal.token)?.user ? undefined : modal.token)} />}
         {modal.type === 'rpc' && selected && <RpcDialog network={selected} current={preferences.rpc[selected.id]} offline={preferences.offline} close={close} save={(value) => {
           const rpc = { ...preferences.rpc }
           if (value) rpc[selected.id] = value
@@ -443,7 +475,7 @@ export default function App() {
         }} test={async (network, endpoint, signal) => (await import('./rpc')).testEndpoint(network, endpoint, signal)} />}
         {modal.type === 'manage' && session && <ManageCoins environment={preferences.environment} layout={wallet.layout} save={wallet.arrange} close={close} imports={{ remove: wallet.removeToken }} />}
         {modal.type === 'import' && session && <Dialog title={t('Import token')} close={close}>
-          <ImportToken environment={preferences.environment} cancel={closeSheet} add={(token) => { if (wallet.importToken(token)) { closeSheet(); notify(t('{symbol} imported. Add it from Manage tokens.', { symbol: token.symbol })) } }}
+          <ImportToken environment={preferences.environment} cancel={closeSheet} add={(token) => { if (wallet.importToken(token)) { closeSheet(); notify(t('{symbol} imported. Add it from Manage tokens.', { symbol: token.symbol }), true) } }}
             lookup={async (id, address, signal) => {
               if (preferences.offline) throw new Error('Turn on network requests to look up tokens.')
               const network = networks[id]
@@ -476,24 +508,46 @@ export default function App() {
         </Dialog>}
         {modal.type === 'protect' && <Dialog title={t('Turn on account protection?')} close={close}>
           <div className="form"><span className="empty-icon"><ShieldAlert size={25} /></span>
-            <p className="dialog-intro">{t('After {count} wrong passwords in a row, Still erases this wallet from this browser. You’ll need your recovery phrase to get it back.', { count: maxUnlockAttempts })}</p>
-            <div className="two-actions"><button className="button primary" onClick={closeSheet} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { if (wallet.update({ protect: true })) { closeSheet(); notify('Account protection on') } }}>{t('Turn on')}</button></div>
+            <p className="dialog-intro">{t('After {count} wrong passwords in a row, Still erases this wallet from this browser. You’ll need your recovery phrase to get it back.', { count: maxUnlockAttempts })} {t('It stops someone guessing in this app, a long password is what really keeps the wallet safe.')}</p>
+            <div className="two-actions"><button className="button primary" onClick={closeSheet} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { if (wallet.update({ protect: true })) closeSheet() }}>{t('Turn on')}</button></div>
           </div>
         </Dialog>}
-        {modal.type === 'passkey' && session && <PasskeyDialog session={session} name={wallet.name} close={close} done={() => { setPasskey(true); closeSheet(); notify(t('Face ID unlock on')) }} />}
+        {modal.type === 'passkey' && session && <PasskeyDialog session={session} name={wallet.name} close={close} done={() => { setPasskey(true); closeSheet() }} />}
         {modal.type === 'offline' && <Dialog title={t('Network requests paused')} close={close}>
           <p className="dialog-intro">{t('Sending and swapping require a connection to your selected RPC.')}</p>
           <a className="button primary wide" href="#settings" onClick={close}>{t('Open privacy settings')} <ArrowRight size={17} /></a>
+        </Dialog>}
+        {modal.type === 'stale' && <Dialog title={t('Still was updated')} close={close}>
+          <p className="dialog-intro">{t('This tab is still on the old version, so some parts can’t load. Reload to keep going, then unlock again.')}</p>
+          <button className="button primary wide" onClick={() => location.reload()} autoFocus>{t('Reload')}</button>
         </Dialog>}
         {modal.type === 'wallets' && session && <WalletSwitcher wallets={wallet.wallets} active={wallet.activeWallet ?? session.id} warm={wallet.warmWallets} close={close} select={(account) => { void wallet.switchWallet(account) }} add={() => { void wallet.addWallet() }} addPhrase={wallet.addPhraseWallet} rename={wallet.rename} setEmoji={wallet.setEmoji} reorder={wallet.orderWallets} remove={wallet.deleteWallet} />}
         {modal.type === 'phrase' && session && <RecoveryPhrase session={session} close={close} />}
         {modal.type === 'contacts' && session && <Contacts contacts={wallet.contacts} edit={wallet.editContact} networks={displayedNetworks} close={close} />}
         {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} tor={tor} address={session.addresses.ethereum} initialLink={modal.link} />}
+        {modal.type === 'debug' && session && <DebugSheet on={wallet.debug} environment={preferences.environment} layout={wallet.layout} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
         {modal.type === 'slippage' && <SlippageDialog current={preferences.slippage} close={close} save={(value) => { if (wallet.update({ slippage: value })) { closeSheet(); notify(value ? 'Custom slippage saved' : 'Custom slippage removed') } }} />}
         {modal.type === 'password' && session && <ChangePassword session={session} close={close} done={() => { closeSheet(); notify('Password changed') }} />}
         {modal.type === 'remove' && session && <RemoveWallet session={session} close={close} removed={() => { wallet.removed(); toLanding(); notify('Wallet deleted') }} />}
     </>
   }
+}
+
+/** After unlock, when the saved settings need a look: custom nodes found on a first check, or the sealed settings copy was removed. Needs a tap. */
+function SettingsNotice({ notice, answer }: { notice: { kind: 'custom' | 'reset'; networks: string[] }; answer: (removeNodes: boolean) => void }) {
+  const names = notice.networks.join(', ')
+  return <Dialog title={notice.kind === 'custom' ? t('Check your custom nodes') : t('Settings were reset')} close={() => answer(false)}>
+    <div className="form"><span className="empty-icon"><ShieldAlert size={25} /></span>
+      {notice.kind === 'custom' ? <>
+        <p className="dialog-intro dialog-intro--center">{t('This wallet uses a custom node for: {networks}. A custom node sees your addresses and can show wrong balances. Remove them if you didn’t set them.', { networks: names })}</p>
+        <div className="two-actions"><button className="button primary" onClick={() => closeAnimated(() => answer(true))} autoFocus>{t('Remove')}</button><button className="button secondary" onClick={() => closeAnimated(() => answer(false))}>{t('Keep')}</button></div>
+      </> : <>
+        <p className="dialog-intro dialog-intro--center">{t('Still’s saved copy of your settings was removed from outside the app, so they could have been changed. Custom nodes were removed, custom slippage is off and network requests are paused. Check Settings, then turn network requests back on.')}</p>
+        {names && <p className="dialog-intro dialog-intro--center">{t('Removed custom nodes: {networks}', { networks: names })}</p>}
+        <button className="button primary wide" onClick={() => closeAnimated(() => answer(false))} autoFocus>{t('Continue')}</button>
+      </>}
+    </div>
+  </Dialog>
 }
 
 function PasskeyDialog({ session, name, close, done }: { session: Session; name: string; close: () => void; done: () => void }) {
@@ -735,11 +789,11 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
       <p className="dialog-intro lock-intro">{t('Your recovery phrase sets a new password, nothing is lost. Deleting is final.')}</p>
       <ErrorSlot error={error} />
       <button type="button" className="button primary wide" disabled={busy} onClick={() => changeForgot('phrase')} autoFocus><span className="label-swap label-fade"><KeyRound size={17} />{t('Use recovery phrase')}</span></button>
-      <div className="two-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => { cameBack.current = true; fadeLabel.current = true; setSwapIn(true); setPhrase(''); setForgot(false) }}>{t('Cancel')}</button><button type="button" className="button secondary" disabled={busy} onClick={() => { setError(''); setConfirmDelete(true) }}>{t('Delete wallet')}</button></div>
+      <div className="two-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => { cameBack.current = true; fadeLabel.current = true; setSwapIn(true); setPhrase(''); setError(''); setForgot(false) }}>{t('Cancel')}</button><button type="button" className="button secondary" disabled={busy} onClick={() => { setError(''); setConfirmDelete(true) }}>{t('Delete wallet')}</button></div>
       {confirmDelete && <Dialog title={t('Delete wallet?')} close={() => setConfirmDelete(false)} busy={busy}>
         <div className="form"><span className="empty-icon"><Trash2 size={24} /></span>
           <p className="dialog-intro dialog-intro--center">{t('Are you sure you want to delete your wallet from Still Wallet on this device? You can only get it back with your recovery phrase.')}</p>
-          <div className="two-actions"><button type="button" className="button primary" onClick={() => setConfirmDelete(false)} disabled={busy} autoFocus>{t('Cancel')}</button><button type="button" className="button secondary" onClick={async () => { if (!(await reset())) setConfirmDelete(false) }} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
+          <div className="two-actions"><button type="button" className="button primary" onClick={() => closeAnimated(() => setConfirmDelete(false))} disabled={busy} autoFocus>{t('Cancel')}</button><button type="button" className="button secondary" onClick={async () => { if (!(await reset())) closeAnimated(() => setConfirmDelete(false)) }} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
         </div>
       </Dialog>}
     </div>}
@@ -773,7 +827,14 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     // Then open the padlock, then the wallet.
     setUnlocked(true)
     // Another tab may have deleted or replaced the wallet in the meantime.
-    window.setTimeout(() => { if (savedVaultId() === session.vault) onSession(session) }, 650)
+    window.setTimeout(() => {
+      if (savedVaultId() === session.vault) { onSession(session); return }
+      // Replaced by another wallet meanwhile: back to a lock screen that works.
+      setUnlocked(false)
+      setBusy(false)
+      setPassword('')
+      setError('The saved wallet changed. Try again.')
+    }, 650)
   }
 
   async function faceId(quiet = false) {
@@ -893,7 +954,7 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
           return
         }
       }
-      const ok = await remove(removing.account)
+      const ok = await remove(removing.account).catch(() => false)
       setBusy(false)
       if (ok) cancel()
     }
@@ -964,8 +1025,8 @@ function AddWalletMenu({ create, importPhrase }: { create: () => void; importPhr
   }, [open])
 
   const items = [
-    { label: t('Create new wallet'), icon: <Plus size={22} />, run: create },
-    { label: t('Add seed phrase'), icon: <KeyRound size={21} />, run: importPhrase },
+    { label: t('Create new wallet'), icon: <Plus size={20} className="choice-mark" />, run: create },
+    { label: t('Add seed phrase'), icon: <KeyRound size={20} className="choice-mark" />, run: importPhrase },
   ]
   const choose = (run: () => void) => { setOpen(false); run() }
 
@@ -973,7 +1034,7 @@ function AddWalletMenu({ create, importPhrase }: { create: () => void; importPhr
     <Slot open={open} className="add-wallet-slot">
       <div ref={choices} id="add-wallet-choices" className="add-wallet-choices" role="group" aria-label={t('Add wallet')}>
         {items.map((item) => <button key={item.label} type="button" className="choice" onClick={() => choose(item.run)}>
-          <span className="choice-icon">{item.icon}</span><span><strong>{item.label}</strong></span><ChevronRight size={18} />
+          {item.icon}<span><strong>{item.label}</strong></span><ChevronRight size={18} />
         </button>)}
       </div>
     </Slot>

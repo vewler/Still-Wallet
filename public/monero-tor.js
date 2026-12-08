@@ -35,8 +35,24 @@
     })
   }
 
+  // The wallet's HTTP client (axios) prefers XMLHttpRequest over fetch and picks once, when it loads.
+  // Hide it while the wallet loads so every call takes fetch above, then only allow the app's own files.
+  const NativeXHR = self.XMLHttpRequest
+  try { delete self.XMLHttpRequest } catch { /* Not deletable here. */ }
+  if (typeof self.XMLHttpRequest !== 'undefined') self.XMLHttpRequest = undefined
+
   // Only the app's own wallet worker.
   const script = new URL(new URL(location.href).searchParams.get('worker') || '', location.origin)
   if (script.origin !== location.origin || !/^\/(assets|node_modules)\/.*monero\.worker[^/]*\.js$/.test(script.pathname)) throw new Error('Unknown worker.')
   importScripts(script.href)
+
+  if (NativeXHR) {
+    self.XMLHttpRequest = class extends NativeXHR {
+      open(method, url, ...rest) {
+        const target = new URL(url, location.href)
+        if (target.origin !== location.origin || gatewayPath.test(target.pathname)) throw new DOMException('Requests go through Tor.', 'SecurityError')
+        return super.open(method, url, ...rest)
+      }
+    }
+  }
 })()

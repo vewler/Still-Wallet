@@ -2,6 +2,7 @@ import { SuiGraphQLClient } from '@mysten/sui/graphql'
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions'
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519'
 import { formatAmount, parseAmount, type Network } from './networks'
+import { checkFee } from './fees'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 import { suiKey } from './vault'
@@ -53,6 +54,8 @@ export async function quoteSui(network: Network, endpoint: string, from: string,
     throw new Error('The network rejected this transaction in a test run. Check the amount and balance, then try again.')
   }
   const budget = BigInt(Transaction.from(bytes).getData().gasData.budget ?? 0)
+  // The budget and the price in it come from the node, and the budget is the most this transfer can be charged.
+  checkFee(network, budget)
   if (BigInt(balance.balance) < value + budget) throw new Error('Insufficient SUI to cover the amount and network fee.')
   const simulated = await client.core.simulateTransaction({ transaction: bytes, include: { effects: true } })
   const effects = simulated.Transaction?.effects

@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowLeft, BookUser, Check, Plus, Trash2, UserPlus } from 'lucide-react'
-import { networks as mainnets, type Network, type NetworkId } from '../networks'
+import { ArrowLeft, Check, Plus, Trash2, UserPlus } from 'lucide-react'
+import { addressShapes, networks as mainnets, type Network, type NetworkId } from '../networks'
 import { normalizeContactName, type Contact } from '../storage'
 import { Coin } from './Icons'
 import { Dialog, ErrorSlot, Slot } from './Dialog'
@@ -46,28 +46,15 @@ export function ContactFields({ value, change, networks, lockAddress = false }: 
     </div>
     <Slot open={picking}><EmojiPicker current={value.emoji ?? ''} pick={(emoji) => change({ ...value, emoji })} /></Slot>
     <label className="field">{t('Na⁠me')}<input value={value.name} onChange={(event) => change({ ...value, name: event.target.value })} maxLength={32} name="contact-label" autoComplete="off" autoCorrect="off" spellCheck={false} data-1p-ignore data-lpignore="true" placeholder="Alex" required /></label>
-    {lockAddress ? <div className="field"><span>{t('Network')}</span><div className="scramble-target">{network.name}</div></div>
+    {lockAddress ? <div className="field"><span>{t('Network')}</span><div className="contact-network">{network.name}</div></div>
       : <div className="field"><span>{t('Network')}</span>
         <Picker label={t('Network')} value={value.network} onChange={(id: NetworkId) => change({ ...value, network: id })}
           search={t('Search networks')} empty={t('No networks found')} priority={priorityNetworks} more={t('Search to find more networks')}
-          options={networks.map((item) => ({ value: item.id, label: item.name, sub: `${item.label} · ${item.symbol}`, icon: <Coin chain={item.chain} /> }))} />
+          options={networks.map((item) => ({ value: item.id, label: item.name, sub: item.symbol, icon: <Coin chain={item.chain} /> }))} />
       </div>}
-    <label className="field">{t('Address')}<input className="mono" value={value.address} readOnly={lockAddress} onChange={(event) => change({ ...value, address: event.target.value.trim() })} name="contact-address" placeholder={network.chainId !== undefined ? '0x…' : t('{network} address', { network: network.name })} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={100} required /></label>
+    <label className="field">{t('Address')}<input className="mono" value={value.address} readOnly={lockAddress} onChange={(event) => change({ ...value, address: event.target.value.trim() })} name="contact-address" placeholder={network.chainId !== undefined ? '0x…' : t('{network} address', { network: network.name })} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={160} required /></label>
     {network.chainId !== undefined && <p className="field-note">{t('EVM addresses also show up when you send on other EVM networks.')}</p>}
   </>
-}
-
-/** Rough shape checks, the real check runs when you send. */
-const addressShapes: Partial<Record<Network['chain'], RegExp>> = {
-  bitcoin: /^(bc1[02-9ac-hj-np-z]{8,87}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/i,
-  litecoin: /^(ltc1[02-9ac-hj-np-z]{8,87}|[LM3][1-9A-HJ-NP-Za-km-z]{25,34})$/i,
-  dogecoin: /^[DA9][1-9A-HJ-NP-Za-km-z]{25,34}$/,
-  solana: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/,
-  tron: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
-  xrp: /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/,
-  monero: /^[48][1-9A-HJ-NP-Za-km-z]{94,105}$/,
-  sui: /^0x[\da-fA-F]{1,64}$/,
-  aptos: /^0x[\da-fA-F]{1,64}$/,
 }
 
 function contactProblem(value: Omit<Contact, 'id'>, contacts: Contact[], id?: string) {
@@ -143,7 +130,7 @@ export function Contacts({ contacts, edit, networks, close }: { contacts: Contac
           <Coin chain={mainnets[contact.network].chain} />
         </button>
       </li>)}
-    </ul> : <div className="form contact-empty"><span className="empty-icon"><BookUser size={24} /></span>
+    </ul> : <div className="form contact-empty"><p className="dialog-intro">{t('Save addresses you send to')}</p>
     </div>}
     <button type="button" className="button secondary wide" onClick={() => open()}><Plus size={17} /> {t('Add contact')}</button>
   </Dialog>
@@ -173,6 +160,6 @@ export function SaveContact({ network, address, contacts, edit }: { network: Net
       <ErrorSlot error={error} />
       <button type="button" className="button primary wide" onClick={() => void save()} disabled={busy}>{t('Save contact')}</button>
     </div></Slot>
-    {!open && <button type="button" className="button secondary wide" onClick={() => setOpen(true)} disabled={saved}><span key={String(saved)} className="label-swap">{saved ? <Check size={17} /> : <UserPlus size={17} />}{saved ? t('Saved to address book') : t('Save to address book')}</span></button>}
+    <Slot open={!open}><button type="button" className="button secondary wide" onClick={() => setOpen(true)} disabled={saved}><span key={String(saved)} className="label-swap">{saved ? <Check size={17} /> : <UserPlus size={17} />}{saved ? t('Saved to address book') : t('Save to address book')}</span></button></Slot>
   </>
 }

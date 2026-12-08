@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type InputHTMLAttributes } from 'react'
 import { X } from 'lucide-react'
-import { t } from '../i18n'
+import { t, tError } from '../i18n'
 
 // Backdrop dim during a drag. ::backdrop doesn't inherit custom props on older iOS Safari, so the drag writes to a shared style rule.
 let dimRule: CSSStyleDeclaration | undefined
@@ -37,6 +37,11 @@ function unlockPage() {
   document.documentElement.style.overflow = ''
   themeColor()?.setAttribute('content', pageTheme)
 }
+/** The page under an open sheet changed (unlock lands on Home): it starts at the top once the sheet is gone, not where the old page was scrolled to. */
+export function resetPageScroll() {
+  pageScroll = 0
+  if (document.body.style.position === 'fixed') document.body.style.top = '0px'
+}
 // Step swaps inside a sheet run at the sheet's own speed (--step: .2s desktop, .26s phone).
 const stepTime = (dialog: HTMLElement) => parseFloat(getComputedStyle(dialog).getPropertyValue('--step')) * 1000 || 260
 
@@ -65,8 +70,10 @@ const themeColor = () => document.querySelector<HTMLMetaElement>('meta[name="the
 const pageTheme = themeColor()?.content ?? '#09090b'
 
 /** Modal sheet. When the title/step changes the content slides and the sheet resizes to fit. */
-export function Dialog({ title, close, busy = false, step, back = false, lead, className, morph, titleFade = false, anchorBottom = false, children }: {
+export function Dialog({ title, close, busy = false, step, back = false, lead, className, morph, titleFade = false, anchorBottom = false, exitFade = false, children }: {
   title: string; close: () => void; busy?: boolean; step?: string; back?: boolean; className?: string
+  /** Step change into or out of this step: the old step fades out under the new one rising in, and the title crossfades. */
+  exitFade?: boolean
   /** New title just fades in (no rise). */
   titleFade?: boolean
   /** While resizing, keep the bottom of the content still (sheet grows/shrinks above it). */
@@ -83,16 +90,40 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
   const paneKey = step ?? title
 
   // Decided once per step change, so later renders don't restart the pane animation.
-  const swap = useRef<{ key: string; morph: boolean; rects?: Map<string, DOMRect>; title?: string }>({ key: paneKey, morph: false })
+  const swap = useRef<{ key: string; morph: boolean; rects?: Map<string, DOMRect>; title?: string; ghost?: HTMLElement }>({ key: paneKey, morph: false })
   const shownTitle = useRef(title)
+  const lastExitFade = useRef(exitFade)
   if (swap.current.key !== paneKey) {
     const morphing = !!morph?.includes(paneKey) && morph.includes(swap.current.key)
     // The old step is still on screen during this render, remember where its shared items sit.
     const rects = morphing ? new Map([...(measure.current?.querySelectorAll<HTMLElement>('[data-morph]') ?? [])].map((element) => [element.dataset.morph!, element.getBoundingClientRect()])) : undefined
+    const fading = !morphing && (exitFade || lastExitFade.current)
+    // Fading step: copy the old pane now, it fades out on top while the new one rises in.
+    const old = fading ? measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)') : undefined
+    let ghost: HTMLElement | undefined
+    if (old) {
+      ghost = old.cloneNode(true) as HTMLElement
+      ghost.className = 'dialog-pane dialog-pane--ghost'
+      ghost.setAttribute('aria-hidden', 'true')
+      ghost.inert = true
+      const box = measure.current!.getBoundingClientRect()
+      const rect = old.getBoundingClientRect()
+      Object.assign(ghost.style, { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
+    }
     // The old title stays a moment to fade out under the new one.
-    swap.current = { key: paneKey, morph: morphing, rects, title: morphing && shownTitle.current !== title ? shownTitle.current : undefined }
+    swap.current = { key: paneKey, morph: morphing, rects, ghost, title: (morphing || fading) && shownTitle.current !== title ? shownTitle.current : undefined }
   }
   shownTitle.current = title
+  lastExitFade.current = exitFade
+  useLayoutEffect(() => {
+    const ghost = swap.current.ghost
+    if (!ghost) return
+    swap.current.ghost = undefined
+    measure.current!.append(ghost)
+    const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: stepTime(ref.current!) * .55, easing: 'ease-out', fill: 'forwards' })
+    animation.onfinish = () => ghost.remove()
+    return () => { animation.cancel(); ghost.remove() }
+  }, [paneKey])
   useLayoutEffect(() => {
     const rects = swap.current.rects
     if (!rects) return
@@ -114,6 +145,22 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     return () => animations.forEach((animation) => animation.cancel())
   }, [paneKey])
 
+  // A new step starts at its top. A long form scrolled down to its button used to leave the next step scrolled too, with its first rows out of view.
+  const firstPane = useRef(true)
+  useLayoutEffect(() => {
+    if (firstPane.current) { firstPane.current = false; return }
+    if (swap.current.morph) return
+    size.current!.scrollTop = 0
+    ref.current!.scrollTop = 0
+  }, [paneKey])
+
+  // Esc and the Android back button can't close a busy sheet. Browsers that know closedby don't even try.
+  const busyNow = useRef(busy)
+  busyNow.current = busy
+  const closeNow = useRef(close)
+  closeNow.current = close
+  useEffect(() => { ref.current!.setAttribute('closedby', busy ? 'none' : 'closerequest') }, [busy])
+
   useEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
@@ -132,7 +179,20 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       if (performance.now() - opened < 300) frame = requestAnimationFrame(settle)
     }
     settle()
-    return () => { cancelAnimationFrame(frame); dialog.close(); unlockPage() }
+    // Chrome lets a second Esc (or back) close the sheet without asking. A busy sheet opens again right away, as it was;
+    // any other one closes for real, so the app never thinks a sheet is open that isn't.
+    const closed = () => {
+      if (!busyNow.current) { closeNow.current(); return }
+      dialog.classList.add('dialog--kept')
+      dialog.showModal()
+      dialog.focus({ preventScroll: true })
+      for (const animation of dialog.getAnimations({ subtree: true })) {
+        if (animation instanceof CSSTransition || animation.effect?.getComputedTiming().iterations === Infinity) continue
+        animation.finish()
+      }
+    }
+    dialog.addEventListener('close', closed)
+    return () => { dialog.removeEventListener('close', closed); cancelAnimationFrame(frame); dialog.close(); unlockPage() }
   }, [])
 
   // Phones: leave the keyboard to the browser. Scrolling to the field ourselves made the sheet overshoot.
@@ -288,7 +348,8 @@ export function Glide({ children }: { children: ReactNode }) {
     let current = inner.offsetHeight
     const observer = new ResizeObserver(() => {
       const next = inner.offsetHeight
-      if (next !== current) element.animate([{ height: `${current}px` }, { height: `${next}px` }], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
+      // In a sheet that isn't shown yet it measures 0. That first real size is not a change: animating it made the sheet open too short and cut off its last button.
+      if (current !== 0 && next !== current) element.animate([{ height: `${current}px` }, { height: `${next}px` }], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
       current = next
     })
     observer.observe(inner)
@@ -303,7 +364,7 @@ export function ErrorSlot({ error, attempt = 0 }: { error: string; attempt?: num
   const last = useRef(error)
   if (error) last.current = error
   // A repeat error keeps the same box and only re-shakes the text, so it never flashes.
-  return <Slot open={!!error} className="error-slot">{last.current && <Notice error={!!error} shake={attempt}>{t(last.current)}</Notice>}</Slot>
+  return <Slot open={!!error} className="error-slot">{last.current && <Notice error={!!error} shake={attempt}>{tError(last.current)}</Notice>}</Slot>
 }
 
 /** Password field with fading dots. The real input keeps focus, caret and autofill; its glyphs are hidden and bullets drawn on top. */

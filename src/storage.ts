@@ -3,7 +3,7 @@ import { cleanLabel, type UserToken } from './tokens'
 import { forgetApps } from './walletconnect'
 
 export const VAULT_KEY = 'still.vault.v1'
-const SETTINGS_KEY = 'still.preferences.v1'
+export const SETTINGS_KEY = 'still.preferences.v1'
 const ACTIVITY_PREFIX = 'still.activity.v1.'
 
 export const currencies = ['usd', 'eur', 'gbp', 'chf'] as const
@@ -13,6 +13,8 @@ export type Preferences = {
   currency: Currency
   protect: boolean
   hide: boolean
+  /** Own addresses show as dots until the eye next to one is tapped. */
+  hideAddresses: boolean
   offline: boolean
   autoLock: number
   environment: Environment
@@ -21,12 +23,14 @@ export type Preferences = {
   slippage?: number
 }
 
-/** Custom slippage limits in basis points: 0.01% to 50%. */
-export const customSlippageRange = [1, 5000] as const
+/** Custom slippage limits in basis points: 0.01% to 20%. More than that only feeds bots, a saved higher value counts as not set. */
+export const customSlippageRange = [1, 2000] as const
+/** From here on (5%) a swap's review shows a red note and takes a second tap. */
+export const wideSlippage = 500
 export const validCustomSlippage = (value: unknown): value is number =>
   Number.isInteger(value) && (value as number) >= customSlippageRange[0] && (value as number) <= customSlippageRange[1]
 
-const defaults: Preferences = { currency: 'usd', protect: false, hide: false, offline: false, autoLock: 5, environment: 'main', rpc: {} }
+const defaults: Preferences = { currency: 'usd', protect: false, hide: false, hideAddresses: false, offline: false, autoLock: 5, environment: 'main', rpc: {} }
 
 export type ActivityItem = {
   hash: string
@@ -41,10 +45,14 @@ export type ActivityItem = {
   from?: string
   asset?: string
   destinationTag?: number
-  kind?: 'swap' | 'approval' | 'dapp'
+  kind?: 'swap' | 'approval' | 'dapp' | 'receive'
   receive?: { amount: string; minimum: string; symbol: string }
   /** Connected app that asked for it. */
   app?: string
+  /** EVM: its place in the sender's line. Tells a dropped transaction from one that is still waiting. */
+  nonce?: number
+  /** Swaps between networks: the deposit is only the first half. `state` follows the swap service until the coins arrive or come back. */
+  swap?: { memo?: string; state: 'pending' | 'done' | 'refunded' | 'failed' }
 }
 
 function read<T>(key: string, fallback: T): T {
@@ -56,19 +64,26 @@ function read<T>(key: string, fallback: T): T {
   }
 }
 
-export function readPreferences(): Preferences {
-  const value = read<Partial<Preferences> | null>(SETTINGS_KEY, null)
-  if (!value || typeof value !== 'object') return defaults
+function cleanRpc(value: unknown): Preferences['rpc'] {
   const rpc: Preferences['rpc'] = {}
+  if (!value || typeof value !== 'object') return rpc
   for (const key of Object.keys(networks) as NetworkId[]) {
-    const endpoint = value.rpc?.[key]
+    const endpoint = (value as Record<string, unknown>)[key]
     if (typeof endpoint !== 'string') continue
     try { rpc[key] = validateEndpoint(endpoint, networks[key].chain) } catch { /* Ignore corrupted preferences. */ }
   }
+  return rpc
+}
+
+export function readPreferences(): Preferences {
+  const value = read<Partial<Preferences> | null>(SETTINGS_KEY, null)
+  if (!value || typeof value !== 'object') return defaults
+  const rpc = cleanRpc(value.rpc)
   return {
     currency: currencies.includes(value.currency as Currency) ? value.currency! : defaults.currency,
     protect: value.protect === true,
     hide: value.hide === true,
+    hideAddresses: value.hideAddresses === true,
     offline: value.offline === true,
     environment: 'main',
     // The 1h option was removed, fall back to the longest one left.
@@ -101,19 +116,16 @@ function validActivity(value: unknown): ActivityItem[] {
 }
 
 export async function loadActivity(walletId: string, key: CryptoKey) {
-  const stored = read<unknown>(ACTIVITY_PREFIX + walletId, [])
+  // Only the encrypted form counts: a plain list could have been put here by anyone who can write this site's storage.
+  const stored = read<{ iv?: unknown; data?: unknown } | null>(ACTIVITY_PREFIX + walletId, null)
   let items: ActivityItem[] = []
-  if (Array.isArray(stored)) items = validActivity(stored)
-  else if (stored && typeof stored === 'object') {
+  if (stored && typeof stored === 'object' && typeof stored.iv === 'string' && typeof stored.data === 'string') {
     try {
-      const { iv, data } = stored as { iv: string; data: string }
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(iv), additionalData: activityData(walletId) }, key, fromBase64(data))
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(stored.iv), additionalData: activityData(walletId) }, key, fromBase64(stored.data))
       items = validActivity(JSON.parse(new TextDecoder().decode(plain)))
     } catch { /* Unreadable history starts empty. */ }
   }
   activity.set(walletId, { key, items })
-  // Migrate history saved before encryption.
-  if (Array.isArray(stored) && stored.length) persistActivity(walletId)
   return items
 }
 
@@ -273,7 +285,7 @@ export function forgetWallet(id: string) {
   for (const name of [...sealed.keys()]) if (name === TOKENS_PREFIX + id || (name.startsWith(ASSETS_PREFIX) && name.endsWith(`.${id}`))) sealed.delete(name)
 }
 
-export function walletEmoji(id: string, _account?: number) {
+export function walletEmoji(id: string) {
   const saved = read<Record<string, unknown>>(EMOJI_KEY, {})[id]
   return typeof saved === 'string' && isWalletEmoji(saved) ? saved : defaultWalletEmoji
 }
@@ -305,25 +317,19 @@ const sealed = new Map<string, { key: CryptoKey; value: unknown }>()
 const sealedData = (name: string) => new TextEncoder().encode(`still/sealed/1/${name}`)
 let sealedWrites: Promise<void> = Promise.resolve()
 
-async function openSealed(name: string, key: CryptoKey, legacy: string[] = []) {
+async function openSealed(name: string, key: CryptoKey) {
   const cached = sealed.get(name)
   if (cached && cached.key === key) return cached.value
-  const stored = read<unknown>(name, null)
+  // Only the encrypted form counts, like history: a plain one could have been put here from outside the app.
+  const stored = read<{ iv?: unknown; data?: unknown } | null>(name, null)
   let value: unknown = null
-  let migrate = false
-  if (stored && typeof stored === 'object' && !Array.isArray(stored) && typeof (stored as { iv?: unknown }).iv === 'string') {
+  if (stored && typeof stored === 'object' && typeof stored.iv === 'string' && typeof stored.data === 'string') {
     try {
-      const { iv, data } = stored as { iv: string; data: string }
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(iv), additionalData: sealedData(name) }, key, fromBase64(data))
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(stored.iv), additionalData: sealedData(name) }, key, fromBase64(stored.data))
       value = JSON.parse(new TextDecoder().decode(plain))
     } catch { /* Unreadable data starts empty. */ }
-  } else {
-    // Saved before encryption: move it into the encrypted form.
-    value = stored ?? legacy.map((other) => read<unknown>(other, null)).find((entry) => entry !== null) ?? null
-    migrate = value !== null
   }
   sealed.set(name, { key, value })
-  if (migrate) { writeSealed(name, value); legacy.forEach((other) => localStorage.removeItem(other)) }
   return value
 }
 
@@ -344,8 +350,8 @@ function writeSealed(name: string, value: unknown) {
 export async function openWalletData(walletId: string, key: CryptoKey) {
   await Promise.all([
     openSealed(TOKENS_PREFIX + walletId, key),
-    // Phone and desktop keep separate lists, the old shared one is their starting point.
-    ...layouts.map((layout) => openSealed(`${ASSETS_PREFIX}${layout}.${walletId}`, key, layout === 'desktop' ? [ASSETS_PREFIX + walletId] : [])),
+    ...layouts.map((layout) => openSealed(`${ASSETS_PREFIX}${layout}.${walletId}`, key)),
+    ...layouts.map((layout) => openSealed(`${HELD_PREFIX}${layout}.${walletId}`, key)),
   ])
 }
 
@@ -359,7 +365,70 @@ export function forgetWalletData() {
   sealed.clear()
 }
 
-const layoutKey = (walletId: string) => `${ASSETS_PREFIX}${document.documentElement.dataset.layout === 'phone' ? 'phone' : 'desktop'}.${walletId}`
+/*
+ * Settings are plain, because some are needed before unlock. A sealed copy of the ones that decide where requests go
+ * (custom nodes, paused requests, Tor) or that guard the wallet (slippage, auto-lock, account protection, hiding)
+ * is kept with the wallet key, so a change made outside the app is caught after unlock.
+ */
+const GUARD_PREFIX = 'still.guard.v1.'
+export type NetworkSettings = { rpc: Preferences['rpc']; offline: boolean; tor: boolean }
+export type GuardedSettings = NetworkSettings & {
+  /** Custom slippage in basis points, 0 = none set. */
+  slippage: number
+  autoLock: number
+  protect: boolean
+  hide: boolean
+  hideAddresses: boolean
+  /** Debug mode is on for this vault. Only the sealed copy says so, there is no plain one. */
+  debug: boolean
+}
+const settingsText = (value: Omit<GuardedSettings, 'debug'>) => JSON.stringify([Object.entries(value.rpc).sort(([a], [b]) => a < b ? -1 : 1), value.offline, value.tor, value.slippage, value.autoLock, value.protect, value.hide, value.hideAddresses])
+export const sameSettings = (a: Omit<GuardedSettings, 'debug'>, b: Omit<GuardedSettings, 'debug'>) => settingsText(a) === settingsText(b)
+
+/** After unlock: the sealed settings, with `current` filling in ones that weren't sealed yet. Undefined when nothing readable is sealed. */
+export async function openGuard(vault: string, key: CryptoKey, current: GuardedSettings): Promise<GuardedSettings | undefined> {
+  const value = await openSealed(GUARD_PREFIX + vault, key) as Partial<Record<keyof GuardedSettings, unknown>> | null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return {
+    rpc: cleanRpc(value.rpc), offline: value.offline === true, tor: value.tor === true,
+    slippage: value.slippage === undefined ? current.slippage : validCustomSlippage(value.slippage) ? value.slippage : 0,
+    autoLock: value.autoLock === undefined ? current.autoLock : [0, 1, 5, 15, 30].includes(value.autoLock as number) ? value.autoLock as number : defaults.autoLock,
+    protect: value.protect === undefined ? current.protect : value.protect === true,
+    hide: value.hide === undefined ? current.hide : value.hide === true,
+    hideAddresses: value.hideAddresses === undefined ? current.hideAddresses : value.hideAddresses === true,
+    debug: value.debug === true,
+  }
+}
+
+/** Seal the settings as they are now. Only once openGuard ran for this unlock: changes made while locked are checked at the next unlock. */
+export function sealGuard(vault: string, value: GuardedSettings) {
+  if (sealed.has(GUARD_PREFIX + vault)) writeSealed(GUARD_PREFIX + vault, value)
+}
+
+/* Debug mode's made up money. Sealed like the token lists, so it can only be turned on or changed from inside the unlocked wallet. */
+const DEBUG_PREFIX = 'still.debug.v2.'
+export const openDebugData = (vault: string, key: CryptoKey) => openSealed(DEBUG_PREFIX + vault, key)
+export function saveDebugData(vault: string, value: unknown) {
+  if (sealed.has(DEBUG_PREFIX + vault)) writeSealed(DEBUG_PREFIX + vault, value)
+}
+export function clearDebugData(vault: string) {
+  const name = DEBUG_PREFIX + vault
+  const entry = sealed.get(name)
+  if (entry) entry.value = null
+  // After any write still queued, so it can't come back.
+  sealedWrites = sealedWrites.then(() => { if (!sealed.get(name)?.value) localStorage.removeItem(name) }).catch(() => {})
+}
+
+/** A deleted wallet's sealed settings copy and made up money go with it. */
+export function forgetSealedSettings(vault: string) {
+  for (const name of [GUARD_PREFIX + vault, DEBUG_PREFIX + vault]) {
+    sealed.delete(name)
+    try { localStorage.removeItem(name) } catch { /* Unreadable without the wallet anyway. */ }
+  }
+}
+
+const currentLayout = () => document.documentElement.dataset.layout === 'phone' ? 'phone' : 'desktop'
+const layoutKey = (walletId: string) => `${ASSETS_PREFIX}${currentLayout()}.${walletId}`
 
 export function readAssetLayout(walletId: string, fallback: { order: string[]; shown: string[] }) {
   const value = (sealed.get(layoutKey(walletId))?.value ?? sealed.get(`${ASSETS_PREFIX}desktop.${walletId}`)?.value) as { order?: unknown; shown?: unknown } | null | undefined
@@ -370,6 +439,24 @@ export function readAssetLayout(walletId: string, fallback: { order: string[]; s
 
 export function saveAssetLayout(walletId: string, value: { order: string[]; shown: string[] }) {
   writeSealed(layoutKey(walletId), value)
+}
+
+/*
+ * Coins and tokens this wallet held at the last refresh, per Home layout. One that gets a balance and isn't
+ * in here yet shows on Home by itself. Hiding it keeps it hidden until it goes back to zero.
+ * Under the assets prefix so deleting a wallet drops it too.
+ */
+const HELD_PREFIX = `${ASSETS_PREFIX}held.`
+
+export function readHeld(walletId: string): string[] | undefined {
+  // A phone's first open starts from the desktop Home (see readAssetLayout), so it starts from the desktop's held list too.
+  // Without it, coins hidden on desktop that hold money came back on Home with a "Found" toast.
+  const value = sealed.get(`${HELD_PREFIX}${currentLayout()}.${walletId}`)?.value ?? sealed.get(`${HELD_PREFIX}desktop.${walletId}`)?.value
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(0, 1000) : undefined
+}
+
+export function saveHeld(walletId: string, list: string[]) {
+  writeSealed(`${HELD_PREFIX}${currentLayout()}.${walletId}`, list)
 }
 
 export function readUserTokens(walletId: string): UserToken[] {

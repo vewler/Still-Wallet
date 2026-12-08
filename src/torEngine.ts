@@ -1,6 +1,7 @@
 // The Tor client itself, loaded only when Tor mode is on (see tor.ts).
 // echalote speaks the Tor protocol in the tab and reaches the network through a Snowflake bridge over a WebSocket.
 // cadenas does TLS inside the Tor stream, checking the site's certificate, so the exit relay only sees encrypted bytes.
+// torCerts.ts adds the chain checks cadenas leaves out, so an exit can't pass off a forged certificate.
 import { Consensus, createSnowflakeStream, TorClientDuplex, type Circuit } from '@hazae41/echalote'
 import { Ciphers, TlsClientDuplex } from '@hazae41/cadenas'
 import { fetch as streamFetch } from '@hazae41/fleche'
@@ -15,6 +16,8 @@ import { X25519 } from '@hazae41/x25519'
 import { Base16 } from '@hazae41/base16'
 import { Base64 } from '@hazae41/base64'
 import * as Scure from '@scure/base'
+import { checkChain } from './torCerts'
+import { guardCertificates, verifyConsensus } from './torConsensus'
 import { sha1 } from '@noble/hashes/legacy.js'
 import { ed25519, x25519 } from '@noble/curves/ed25519.js'
 
@@ -85,7 +88,11 @@ export async function startTor(Socket: typeof WebSocket): Promise<TorEngine> {
 
   // One hop to the bridge is enough to read the public relay list.
   const directory = await tor.createOrThrow(timeout(20_000))
-  const consensus = await Consensus.fetchOrThrow(directory, timeout(90_000))
+  // The library's own check is too easy on a lying bridge, see torConsensus.ts.
+  guardCertificates(Consensus as never)
+  const listSignal = timeout(90_000)
+  const consensus = await Consensus.fetchOrThrow(directory, listSignal)
+  await verifyConsensus(Consensus as never, directory, consensus as never, listSignal)
   const stable = (relay: Consensus.Microdesc.Head) => relay.flags.includes('Fast') && relay.flags.includes('Stable') && relay.flags.includes('Running') && relay.flags.includes('Valid')
   const middles = consensus.microdescs.filter((relay) => stable(relay) && !relay.flags.includes('Exit'))
   const exits = consensus.microdescs.filter((relay) => stable(relay) && relay.flags.includes('Exit') && !relay.flags.includes('BadExit'))
@@ -150,7 +157,9 @@ export async function startTor(Socket: typeof WebSocket): Promise<TorEngine> {
         }
         let transport = stream.outer
         if (target.protocol === 'https:') {
-          const tls = new TlsClientDuplex({ host_name: target.hostname, ciphers } as never)
+          const host = target.hostname
+          const certificates = (chain: { toDER: () => unknown }[]) => checkChain(chain.map((cert) => new Uint8Array(Writable.writeToBytesOrThrow(cert.toDER() as never))), host)
+          const tls = new TlsClientDuplex({ host_name: host, ciphers, certificates } as never)
           stream.outer.readable.pipeTo(tls.inner.writable).catch(() => {})
           tls.inner.readable.pipeTo(stream.outer.writable).catch(() => {})
           transport = tls.outer as never

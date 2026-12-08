@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { activeNetworks, defaultEndpoint, networks, tokenExplorers, type Network, type NetworkId } from './networks'
-import { contractKey, setUserTokens, tokens, tokensFor, userTokenId, type UserToken } from './tokens'
-import { defaultLayout, type AssetLayout } from './assets'
-import { VAULT_KEY, activitySaved, forgetActivity, forgetWalletData, openWalletData, loadActivity, readActivity, readAssetLayout, readUserTokens, saveAssetLayout, saveUserTokens, savedVaultId, saveAccounts, forgetWallet, nextAccount, nextOwnPhraseSlot, saveWalletEmoji, saveWalletName, walletEmoji, walletIds, walletName, readPreferences, saveActivity, savePreferences, forgetContacts, loadContacts, saveContacts, type ActivityItem, type Contact, type Preferences } from './storage'
+import { contractKey, setUserTokens, tokenById, tokens, tokensFor, userTokenId, type UserToken } from './tokens'
+import { bigFeeValue } from './fees'
+import { allAssets, defaultLayout, type AssetLayout } from './assets'
+import { VAULT_KEY, SETTINGS_KEY, activitySaved, forgetActivity, forgetWalletData, openWalletData, loadActivity, readActivity, readAssetLayout, readHeld, readUserTokens, saveHeld, saveAssetLayout, saveUserTokens, savedVaultId, saveAccounts, forgetWallet, nextAccount, nextOwnPhraseSlot, saveWalletEmoji, saveWalletName, walletEmoji, walletIds, walletName, readPreferences, saveActivity, savePreferences, openGuard, sealGuard, sameSettings, walletDataSaved, forgetContacts, loadContacts, saveContacts, type ActivityItem, type Contact, type GuardedSettings, type Preferences } from './storage'
 import type { Session } from './vault'
 import { deriveSession, stopDeriving } from './derive'
 import type { Prices, Quote } from './rpc'
 import type { Balance } from './components/Overview'
 import { t } from './i18n'
+import { setTor, torOn, torSaved } from './tor'
+import { afterPrompts, prompting } from './prompts'
+import { closeDebug, debugOn, debugReceive, debugSend, debugState, debugSubmit, debugSwap, debugWallet, isDebugQuote, openDebug, setDebug, setDebugBalance, setDebugHidden, setDebugWallet, subscribeDebug } from './debug'
 
 const PRICE_CACHE = 'still.prices.v1'
 function readPriceCache(currency: string): { prices: Prices; changes: Prices } {
@@ -21,11 +25,22 @@ function readPriceCache(currency: string): { prices: Prices; changes: Prices } {
 const monero = 'monero-main'
 let moneroUsed = false
 
+/**
+ * A found token that may put itself on Home: CoinGecko lists its contract, and it doesn't carry the symbol or name of a coin
+ * or token Still has built in. Anyone can make a token called "USDC", give it a small pool so it has a price, and send it over.
+ * The rest waits in Manage tokens, where it says Unverified.
+ */
+function showsItself(token: { symbol: string; name: string; verified?: boolean }) {
+  if (!token.verified) return false
+  const taken = new Set([...Object.values(networks).flatMap((network) => [network.symbol, network.name]), ...tokens.filter((entry) => !entry.user).flatMap((entry) => [entry.symbol, entry.name])].map((text) => text.trim().toUpperCase()))
+  return !taken.has(token.symbol.trim().toUpperCase()) && !taken.has(token.name.trim().toUpperCase())
+}
+
 function hasVault() {
   try { return localStorage.getItem(VAULT_KEY) !== null } catch { return false }
 }
 
-export function useWallet(close: () => void, notify: (message: string) => void) {
+export function useWallet(close: () => void, notify: (message: string, warn?: boolean) => void) {
   const [preferences, setPreferences] = useState(readPreferences)
   const [saved, setSaved] = useState(hasVault)
   const [session, setSession] = useState<Session>()
@@ -42,6 +57,8 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   const [userTokens, setUserTokenState] = useState<UserToken[]>([])
   const [contacts, setContacts] = useState<Contact[]>([])
   const lastDiscovery = useRef(new Map<string, number>())
+  // When prices last came from the server in this visit. The ones cached on this device are only for showing totals early.
+  const pricesAt = useRef(0)
   const active = useRef<Session | undefined>(undefined)
   const preloaded = useRef<Session | undefined>(undefined)
   const currentPreferences = useRef(preferences)
@@ -53,6 +70,47 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   const seen = useRef(new Map<string, { balances: Partial<Record<NetworkId, Balance>>; tokens: Record<string, Balance> }>())
   const target = useRef<number | undefined>(undefined)
   const [switching, setSwitching] = useState<string>()
+  // Whether debug mode is on is part of the sealed settings copy. The vault whose made up money is open, per unlock.
+  const debugSealed = useRef(false)
+  const debugOpened = useRef<string | undefined>(undefined)
+  // Something about the saved settings needs a tap from the user, see checkSettings.
+  const [settingsNotice, setSettingsNotice] = useState<{ kind: 'custom' | 'reset'; networks: string[] }>()
+  // Debug mode swaps in made up balances and activity, each wallet its own. The real ones stay untouched underneath.
+  const debug = useSyncExternalStore(subscribeDebug, debugState)
+  const fakeMoney = debug && session ? debugWallet(session.id) : undefined
+  const shown = useMemo(() => {
+    if (!fakeMoney) return { balances, tokenBalances, items }
+    const amount = (id: string) => ({ amount: BigInt(fakeMoney.balances[id] ?? '0') })
+    return {
+      balances: Object.fromEntries(Object.keys(networks).map((id) => [id, amount(id)])) as Partial<Record<NetworkId, Balance>>,
+      tokenBalances: Object.fromEntries(tokens.map((token) => [token.id, amount(token.id)])) as Record<string, Balance>,
+      items: fakeMoney.activity,
+    }
+  // userTokens: imported tokens join the token list.
+  }, [fakeMoney, balances, tokenBalances, items, userTokens])
+  // Fake money that lands on a coin not on Home shows it there, like real money does. Only while debug mode is on:
+  // the saved Home list and the list of coins this wallet holds are for real money and stay as they are.
+  const fakeExtras = useMemo(() => fakeMoney
+    ? Object.keys(fakeMoney.balances).filter((id) => BigInt(fakeMoney.balances[id]) > 0n && !layout.shown.includes(id) && !fakeMoney.hidden?.includes(id))
+    : [], [fakeMoney, layout])
+  const shownLayout = useMemo(() => {
+    if (!fakeExtras.length) return layout
+    const onHome = (id: string) => layout.shown.includes(id) || fakeExtras.includes(id)
+    // New ones go under the coins already on Home, ones the user moved keep their place.
+    return { shown: [...layout.shown, ...fakeExtras], order: [...layout.order.filter(onHome), ...fakeExtras.filter((id) => !layout.order.includes(id)), ...layout.order.filter((id) => !onHome(id))] }
+  }, [layout, fakeExtras])
+  const toldExtras = useRef<{ wallet?: string; ids: string[] }>({ ids: [] })
+  useEffect(() => {
+    const before = toldExtras.current
+    toldExtras.current = { wallet: fakeMoney ? session?.id : undefined, ids: fakeExtras }
+    // Only money that lands while you watch gets the toast, not what was there when the wallet opened.
+    if (!fakeMoney || before.wallet !== session?.id) return
+    const arrived = fakeExtras.filter((id) => !before.ids.includes(id))
+    if (!arrived.length) return
+    const symbol = allAssets(currentPreferences.current.environment).find((asset) => asset.id === arrived[0])?.symbol
+    notify(arrived.length === 1 && symbol ? t('Found {symbol} in your wallet', { symbol }) : t('Found {count} tokens in your wallet', { count: arrived.length }), false)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fakeExtras])
 
   const resetRequests = useCallback(() => {
     connection.current?.abort()
@@ -64,6 +122,10 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   const lock = useCallback(() => {
     if (moneroUsed) void import('./moneroWallet').then((monero) => monero.closeMonero())
     active.current = undefined
+    closeDebug()
+    debugSealed.current = false
+    debugOpened.current = undefined
+    setSettingsNotice(undefined)
     target.current = undefined
     sessions.current.clear()
     seen.current.clear()
@@ -84,6 +146,8 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
 
   useEffect(() => {
     const syncVault = (event: StorageEvent) => {
+      // Settings changed in another tab (pause requests, hide balances, a custom node): this tab follows, so it doesn't keep going on the old ones or write them back later.
+      if (event.key === SETTINGS_KEY) { followPreferences(); return }
       if (event.key !== VAULT_KEY && event.key !== null) return
       lock()
       setSaved(hasVault())
@@ -95,11 +159,13 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   useEffect(() => {
     if (!session) return
     if (preferences.autoLock === 0) {
-      // Instant: lock on hide or blur.
-      const visibility = () => { if (document.visibilityState === 'hidden') lock() }
-      window.addEventListener('blur', lock)
+      // Instant: lock on hide or blur. A prompt the app opened itself (camera, Face ID) takes the focus too: wait for it, then lock if the window really is away.
+      const blur = () => { if (!prompting()) lock() }
+      const visibility = () => { if (document.visibilityState === 'hidden' && !prompting()) lock() }
+      const settled = afterPrompts(() => { if (document.visibilityState === 'hidden' || !document.hasFocus()) lock() })
+      window.addEventListener('blur', blur)
       document.addEventListener('visibilitychange', visibility)
-      return () => { window.removeEventListener('blur', lock); document.removeEventListener('visibilitychange', visibility) }
+      return () => { settled(); window.removeEventListener('blur', blur); document.removeEventListener('visibilitychange', visibility) }
     }
     const duration = preferences.autoLock * 60_000
     let deadline = Date.now() + duration
@@ -129,13 +195,15 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   /** Load balances behind the lock screen, so the wallet opens with them already there. */
   async function preload(value: Session) {
     active.current = value
+    setDebugWallet(value.id)
     resetRequests()
     setBalances({})
     setTokenBalances({})
     await openWalletData(value.id, value.activityKey).catch(() => {})
     if (active.current !== value) return
     applyTokens(readUserTokens(value.id))
-    if (currentPreferences.current.offline) return
+    // Settings put back: start() loads balances again over the right route.
+    if (await checkSettings(value).catch(() => false) || active.current !== value || currentPreferences.current.offline) return
     preloaded.current = value
     await Promise.race([refresh('balances', true), new Promise((done) => setTimeout(done, 8000))])
   }
@@ -149,6 +217,7 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     const ready = preloaded.current === value
     preloaded.current = undefined
     active.current = value
+    setDebugWallet(value.id)
     target.current = undefined
     setSwitching(undefined)
     sessions.current.set(value.slot, Promise.resolve(value))
@@ -159,7 +228,7 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     setItems([])
     applyTokens(readUserTokens(value.id))
     // Token lists and Home layouts are encrypted: already open after unlock, a quick decrypt on switch.
-    const opened = openWalletData(value.id, value.activityKey).catch(() => {}).then(() => {
+    const opened = openWalletData(value.id, value.activityKey).catch(() => {}).then(() => checkSettings(value).catch(() => false)).then(() => {
       if (active.current !== value) return false
       applyTokens(readUserTokens(value.id))
       setLayout(readAssetLayout(value.id, defaultLayout))
@@ -174,16 +243,44 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     const last = seen.current.get(value.id)
     setBalances(last?.balances ?? {})
     setTokenBalances(last?.tokens ?? {})
-    // Load balances right after unlock/switch, once the token list is open.
-    if (!currentPreferences.current.offline) void opened.then((current) => { if (current) void refresh('balances', true) })
+    // Load balances right after unlock/switch, once the token list is open and the network settings are checked.
+    void opened.then((current) => { if (current && !currentPreferences.current.offline) void refresh('balances', true) })
   }
 
   /** Save shown coins and their order. */
   function arrange(next: AssetLayout) {
     const wallet = active.current
+    // Coins that are on Home only for fake money aren't saved to the real list. Hiding one is kept with the fake money.
+    if (fakeMoney) {
+      const fake = Object.keys(fakeMoney.balances).filter((id) => BigInt(fakeMoney.balances[id]) > 0n && !layout.shown.includes(id))
+      setDebugHidden(fake.filter((id) => !next.shown.includes(id)))
+      next = { order: next.order, shown: next.shown.filter((id) => !fake.includes(id)) }
+    }
     if (next.shown.includes(monero) && !layout.shown.includes(monero) && wallet && !currentPreferences.current.offline) loadMonero(wallet, connection.current?.signal)
     setLayout(next)
     if (wallet) try { saveAssetLayout(wallet.id, next) } catch { notify('This browser could not save your token list.') }
+    // Only Home's tokens load with the balances, so a token just turned on loads its own now.
+    const added = next.shown.filter((id) => !layout.shown.includes(id))
+    if (wallet && added.length) void loadTokens(wallet, added)
+  }
+
+  async function loadTokens(wallet: Session, ids: string[]) {
+    const prefs = currentPreferences.current
+    const list = tokensFor(prefs.environment).filter((token) => ids.includes(token.id))
+    if (!list.length || prefs.offline) return
+    const rpc = await import('./rpc')
+    const signal = connection.current?.signal ?? new AbortController().signal
+    const byNetwork = [...new Set(list.map((token) => token.network))]
+    const results = await Promise.allSettled(byNetwork.map((id) => {
+      const network = networks[id]
+      return rpc.getTokenBalances(network, prefs.rpc[id] ?? defaultEndpoint(network), wallet.addresses, list.filter((token) => token.network === id), signal)
+    }))
+    if (active.current !== wallet || signal.aborted) return
+    const loaded: Record<string, Balance> = {}
+    results.forEach((entry, index) => list.filter((token) => token.network === byNetwork[index]).forEach((token) => {
+      loaded[token.id] = entry.status === 'fulfilled' && entry.value[token.id] !== undefined ? { amount: entry.value[token.id] } : { unavailable: true }
+    }))
+    setTokenBalances((current) => ({ ...current, ...loaded }))
   }
 
   /** This wallet's imported and found tokens join the asset list. */
@@ -208,12 +305,37 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     saveAssetLayout(wallet.id, nextLayout)
   }
 
+  /**
+   * Money arrived on a coin or token that isn't on Home: show it. Only built-in coins and tokens and ones discovery
+   * already passed as real (no spam airdrops). One the user hides stays hidden until it's back to zero and gets paid again.
+   */
+  function showReceived(wallet: Session, amounts: Record<string, bigint>) {
+    if (active.current !== wallet) return
+    const held = readHeld(wallet.id) ?? []
+    const layout = readAssetLayout(wallet.id, defaultLayout)
+    const quiet = new Set(tokens.filter((token) => token.user && !showsItself(token)).map((token) => token.id))
+    const arrived = Object.keys(amounts).filter((id) => amounts[id] > 0n && !held.includes(id) && !layout.shown.includes(id) && !quiet.has(id))
+    const next = [...held.filter((id) => amounts[id] !== 0n), ...Object.keys(amounts).filter((id) => amounts[id] > 0n && !held.includes(id))]
+    if (next.length !== held.length || next.some((id, index) => id !== held[index])) try { saveHeld(wallet.id, next) } catch { return }
+    if (!arrived.length) return
+    const shown = [...layout.shown, ...arrived]
+    const nextLayout = { order: [...shown, ...layout.order.filter((id) => !shown.includes(id))], shown }
+    setLayout(nextLayout)
+    try { saveAssetLayout(wallet.id, nextLayout) } catch { /* Shows until the next lock. */ }
+    const symbol = allAssets(currentPreferences.current.environment).find((asset) => asset.id === arrived[0])?.symbol
+    notify(arrived.length === 1 && symbol ? t('Found {symbol} in your wallet', { symbol }) : t('Found {count} tokens in your wallet', { count: arrived.length }), false)
+  }
+
   /** Paste-an-address import from Settings. */
   function importToken(token: UserToken) {
     const wallet = active.current
     if (!wallet) return false
     try { addTokens(wallet, [token], false) } catch { notify('This browser could not save the token.'); return false }
-    void loadPrices(currentPreferences.current.currency)
+    // Imported tokens wait in Manage tokens: a balance it already has doesn't pull it onto Home.
+    const id = userTokenId(token.network, token.contract)
+    const held = readHeld(wallet.id) ?? []
+    if (!held.includes(id)) try { saveHeld(wallet.id, [...held, id]) } catch { /* It may show on Home. */ }
+    void loadPrices(currentPreferences.current.currency, true)
     void refresh('balances', true)
     return true
   }
@@ -239,18 +361,30 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     try {
       const { discoverTokens } = await import('./discover')
       const list = activeNetworks(prefs.environment).filter((network) => network.chain === 'solana' || tokenExplorers[network.id])
-      const results = await Promise.allSettled(list.map((network) => discoverTokens(network, prefs.rpc[network.id] ?? defaultEndpoint(network), wallet.addresses, signal)))
+      const known: Record<string, bigint> = {}
+      const results = await Promise.allSettled(list.map((network) => discoverTokens(network, prefs.rpc[network.id] ?? defaultEndpoint(network), wallet.addresses, signal, known)))
       if (signal.aborted || active.current !== wallet) { lastDiscovery.current.delete(wallet.id); return }
+      // Built-in tokens aren't loaded while hidden, so discovery is what brings one onto Home when it arrives.
+      if (Object.keys(known).length) {
+        setTokenBalances((current) => ({ ...current, ...Object.fromEntries(Object.entries(known).map(([id, amount]) => [id, { amount }])) }))
+        showReceived(wallet, known)
+      }
       // A failed network gets another look on the next refresh.
       if (results.some((entry) => entry.status === 'rejected')) lastDiscovery.current.set(wallet.id, Date.now() - 8 * 60_000)
       const saved = readUserTokens(wallet.id)
       const found = results.flatMap((entry) => entry.status === 'fulfilled' ? entry.value : [])
         .filter(({ token }) => !saved.some((entry) => entry.network === token.network && contractKey(token.network, entry.contract) === contractKey(token.network, token.contract)))
       if (!found.length) return
-      addTokens(wallet, found.map((entry) => entry.token))
+      // Only tokens that pass as real show on Home by themselves. The others are saved too, but wait in Manage tokens.
+      const shown = found.filter((entry) => showsItself(entry.token))
+      const waiting = found.filter((entry) => !showsItself(entry.token))
+      if (waiting.length) addTokens(wallet, waiting.map((entry) => entry.token), false)
+      if (shown.length) addTokens(wallet, shown.map((entry) => entry.token))
+      const held = readHeld(wallet.id) ?? []
+      try { saveHeld(wallet.id, [...held, ...found.map(({ token }) => userTokenId(token.network, token.contract)).filter((id) => !held.includes(id))]) } catch { /* Shown already. */ }
       setTokenBalances((current) => ({ ...current, ...Object.fromEntries(found.map(({ token, amount }) => [userTokenId(token.network, token.contract), { amount }])) }))
-      void loadPrices(prefs.currency)
-      notify(found.length === 1 ? t('Found {symbol} in your wallet', { symbol: found[0].token.symbol }) : t('Found {count} tokens in your wallet', { count: found.length }))
+      void loadPrices(prefs.currency, true)
+      if (shown.length) notify(shown.length === 1 ? t('Found {symbol} in your wallet', { symbol: shown[0].token.symbol }) : t('Found {count} tokens in your wallet', { count: shown.length }), false)
     } catch { /* Discovery is best effort. */ }
   }
 
@@ -265,7 +399,7 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   }
 
   function loadWallets(vault: string) {
-    setWallets(walletIds(vault).map(({ id, account }) => ({ id, account, name: walletName(id), emoji: walletEmoji(id, account) })))
+    setWallets(walletIds(vault).map(({ id, account }) => ({ id, account, name: walletName(id), emoji: walletEmoji(id) })))
   }
 
   /** A wallet's session, made once per unlock. */
@@ -344,8 +478,10 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     const rest = list.filter((item) => item.account !== account)
     if (!entry || !rest.length) return false
     if (account === wallet.slot) {
-      const next = await openSlot(wallet, rest[0].account)
+      // The wallet that opens next has to open, or the list would be left without an open wallet.
+      const next = await openSlot(wallet, rest[0].account).catch(() => undefined)
       if (active.current !== wallet) return false
+      if (!next) { notify('This browser could not delete the wallet.'); return false }
       try { saveAccounts(wallet.vault, { order: rest.map((item) => item.account), active: rest[0].account }) } catch { notify('This browser could not delete the wallet.'); return false }
       start(next)
     } else {
@@ -378,11 +514,97 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     try { saveWalletEmoji(id, emoji); loadWallets(wallet.vault) } catch { notify('This browser could not save the emoji.') }
   }
 
-  function update(change: Partial<Preferences>) {
+  /** The settings a sealed copy is kept of, as they are in this tab. */
+  const guarded = (): GuardedSettings => {
+    const prefs = currentPreferences.current
+    return { rpc: prefs.rpc, offline: prefs.offline, tor: torOn(), slippage: prefs.slippage ?? 0, autoLock: prefs.autoLock, protect: prefs.protect, hide: prefs.hide, hideAddresses: prefs.hideAddresses, debug: debugSealed.current }
+  }
+
+  /** Makes this tab and the saved settings match `value`. */
+  function applySettings(value: GuardedSettings) {
+    const { tor, debug: _debug, slippage, ...rest } = value
+    if (tor !== torOn() || tor !== torSaved()) {
+      setTor(tor)
+      if (moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
+    }
+    // Drops what's in flight and the balances it loaded, the caller loads them again.
+    update({ ...rest, slippage: slippage || undefined }, false)
+  }
+
+  /**
+   * After unlock: compares the settings with the copy sealed with the wallet key and puts back what was changed outside the app
+   * while locked. Also decides if debug mode is on, which only the sealed copy can say. True when settings were put back.
+   */
+  async function checkSettings(value: Session) {
+    const vault = await import('./vault')
+    // What's saved, not what this tab remembers: another tab of Still may have changed and sealed settings meanwhile.
+    const stored = readPreferences()
+    const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false }
+    const [sealed, marker] = await Promise.all([
+      openGuard(value.vault, value.activityKey, saved).catch(() => undefined),
+      vault.settingsMarker(value.vault, value.root).catch(() => 'unknown' as const),
+    ])
+    if (active.current !== value) return false
+    let changed = false
+    if (sealed) {
+      debugSealed.current = sealed.debug
+      const tampered = !sameSettings(sealed, saved)
+      if (tampered || !sameSettings(sealed, guarded())) applySettings(sealed)
+      if (tampered) {
+        changed = true
+        const network = JSON.stringify([sealed.rpc, sealed.offline, sealed.tor]) !== JSON.stringify([saved.rpc, saved.offline, saved.tor])
+        notify(network ? 'Network settings were changed outside Still, so they were put back.' : 'Settings were changed outside Still, so they were put back.')
+      }
+      // Also seals the settings an older copy didn't hold yet.
+      sealGuard(value.vault, guarded())
+    } else if (marker === 'first') {
+      // A new wallet, or one from before the sealed copy existed: what's set now gets sealed. Custom nodes need a look from the user.
+      debugSealed.current = false
+      if (!sameSettings(saved, guarded())) applySettings(saved)
+      sealGuard(value.vault, guarded())
+      const custom = Object.keys(saved.rpc) as NetworkId[]
+      if (custom.length) setSettingsNotice({ kind: 'custom', networks: custom.map((id) => networks[id].name) })
+    } else {
+      // The sealed copy is gone though this wallet had one, so the plain settings can't be trusted: back to the safe side.
+      debugSealed.current = false
+      const safe: GuardedSettings = { ...saved, rpc: {}, offline: true, slippage: 0, autoLock: saved.autoLock > 5 ? 5 : saved.autoLock, debug: false }
+      applySettings(safe)
+      sealGuard(value.vault, guarded())
+      changed = true
+      setSettingsNotice({ kind: 'reset', networks: (Object.keys(saved.rpc) as NetworkId[]).map((id) => networks[id].name) })
+    }
+    if (debugOpened.current !== value.vault) {
+      await openDebug(value.vault, value.activityKey, debugSealed.current)
+      // Locked or replaced meanwhile: nothing made up stays open. A switch inside the same vault keeps it.
+      if (active.current?.vault !== value.vault) { closeDebug(); return changed }
+      debugOpened.current = value.vault
+    }
+    // From now on a missing sealed copy means someone removed it. Only once it's really saved.
+    if (marker !== 'sealed') void walletDataSaved().then(() => { if (active.current?.vault === value.vault) return vault.markSettingsSealed(value.vault, value.root) }).catch(() => {})
+    return changed
+  }
+
+  /** The user's answer to the custom nodes question. */
+  function answerSettingsNotice(removeNodes: boolean) {
+    if (removeNodes && settingsNotice?.kind === 'custom') update({ rpc: {} })
+    setSettingsNotice(undefined)
+  }
+
+  /** Debug mode on or off, from Settings. The sealed settings copy remembers it. */
+  function toggleDebug(on: boolean) {
+    const wallet = active.current
+    if (!wallet) return
+    debugSealed.current = on
+    setDebug(on)
+    sealGuard(wallet.vault, guarded())
+  }
+
+  function update(change: Partial<Preferences>, reload = true) {
     const previous = currentPreferences.current
     const next = { ...previous, ...change }
     try { savePreferences(next) } catch { notify('This browser could not save your preferences.'); return false }
     currentPreferences.current = next
+    if (active.current) sealGuard(active.current.vault, guarded())
     // Pausing network requests stops the XMR scan too.
     if (change.offline && !previous.offline && moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
     if (change.environment || change.rpc || change.offline !== undefined) {
@@ -390,8 +612,11 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
       resetRequests()
       setBalances({})
       setTokenBalances({})
+      // Load them again with the new settings, or Home sits at zero until a manual refresh.
+      if (reload && !next.offline && active.current) void refresh('balances', true)
     }
     if (change.currency && change.currency !== previous.currency) {
+      pricesAt.current = 0
       setPrices({})
       setChanges({})
     }
@@ -399,8 +624,30 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     return true
   }
 
+  /** Another tab saved the settings: take them over, the same way a change made here is applied. */
+  function followPreferences() {
+    const previous = currentPreferences.current
+    const next = readPreferences()
+    if (JSON.stringify(previous) === JSON.stringify(next)) return
+    currentPreferences.current = next
+    if (next.offline && !previous.offline && moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
+    if (next.offline !== previous.offline || JSON.stringify(next.rpc) !== JSON.stringify(previous.rpc)) {
+      seen.current.clear()
+      resetRequests()
+      setBalances({})
+      setTokenBalances({})
+      if (!next.offline && active.current) void refresh('balances', true)
+    }
+    if (next.currency !== previous.currency) {
+      setPrices({})
+      setChanges({})
+    }
+    setPreferences(next)
+  }
+
   /** Tor turned on or off: drop what's in flight and load again over the new route. */
   function reconnect() {
+    if (active.current) sealGuard(active.current.vault, guarded())
     if (moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
     seen.current.clear()
     resetRequests()
@@ -426,7 +673,11 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
         if (prefs.environment === 'main') void loadPrices(prefs.currency)
         const networkList = activeNetworks(prefs.environment).filter((network) => network.id !== monero)
         if (readAssetLayout(wallet.id, defaultLayout).shown.includes(monero)) loadMonero(wallet, request.signal)
-        const tokenList = tokensFor(prefs.environment)
+        // Every network's own coin (cheap, one call each), the tokens on Home, and hidden tokens that held money last time,
+        // so the total stays right. New hidden ones show up through discovery when they arrive.
+        const shown = new Set(readAssetLayout(wallet.id, defaultLayout).shown)
+        const held = new Set(readHeld(wallet.id) ?? [])
+        const tokenList = tokensFor(prefs.environment).filter((token) => shown.has(token.id) || held.has(token.id))
         // Public providers drop the odd call, so each network gets one more try before it shows as failed.
         const retry = async <T,>(load: () => Promise<T>) => {
           try { return await load() } catch (error) {
@@ -446,13 +697,25 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
         tokenResult.forEach((entry, index) => tokenList.filter((token) => token.network === networkList[index].id).forEach((token) => {
           loaded[token.id] = entry.status === 'fulfilled' && entry.value[token.id] !== undefined ? { amount: entry.value[token.id] } : { unavailable: true }
         }))
-        setTokenBalances(loaded)
-        const failed = [...result, ...tokenResult].some((entry) => entry.status === 'rejected')
+        setTokenBalances((current) => ({ ...current, ...loaded }))
+        const amounts: Record<string, bigint> = {}
+        result.forEach((entry, index) => { if (entry.status === 'fulfilled') amounts[networkList[index].id] = entry.value })
+        for (const [id, balance] of Object.entries(loaded)) if (balance.amount !== undefined) amounts[id] = balance.amount
+        showReceived(wallet, amounts)
+        // Only what's on Home counts: a hidden network that fails shouldn't warn about coins you can't see.
+        const failedIds = [
+          ...networkList.filter((_, index) => result[index].status === 'rejected').map((network) => network.id),
+          ...Object.entries(loaded).filter(([, balance]) => balance.unavailable).map(([id]) => id),
+        ]
+        if (failedIds.length) console.warn('Still: balances unavailable for', failedIds.join(', '))
+        const failed = failedIds.some((id) => shown.has(id))
         // Background loads stay silent. Coins that failed show as unavailable.
         if (!quiet) notify(failed ? 'Some RPCs could not load balances.' : 'Balances refreshed')
         if (prefs.environment === 'main') void discover(wallet, request.signal)
       } else {
-        const pending = readActivity(wallet.id).filter((item) => item.status === 'submitted' || item.status === 'unknown').slice(0, 30)
+        // Expired EVM sends get another look for a day: a node that lost one can find it again.
+        const pending = readActivity(wallet.id).filter((item) => item.status === 'submitted' || item.status === 'unknown' ||
+          (item.status === 'expired' && networks[item.network].chainId !== undefined && Date.now() - item.created < 86_400_000)).slice(0, 30)
         const result = await Promise.allSettled(pending.map((item) => {
           const network = networks[item.network]
           return rpc.checkTransaction(item, network, prefs.rpc[network.id] ?? defaultEndpoint(network), request.signal)
@@ -462,8 +725,16 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
           const item = pending[index]
           if (entry.status === 'fulfilled' && entry.value !== item.status) saveActivity(wallet.id, { ...item, status: entry.value })
         })
+        // Swaps between networks: the deposit landing is half of it. Ask the swap service how the other half went.
+        const swaps = readActivity(wallet.id).filter((item) => item.kind === 'swap' && item.swap?.state === 'pending' && item.status === 'confirmed' && Date.now() - item.created < 3 * 86_400_000).slice(0, 20)
+        const progress = swaps.length ? await import('./swap').then(({ swapProgress }) => Promise.allSettled(swaps.map((item) => swapProgress(item.to, item.swap?.memo, request.signal)))) : []
+        if (request.signal.aborted) return
+        progress.forEach((entry, index) => {
+          const item = swaps[index]
+          if (entry.status === 'fulfilled' && entry.value !== 'pending') saveActivity(wallet.id, { ...item, swap: { ...item.swap, state: entry.value } })
+        })
         setItems(readActivity(wallet.id))
-        notify(result.some((entry) => entry.status === 'rejected') ? 'Some transaction statuses could not be checked.' : 'Activity refreshed')
+        notify([...result, ...progress].some((entry) => entry.status === 'rejected') ? 'Some transaction statuses could not be checked.' : 'Activity refreshed')
       }
     } catch {
       if (!request.signal.aborted) notify('Still could not refresh. Try again.')
@@ -472,15 +743,26 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     }
   }
 
-  async function loadPrices(currency: string) {
+  // Unlock asks for prices twice within a moment (the price timer and the balance load). The second one rides along with the first.
+  const priceLoad = useRef<{ currency: string; signal: AbortSignal; at: number; done: Promise<void> } | undefined>(undefined)
+  function loadPrices(currency: string, fresh = false) {
+    const signal = connection.current?.signal ?? new AbortController().signal
+    const last = priceLoad.current
+    if (!fresh && last && last.currency === currency && last.signal === signal && !signal.aborted && Date.now() - last.at < 5000) return last.done
+    const done = fetchPrices(currency, signal)
+    priceLoad.current = { currency, signal, at: Date.now(), done }
+    return done
+  }
+
+  async function fetchPrices(currency: string, signal: AbortSignal) {
     try {
-      const signal = connection.current?.signal ?? new AbortController().signal
       const [base, extra] = await Promise.all([
         (await import('./rpc')).getPrices(currency, signal),
         tokens.some((token) => token.user) ? (await import('./discover')).userTokenPrices(tokens, currency, signal) : { prices: {}, changes: {} },
       ])
       const next = { prices: { ...base.prices, ...extra.prices }, changes: { ...base.changes, ...extra.changes } }
       if (!signal.aborted && currentPreferences.current.currency === currency) {
+        pricesAt.current = Date.now()
         setPrices(next.prices)
         setChanges(next.changes)
         // Imported tokens are left out: their price ids name the contracts the wallet holds.
@@ -494,10 +776,34 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   // then every 2 min because of CoinGecko's rate limit.
   useEffect(() => {
     if (preferences.offline) return
-    void loadPrices(preferences.currency)
-    const timer = window.setInterval(() => void loadPrices(preferences.currency), 120_000)
-    return () => window.clearInterval(timer)
+    let loaded = 0
+    const load = () => { loaded = Date.now(); void loadPrices(preferences.currency) }
+    load()
+    // Nobody reads prices in a hidden tab or a pocketed phone: skip those rounds and catch up when Still is back.
+    const timer = window.setInterval(() => { if (!document.hidden) load() }, 120_000)
+    const back = () => { if (!document.hidden && Date.now() - loaded >= 120_000) load() }
+    document.addEventListener('visibilitychange', back)
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', back) }
   }, [preferences.offline, preferences.currency, session])
+
+  /**
+   * Prices good enough to judge a swap rate or a fee by: loaded from the server in this visit and a few minutes old at most.
+   * The cache on this device is plain, so someone with access to it could make a bad rate look fine.
+   */
+  const checkPrices = (): Prices => Date.now() - pricesAt.current < 5 * 60_000 ? prices : {}
+
+  /** One rule for every chain: a fee worth a lot, or worth as much as what's being sent (tokens too), gets a red note and a second tap. */
+  function flagFee(quote: Quote) {
+    const known = checkPrices()
+    const price = known[quote.network.priceId]
+    const fee = Number(quote.fee)
+    if (!price || !Number.isFinite(fee) || fee <= 0) return quote
+    if (fee * price >= bigFeeValue) quote.bigFee = true
+    const sentPrice = known[tokenById(quote.asset ?? '')?.priceId ?? quote.network.priceId]
+    const sent = quote.kind === undefined || quote.kind === 'swap' ? Number(quote.value) * (sentPrice ?? 0) : 0
+    if (sent > 0 && fee * price >= sent) quote.highFee = true
+    return quote
+  }
 
   async function prepareQuote(network: Network, signal: AbortSignal, quote: (endpoint: string, wallet: Session, signal: AbortSignal) => Promise<Quote>) {
     const wallet = active.current
@@ -506,10 +812,11 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     if (!wallet || !connectionSignal || prefs.offline || !network.id.endsWith(`-${prefs.environment}`)) throw new Error('Open your wallet and enable network requests first.')
     const request = AbortSignal.any([signal, connectionSignal])
     request.throwIfAborted()
-    return quote(prefs.rpc[network.id] ?? defaultEndpoint(network), wallet, request)
+    return flagFee(await quote(prefs.rpc[network.id] ?? defaultEndpoint(network), wallet, request))
   }
 
   function prepare(network: Network, to: string, amount: string, signal: AbortSignal, asset?: string, tag?: string) {
+    if (debugOn()) return fake((wallet) => debugSend(network, wallet.addresses, to, amount, asset, tag))
     if (network.chain === 'monero') moneroUsed = true
     return prepareQuote(network, signal, async (endpoint, wallet, request) => network.chain === 'monero'
       ? (await import('./moneroWallet')).quoteMonero(network, endpoint, wallet, to, amount, request)
@@ -517,22 +824,25 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
   }
 
   function prepareSwap(network: Network, sell: string, buy: string, amount: string, signal: AbortSignal, slippage?: number) {
+    if (debugOn()) return fake((wallet) => debugSwap(wallet.addresses, sell, buy, amount, slippage ?? 0, prices))
     return prepareQuote(network, signal, async (endpoint, wallet, request) =>
-      (await import('./swap')).quoteSwap(network, endpoint, wallet.addresses.ethereum, sell, buy, amount, request, slippage, prices))
+      (await import('./swap')).quoteSwap(network, endpoint, wallet.addresses.ethereum, sell, buy, amount, request, slippage, checkPrices()))
   }
 
   /** Swap between any two coins. Same-network swaps on Ethereum/Base use Uniswap, everything else NEAR Intents. */
   async function prepareAnySwap(sell: string, buy: string, amount: string, signal: AbortSignal, slippage = 0) {
+    if (debugOn()) return fake((wallet) => debugSwap(wallet.addresses, sell, buy, amount, slippage, prices))
     const swap = await import('./swap')
     const from = swap.assetNetwork(sell)
     if (!from) throw new Error('Pick a coin to pay with.')
     if (from && from.id === swap.assetNetwork(buy)?.id && swap.swapNetworks.includes(from.id as never)) return prepareSwap(from, sell, buy, amount, signal, slippage)
     return prepareQuote(from, signal, async (_endpoint, wallet, request) =>
-      swap.quoteCrossSwap(wallet.addresses, sell, buy, amount, request, slippage, (network, to, value, asset, tag) => prepare(network, to, value, request, asset, tag)))
+      swap.quoteCrossSwap(wallet.addresses, sell, buy, amount, request, slippage, (network, to, value, asset, tag) => prepare(network, to, value, request, asset, tag), checkPrices()))
   }
 
   /** Transactions from connected apps (WalletConnect). */
   function prepareDapp(network: Network, from: string, call: { to?: string; value?: string; data?: `0x${string}` }, app: string, signal: AbortSignal) {
+    if (debugOn()) return Promise.reject(new Error('Connected apps are paused while debug mode is on.'))
     return prepareQuote(network, signal, async (endpoint, _wallet, request) => (await import('./rpc')).quoteDapp(network, endpoint, from, call, app, request))
   }
 
@@ -541,11 +851,42 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
     const wallet = active.current
     const prefs = currentPreferences.current
     const connectionSignal = connection.current?.signal
+    if (debugOn()) throw new Error('Connected apps are paused while debug mode is on.')
     if (!wallet || !connectionSignal || prefs.offline) throw new Error('Open your wallet and enable network requests first.')
     return task(prefs.rpc[network.id] ?? defaultEndpoint(network), wallet, AbortSignal.any([signal, connectionSignal]))
   }
 
+  /** Debug mode quotes: made up on this device, no network calls. */
+  async function fake(make: (wallet: Session) => Quote) {
+    const wallet = active.current
+    if (!wallet) throw new Error('Open your wallet and enable network requests first.')
+    await new Promise((done) => setTimeout(done, 500))
+    return make(wallet)
+  }
+
+  /** A swap's incoming coin joins Home if it isn't there yet. */
+  function showBought(quote: Quote) {
+    const wallet = active.current
+    if (!wallet || quote.kind !== 'swap' || !quote.buy) return
+    const current = readAssetLayout(wallet.id, defaultLayout)
+    if (current.shown.includes(quote.buy) || !allAssets(currentPreferences.current.environment).some((asset) => asset.id === quote.buy)) return
+    const shown = [...current.shown, quote.buy]
+    const nextLayout = { order: [...shown, ...current.order.filter((id) => !shown.includes(id))], shown }
+    setLayout(nextLayout)
+    try { saveAssetLayout(wallet.id, nextLayout) } catch { /* Shows until the next lock. */ }
+    void loadTokens(wallet, [quote.buy])
+  }
+
   async function submit(quote: Quote) {
+    const item = await submitQuote(quote)
+    showBought(quote)
+    return item
+  }
+
+  async function submitQuote(quote: Quote) {
+    // Debug mode never signs: fake quotes go to the fake store, real ones are refused.
+    if (isDebugQuote(quote)) return debugSubmit(quote)
+    if (debugOn()) throw new Error('The wallet or network settings changed. Open a new transfer.')
     const wallet = active.current
     const signal = connection.current?.signal
     if (!wallet || !signal || submitting.current) throw new Error('The wallet is unavailable. Unlock and try again.')
@@ -569,24 +910,31 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
         }
         if (quote.kind === 'approval') throw new Error('Your token approval changed. Request a fresh swap quote.')
       }
+      if (debugOn() || isDebugQuote(quote)) throw new Error('The wallet or network settings changed. Open a new transfer.')
       const signed = await quote.sign(wallet)
       signal.throwIfAborted()
       const item: ActivityItem = {
         hash: signed.hash, to: quote.to, value: quote.value, network: quote.network.id, created: Date.now(), status: 'unknown',
         lastValidBlockHeight: signed.lastValidBlockHeight, lastLedgerSequence: signed.lastLedgerSequence, from: signed.from,
         asset: quote.asset, destinationTag: quote.destinationTag, kind: quote.kind, receive: quote.receive, app: quote.app,
+        nonce: signed.nonce, swap: quote.deposit ? { memo: quote.deposit.memo, state: 'pending' } : undefined,
       }
       // Save the tx id before broadcasting so a timeout can be recovered.
       const pending = saveActivity(wallet.id, item)
       if (active.current === wallet) setItems(pending)
       await activitySaved()
-      try { await signed.broadcast(); item.status = 'submitted' } catch { /* Submission is ambiguous until checked by hash. */ }
+      // A plain "no" from the network is final: it shows as Failed and the form says why. Anything else is ambiguous until checked by hash.
+      let refused: Error | undefined
+      try { await signed.broadcast(); item.status = 'submitted' } catch (problem) {
+        if (problem instanceof Error && (problem as { refused?: boolean }).refused) { item.status = 'failed'; refused = problem }
+      }
       if (hasVault() && readActivity(wallet.id).some((entry) => entry.hash === item.hash)) {
         try {
           const updated = saveActivity(wallet.id, item)
           if (active.current === wallet) setItems(updated)
         } catch { /* The pre-broadcast entry remains available. */ }
       }
+      if (refused) throw refused
       return item
     }
 
@@ -620,7 +968,8 @@ export function useWallet(close: () => void, notify: (message: string) => void) 
 
   return {
     contacts, editContact,
-    preferences, balances, tokenBalances, layout, arrange, userTokens, importToken, removeToken, items, refreshing, session, wallets, prices, changes,
+    preferences, balances: shown.balances, tokenBalances: shown.tokenBalances, layout: shownLayout, arrange, userTokens, importToken, removeToken, items: shown.items, refreshing,
+    debug: !!debug, setDebug: toggleDebug, setDebugBalance, debugReceive, settingsNotice, answerSettingsNotice, session, wallets, prices, changes,
     name: wallets.find((entry) => entry.id === switching)?.name ?? name,
     emoji: wallets.find((entry) => entry.id === (switching ?? session?.id))?.emoji,
     activeWallet: switching ?? session?.id, warmWallets,

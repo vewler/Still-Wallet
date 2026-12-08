@@ -3,11 +3,11 @@ import { ArrowLeft, ArrowRight, Check, ChevronRight, Download, KeyRound, LoaderC
 import type { Session } from '../vault'
 import { passwordRules } from '../passwords'
 import { failedUnlocks, forgetVault, maxUnlockAttempts, saveFailedUnlocks, savedVaultId } from '../storage'
+import { Dialog, ErrorSlot, PasswordInput, closeAnimated } from './Dialog'
+import { t } from '../i18n'
 
 // Crypto code is lazy loaded (prewarmed after first paint) to keep it out of the main bundle.
 const vault = () => import('../vault')
-import { Dialog, ErrorSlot, PasswordInput } from './Dialog'
-import { t } from '../i18n'
 
 type AccessStep = 'choose' | 'create' | 'verify' | 'import' | 'password' | 'unlock' | 'forgot' | 'recover' | 'reset' | 'erase' | 'done'
 const order: AccessStep[] = ['choose', 'create', 'import', 'verify', 'password', 'unlock', 'forgot', 'recover', 'reset', 'erase', 'done']
@@ -85,7 +85,8 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
         setPhrase('')
         try { saveFailedUnlocks(0) } catch { /* Counter reset is best effort. */ }
         setUnlocked(true)
-        setTimeout(() => onSession(session), 650)
+        // Another tab may have deleted or replaced the wallet in the meantime.
+        setTimeout(() => { if (savedVaultId() === session.vault) onSession(session); else closeAnimated(close) }, 650)
       } catch (problem) {
         fail(problem instanceof Error ? problem.message : 'The password could not be changed. Nothing was changed.')
       } finally { setBusy(false) }
@@ -120,7 +121,8 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
       if (step === 'unlock') {
         try { saveFailedUnlocks(0) } catch { /* Counter reset is best effort. */ }
         setUnlocked(true)
-        setTimeout(() => onSession(session), 650)
+        // Another tab may have deleted or replaced the wallet in the meantime.
+        setTimeout(() => { if (savedVaultId() === session.vault) onSession(session); else closeAnimated(close) }, 650)
         return
       }
       // Short success beat before the wallet opens.
@@ -191,8 +193,8 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
     </div>}
     {step === 'choose' && <>
       <p className="dialog-intro">{intent === 'send' ? t('Set up a wallet to send crypto on your chosen network.') : intent === 'receive' ? t('Set up a wallet to receive crypto on your chosen network.') : intent === 'swap' ? t('Set up a wallet to swap crypto on your chosen network.') : t('Create a new self-custody wallet or restore one from a recovery phrase.')}</p>
-      <button type="button" className="choice" onClick={() => { void vault().then(({ newPhrase }) => { setPhrase(newPhrase()); changeStep('create') }) }}><span className="choice-icon"><Wallet size={22} /></span><span><strong>{t('Create a wallet')}</strong><small>{t('Generate a recovery phrase on this device.')}</small></span><ChevronRight size={18} /></button>
-      <button type="button" className="choice" onClick={() => { setPhrase(''); changeStep('import') }}><span className="choice-icon"><Download size={22} /></span><span><strong>{t('Import a wallet')}</strong><small>{t('Restore from a BIP-39 recovery phrase.')}</small></span><ChevronRight size={18} /></button>
+      <button type="button" className="choice" onClick={() => { void vault().then(({ newPhrase }) => { setPhrase(newPhrase()); changeStep('create') }) }}><Wallet size={20} className="choice-mark" /><span><strong>{t('Create a wallet')}</strong><small>{t('Generate a recovery phrase on this device.')}</small></span><ChevronRight size={18} /></button>
+      <button type="button" className="choice" onClick={() => { setPhrase(''); changeStep('import') }}><Download size={20} className="choice-mark" /><span><strong>{t('Import a wallet')}</strong><small>{t('Restore from a BIP-39 recovery phrase.')}</small></span><ChevronRight size={18} /></button>
     </>}
     {step === 'create' && <>
       <p className="dialog-intro">{t('Write down these words in order and keep them somewhere private. Anyone with the phrase can access your funds.')}</p>

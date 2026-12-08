@@ -4,8 +4,12 @@ import { dogecoinRoute } from './dogecoin.ts'
 import { blockchairRoute, insightRoute, kaspaPath } from './utxoProviders.ts'
 import { Readable } from 'node:stream'
 import { createMarket } from './market.ts'
+import { createPicks, type PicksStore } from './picks.ts'
+import { extensionOrigins } from './extension.ts'
 import { isMoneroPath, moneroProxy } from './monero.ts'
 import { allowCustomRpc, customRpcChains, restChains, restRoute } from './layer1.ts'
+import * as suiQueryModule from '../node_modules/@mysten/sui/dist/graphql/generated/queries.mjs'
+import { tonapiWallet, tonCached, tonMasterchainInfo, tonSave, tonWalletAddress } from './ton.ts'
 
 const evmMethods = new Set([
   'eth_chainId', 'eth_getBalance', 'eth_call', 'eth_estimateGas', 'eth_getBlockByNumber',
@@ -20,12 +24,19 @@ const solanaMethods = new Set([
 // Helius DAS methods take named params.
 const objectParams = new Set(['getAsset', 'searchAssets'])
 // Operations the Sui SDK sends (its generated GraphQL documents), nothing hand-written.
-const suiQueries = new Set([
-  'checkpointTransactions', 'defaultSuinsName', 'getAllBalances', 'getBalance', 'getChainIdentifier', 'getCoinMetadata', 'getCoins', 'getCurrentSystemState',
-  'getDynamicFields', 'getMoveFunction', 'getOwnedObjects', 'getProtocolConfig', 'getReferenceGasPrice', 'getTransactionBlock', 'getTransactionEvents',
-  'getTransactionObjectChanges', 'ledgerStreamState', 'listCheckpoints', 'listEvents', 'listTransactions', 'multiGetObjects', 'resolveNameServiceAddress',
-  'resolveTransaction', 'scanCheckpoints', 'scanCheckpointsWithTransactions', 'scanEvents', 'scanTransactions', 'simulateTransaction', 'verifySignature',
-])
+// The exact query texts the Sui SDK sends (same package version as the app). Anything else, even with an allowed name, is refused.
+const suiDocuments = new Set(Object.values(suiQueryModule as Record<string, unknown>).filter((value): value is string => value instanceof String && /^\s*(?:query|mutation)\b/.test(String(value))).map(String))
+/** Rate limit key for an IP. An IPv6 user gets a whole /64, so they're counted per /64, not per address. */
+export function clientKey(ip: string) {
+  const address = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '')
+  if (!address.includes(':')) return address
+  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(address)) return address.slice(7)
+  const [head, tail = ''] = address.split('::')
+  const left = head ? head.split(':') : []
+  const right = tail ? tail.split(':') : []
+  const groups = address.includes('::') ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left
+  return groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, '') || '0').join(':') + '::/64'
+}
 const xrpMethods = new Set(['server_info', 'account_info', 'fee', 'submit', 'tx'])
 const tronPaths = new Set([
   '/wallet/getblockbynum', '/wallet/getnowblock', '/wallet/getaccount', '/wallet/getaccountresource', '/wallet/getchainparameters',
@@ -89,8 +100,9 @@ function allowRpc(methods: Set<string>, body: string) {
   return payload as { id?: unknown; method: string }
 }
 
-export function createGateway(env = process.env, fetchUpstream = fetch) {
+export function createGateway(env = process.env, fetchUpstream = fetch, picksStore?: PicksStore) {
   const market = createMarket(env, fetchUpstream)
+  const picks = createPicks(market, picksStore)
   const endpoints = new Map(Object.values(networks).map((network) => {
     const list = [env[`STILL_RPC_${network.chain.toUpperCase()}`] || network.rpc, ...(backups[network.chain] ?? [])].map((value) => {
       let endpoint: URL | undefined
@@ -103,13 +115,17 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
     return [network.id, list]
   }))
   let active = 0
+  // Running provider calls per client, so a few slow clients can't hold every slot.
+  const running = new Map<string, number>()
   // Per-client limit so the gateway can't be used as a free RPC/price proxy. One balance refresh is ~250 calls (every network and token), so leave room for a few.
   const perMinute = Math.max(1, Number(env.STILL_RATE_LIMIT) || 1200)
   const trustProxy = env.STILL_TRUST_PROXY === '1'
   const clients = new Map<string, { count: number; reset: number }>()
-  const overBudget = (request: IncomingMessage) => {
+  const clientOf = (request: IncomingMessage) => {
     const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim() : ''
-    const client = forwarded || request.socket.remoteAddress || 'unknown'
+    return clientKey(forwarded || request.socket.remoteAddress || 'unknown')
+  }
+  const overBudget = (client: string) => {
     const now = Date.now()
     if (clients.size > 10_000) for (const [key, entry] of clients) if (entry.reset <= now) clients.delete(key)
     const entry = clients.get(client)
@@ -120,6 +136,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
   // Cross-chain swaps go through NEAR Intents (1Click). Proxied so the provider never sees the user's IP.
   const swapRoutes: Record<string, [method: string, upstream: string]> = {
     '/api/swap/tokens': ['GET', 'tokens'], '/api/swap/quote': ['POST', 'quote'], '/api/swap/submit': ['POST', 'deposit/submit'],
+    '/api/swap/status': ['GET', 'status'],
   }
   const text = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
   const one = (...allowed: unknown[]) => (value: unknown) => allowed.includes(value)
@@ -131,11 +148,21 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
     },
     '/api/swap/submit': { txHash: text, depositAddress: text },
   }
-  const swapProxy = async (path: string, request: IncomingMessage, response: ServerResponse, fail: (status: number) => void) => {
-    const route = Object.hasOwn(swapRoutes, path) ? swapRoutes[path] : undefined
+  const swapProxy = async (asked: string, request: IncomingMessage, response: ServerResponse, fail: (status: number) => void) => {
+    const [path, query] = asked.split('?')
+    const route = Object.hasOwn(swapRoutes, path) && (query === undefined || path === '/api/swap/status') ? swapRoutes[path] : undefined
     if (!route) return fail(404)
     if (route[0] !== request.method) return fail(405)
     try {
+      let search = ''
+      if (path === '/api/swap/status') {
+        // How a swap is going, asked by its one-time deposit address (and memo). Nothing else gets through.
+        const fields = new URLSearchParams(query ?? '')
+        const address = fields.get('depositAddress') ?? ''
+        const memo = fields.get('depositMemo')
+        if (!/^[\w:.-]{20,200}$/.test(address) || (memo !== null && !/^[\w-]{1,100}$/.test(memo)) || [...fields.keys()].some((key) => key !== 'depositAddress' && key !== 'depositMemo')) throw new GatewayError(400)
+        search = `?${new URLSearchParams(memo === null ? { depositAddress: address } : { depositAddress: address, depositMemo: memo })}`
+      }
       let body: string | undefined
       if (request.method === 'POST') {
         body = (await readBody(request, 16 * 1024)).toString('utf8')
@@ -148,7 +175,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
         body = JSON.stringify(payload)
       }
       const token = env.STILL_ONECLICK_JWT
-      const upstream = await fetchUpstream(`https://1click.chaindefuser.com/v0/${route[1]}`, {
+      const upstream = await fetchUpstream(`https://1click.chaindefuser.com/v0/${route[1]}${search}`, {
         method: request.method, body, redirect: 'error', signal: AbortSignal.timeout(20_000),
         headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       })
@@ -156,7 +183,8 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
       if (text.length > responseLimit) throw new GatewayError(502)
       if (upstream.status >= 500 || upstream.status === 429) return fail(upstream.status === 429 ? 429 : 502)
       response.statusCode = upstream.status
-      response.end(text)
+      // The status reply repeats the whole quote. Still only needs the one word.
+      response.end(path === '/api/swap/status' && upstream.ok ? JSON.stringify({ status: String((JSON.parse(text) as { status?: unknown }).status ?? '') }) : text)
     } catch (error) {
       if (!response.destroyed) fail(error instanceof GatewayError ? error.status : error instanceof SyntaxError ? 400 : 502)
     }
@@ -262,7 +290,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
     }
   }
 
-  return async (request: IncomingMessage, response: ServerResponse, next: () => void) => {
+  return Object.assign(async (request: IncomingMessage, response: ServerResponse, next: () => void) => {
     const path = request.url ?? ''
     const monero = isMoneroPath(path)
     if (!path.startsWith('/api/') && !monero) return next()
@@ -275,9 +303,10 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
     }
     if (path === '/api/health' && request.method === 'GET') return response.end('{"ok":true}')
     const origin = request.headers.origin
-    if (request.headers['sec-fetch-site'] === 'cross-site' ||
-      (origin && !['http://' + request.headers.host, 'https://' + request.headers.host].includes(origin))) return fail(403)
-    if (overBudget(request)) {
+    if (!extensionOrigins.has(origin ?? '') && (request.headers['sec-fetch-site'] === 'cross-site' ||
+      (origin && !['http://' + request.headers.host, 'https://' + request.headers.host].includes(origin)))) return fail(403)
+    const client = clientOf(request)
+    if (overBudget(client)) {
       response.setHeader('Retry-After', '60')
       return fail(429)
     }
@@ -296,7 +325,8 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
       return
     }
     if (path.startsWith('/api/market/')) {
-      const result = await market(path, request.method)
+      const result = path === '/api/market/picks' ? request.method === 'GET' ? await picks.answer() : { status: 405, body: '{"error":"RPC request rejected"}' }
+        : await market(path, request.method)
       if (!response.destroyed) response.writeHead(result.status).end(result.body)
       return
     }
@@ -308,10 +338,12 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
     if (!match || !Object.hasOwn(networks, match[1])) return fail(404)
     const isRest = restChains.has(networks[match[1] as NetworkId].chain)
     if (match[3] && !isRest) return fail(404)
-    // One wallet refresh sends a few hundred calls that usually land on the same isolate.
-    if (active >= 256) return fail(429)
+    // One wallet refresh sends a few hundred calls that usually land on the same isolate, 24 at a time.
+    const mine = running.get(client) ?? 0
+    if (active >= 256 || mine >= 48) return fail(429)
 
     active++
+    running.set(client, mine + 1)
     const controller = new AbortController()
     const cancel = () => controller.abort()
     response.once('close', cancel)
@@ -332,6 +364,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
       const method = request.method
       let body: string | Uint8Array<ArrayBuffer> | undefined
       let upstreamBody: string | Uint8Array<ArrayBuffer> | undefined
+      let tonAddress: string | undefined
       let contentType = isBitcoin ? 'text/plain' : isAptos ? 'application/x.aptos.signed_transaction+bcs' : 'application/json'
       if (isRest) {
         if (method === 'POST') {
@@ -345,6 +378,12 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
         endpoint.search = target.search
         upstreamBody = route.body
         if (route.type) contentType = route.type
+        if (network.chain === 'ton' && method === 'GET') {
+          if (route.path === '/v2/getMasterchainInfo') return void response.end(tonMasterchainInfo)
+          tonAddress = tonWalletAddress(route.path)
+          const cached = tonAddress && tonCached(tonAddress)
+          if (cached) return void response.end(cached)
+        }
       } else if (isBitcoin) {
         if (!(method === 'GET' && bitcoinGet.test(suffix)) && !(method === 'POST' && suffix === '/tx')) throw new GatewayError(405)
         if (!translated) endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + suffix
@@ -374,11 +413,10 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
         } else if (network.chain === 'sui') {
           let payload
           try { payload = JSON.parse(body) } catch { throw new GatewayError(400) }
-          if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.query !== 'string' || payload.query.length > 32 * 1024 || /^\s*subscription\b/.test(payload.query)) throw new GatewayError(400)
-          // Only the Sui SDK's own operations, and sending a signed transaction is the only change the wallet makes.
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.query !== 'string' || !suiDocuments.has(payload.query)) throw new GatewayError(400)
+          // Sending a signed transaction is the only change the wallet makes.
           const operation = /^\s*(query|mutation)\s+([A-Za-z]+)\b/.exec(payload.query)
-          if (!operation || !(operation[1] === 'mutation' ? operation[2] === 'executeTransaction' : suiQueries.has(operation[2]))) throw new GatewayError(400)
-          if ((payload.query.match(/\b(?:query|mutation|subscription)\s+[A-Za-z]/g) ?? []).length > 1) throw new GatewayError(400)
+          if (!operation || (operation[1] === 'mutation' && operation[2] !== 'executeTransaction')) throw new GatewayError(400)
         } else {
           const custom = customRpcChains.has(network.chain)
           if (custom && !allowCustomRpc(network.chain, body)) throw new GatewayError(400)
@@ -418,12 +456,25 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
             headers: { ...(body ? { 'Content-Type': contentType } : {}), ...(network.chain === 'ton' && env.STILL_TONCENTER_KEY ? { 'X-API-Key': env.STILL_TONCENTER_KEY } : {}) },
           })
         } catch (error) {
-          if (controller.signal.aborted || last) throw error
+          if (controller.signal.aborted || (last && !tonAddress)) throw error
           continue
         }
         if (upstream.ok || (upstream.status !== 429 && upstream.status < 500)) break
       }
+      if (tonAddress && (!upstream || upstream.status === 429 || upstream.status >= 500)) {
+        // Toncenter busy: ask TonAPI, else the last answer from the past few minutes.
+        await upstream?.body?.cancel()
+        const reply = await tonapiWallet(tonAddress, fetchUpstream, controller.signal).catch(() => undefined) ?? tonCached(tonAddress, true)
+        if (!reply) return fail(upstream?.status === 429 ? 429 : 502)
+        tonSave(tonAddress, reply)
+        return void response.end(reply)
+      }
       if (!upstream) throw new GatewayError(502)
+      // An unfunded Stellar account isn't an error, answer null (the app reads it as a zero balance) so browsers don't log a failed request.
+      if (network.chain === 'stellar' && upstream.status === 404 && /^\/accounts\/G[A-Z2-7]{55}$/.test(suffix)) {
+        await upstream.body?.cancel()
+        return void response.end('null')
+      }
       if (isRest && (upstream.status === 400 || upstream.status === 404)) response.statusCode = upstream.status
       else if (!upstream.ok) {
         await upstream.body?.cancel()
@@ -447,13 +498,18 @@ export function createGateway(env = process.env, fetchUpstream = fetch) {
       if (isBitcoin && !/\/(?:address|status|utxo|fee-estimates|recommended)(?:\/|$)/.test(suffix)) {
         response.setHeader('Content-Type', 'text/plain; charset=utf-8')
       }
-      response.end(Buffer.concat(chunks, length))
+      const reply = Buffer.concat(chunks, length)
+      if (tonAddress && response.statusCode === 200) tonSave(tonAddress, reply.toString('utf8'))
+      response.end(reply)
     } catch (error) {
       if (!response.destroyed) fail(error instanceof GatewayError ? error.status : controller.signal.aborted ? 504 : 502)
     } finally {
       clearTimeout(deadline)
       response.off('close', cancel)
       active--
+      const left = (running.get(client) ?? 1) - 1
+      if (left > 0) running.set(client, left)
+      else running.delete(client)
     }
-  }
+  }, { refreshPicks: picks.refresh })
 }

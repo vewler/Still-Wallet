@@ -6,7 +6,7 @@ import type { Preferences } from '../storage'
 import { Coin, TokenIcon } from './Icons'
 import { Heading } from './Pages'
 import { ManageCoins } from './Manage'
-import { t } from '../i18n'
+import { dateLocale, t } from '../i18n'
 import type { Candle } from '../rpc'
 
 const ranges = [['1', '24h'], ['7', '7d'], ['30', '30d'], ['365', '1y']] as const
@@ -82,7 +82,8 @@ async function withRetry<T>(task: () => Promise<T>) {
   for (let attempt = 0; ; attempt++) {
     try { return await task() } catch (problem) {
       const status = (problem as { status?: number }).status
-      if (attempt >= 3 || (status !== undefined && status !== 429)) throw problem
+      // Only a busy price service is worth waiting for. No connection or any other failure says so right away.
+      if (attempt >= 3 || status !== 429 || navigator.onLine === false) throw problem
       await sleep(3_000 * 2 ** attempt)
     }
   }
@@ -164,7 +165,7 @@ export function ChartsPage({ preferences }: { preferences: Preferences }) {
   </div>
 }
 
-const money = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), maximumFractionDigits: value < 1 ? 6 : 2 }).format(value)
+const money = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), ...(value < .001 ? { maximumSignificantDigits: 4 } : { maximumFractionDigits: value < 1 ? 6 : 2 }) }).format(value)
 // Short price for tight cards so the coin name gets the room: $59.7K, $1.68K, $42.1
 const shortMoney = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), notation: 'compact', maximumSignificantDigits: 3 }).format(value)
 const changeOf = (history: History) => (history.last - history.first) / history.first * 100
@@ -363,7 +364,7 @@ export function CrossFade({ id, children, ms = 63 }: { id: string; children: Rea
 function axisLabels(days: Days) {
   const span = Number(days) * 86_400_000, now = Date.now()
   const format = days === '1' ? { hour: 'numeric' } as const : days === '365' ? { month: 'short' } as const : { month: 'short', day: 'numeric' } as const
-  return Array.from({ length: 5 }, (_, index) => new Date(now - span + span * (index + .5) / 5).toLocaleString('en-US', format))
+  return Array.from({ length: 5 }, (_, index) => new Date(now - span + span * (index + .5) / 5).toLocaleString(dateLocale('en-US'), format))
 }
 
 // Real candles, kept in memory per coin/range/currency.

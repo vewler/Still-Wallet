@@ -1,4 +1,5 @@
 import { VAULT_KEY } from './storage'
+import { duringPrompt } from './prompts'
 import type { Session } from './vault'
 
 // Face ID / fingerprint unlock. The passkey's PRF output (a secret only the
@@ -49,14 +50,14 @@ function friendly(problem: unknown, fallback: string) {
 
 async function assertion(credential: string, salt: Uint8Array<ArrayBuffer>) {
   const extensions: PrfExtensions = { prf: { eval: { first: salt } } }
-  const result = await navigator.credentials.get({ publicKey: {
+  const result = await duringPrompt(() => navigator.credentials.get({ publicKey: {
     challenge: crypto.getRandomValues(new Uint8Array(32)),
     rpId: location.hostname,
     allowCredentials: [{ type: 'public-key', id: fromBase64(credential) }],
     userVerification: 'required',
     timeout: 60_000,
     extensions,
-  } })
+  } }))
   const first = prfOf(result)?.results?.first
   if (!first) throw new Error('This device can’t use passkey unlock.')
   return first
@@ -70,7 +71,7 @@ export async function enablePasskey(session: Session, walletName: string): Promi
   const extensions: PrfExtensions = { prf: { eval: { first: salt } } }
   let created: Credential | null
   try {
-    created = await navigator.credentials.create({ publicKey: {
+    created = await duringPrompt(() => navigator.credentials.create({ publicKey: {
       rp: { id: location.hostname, name: 'Still Wallet' },
       user: { id: crypto.getRandomValues(new Uint8Array(16)), name: walletName || 'Still Wallet', displayName: walletName || 'Still Wallet' },
       challenge: crypto.getRandomValues(new Uint8Array(32)),
@@ -78,7 +79,7 @@ export async function enablePasskey(session: Session, walletName: string): Promi
       authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' },
       timeout: 60_000,
       extensions,
-    } })
+    } }))
   } catch (problem) { throw friendly(problem, 'The passkey could not be created.') }
   if (!created) throw new Error('The passkey could not be created.')
   const prf = prfOf(created)

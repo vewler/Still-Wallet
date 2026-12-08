@@ -158,8 +158,6 @@ const forks: Record<'bitcoincash' | 'zcash', ForkParams> = {
   },
 }
 
-export const bitcoinCashApiAddress = forks.bitcoincash.apiAddress
-
 function api(endpoint: string, path: string, fetcher: typeof fetch, options?: RequestInit) {
   const url = new URL(endpoint)
   url.pathname = url.pathname.replace(/\/+$/, '') + path

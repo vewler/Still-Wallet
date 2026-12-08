@@ -11,9 +11,11 @@ import { getTransferSolInstruction } from '@solana-program/system'
 import { getCreateAssociatedTokenIdempotentInstruction, getTransferCheckedInstruction } from '@solana-program/token'
 import { createPublicClient, defineChain, encodeFunctionData, erc20Abi, getAddress, http, keccak256, type Address, type Hex } from 'viem'
 import { estimateL1Fee, estimateOperatorFee } from 'viem/op-stack'
+import { gatewayOrigin, api } from './api'
 import { addressFor, formatAmount, l1Chains, networks, parseAmount, utxoChains, type Addresses, type Network } from './networks'
 import { tokenById, tokenPriceIds, type Token } from './tokens'
 import { type ActivityItem } from './storage'
+import { checkQuoteFee, feeTooHigh } from './fees'
 import { evmAccount, solanaKeypair, type Session } from './vault'
 
 const responseLimit = 16 * 1024 * 1024
@@ -24,7 +26,7 @@ let gatewayBusy = 0
 const gatewayWaiting: (() => void)[] = []
 function gatewayCall(input: RequestInfo | URL) {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-  return url.startsWith('/api/rpc/') || (typeof location !== 'undefined' && url.startsWith(`${location.origin}/api/rpc/`))
+  return url.startsWith('/api/rpc/') || (typeof location !== 'undefined' && url.startsWith(`${gatewayOrigin()}/api/rpc/`))
 }
 async function takeSlot(signal: AbortSignal) {
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -95,13 +97,23 @@ export async function evmClient(network: Network, endpoint: string, signal: Abor
   })
   const key = `${network.id}|${endpoint}`
   if (recheck || !checkedChains.has(key)) {
-    if (await client.getChainId() !== chain.id) throw new Error('The RPC endpoint is connected to a different network.')
+    // A refresh loads a network's coin and its tokens together: both wait on one check instead of sending two.
+    let check = recheck ? undefined : chainChecks.get(key)
+    if (!check || check.signal !== signal) {
+      const mine = check = { signal, id: client.getChainId() }
+      if (!recheck) {
+        chainChecks.set(key, mine)
+        void mine.id.catch(() => undefined).finally(() => { if (chainChecks.get(key) === mine) chainChecks.delete(key) })
+      }
+    }
+    if (await check.id !== chain.id) throw new Error('The RPC endpoint is connected to a different network.')
     checkedChains.add(key)
   }
   return client
 }
 // The chain id of an endpoint never changes, so check it once per visit instead of before every call.
 const checkedChains = new Set<string>()
+const chainChecks = new Map<string, { signal: AbortSignal; id: Promise<number> }>()
 
 async function solanaClient(network: Network, endpoint: string, signal: AbortSignal) {
   const fetchRpc = privateFetch(signal)
@@ -211,16 +223,18 @@ export async function getTokenBalances(network: Network, endpoint: string, addre
   const client = await evmClient(network, endpoint, signal)
   const contracts = list.map((token) => ({ address: getAddress(token.contract), abi: erc20Abi, functionName: 'balanceOf' as const, args: [getAddress(owner)] as const }))
   // One Multicall3 call per network instead of one call per token, so a refresh doesn't trip provider rate limits.
+  // 4 KB of calls per chunk keeps each request well under the gateway's 128 KB body limit (each call encodes to ~450 hex chars).
+  // A token that reverts (old or broken contract) only leaves itself out, not the whole network.
   try {
-    const replies = await client.multicall({ contracts, allowFailure: false, batchSize: 16_384, multicallAddress: network.chain === 'zksync' ? zksyncMulticall : multicall3 })
-    list.forEach((token, index) => { result[token.id] = replies[index] })
+    const replies = await client.multicall({ contracts, allowFailure: true, batchSize: 4_096, multicallAddress: network.chain === 'zksync' ? zksyncMulticall : multicall3 })
+    list.forEach((token, index) => { const reply = replies[index]; if (reply.status === 'success') result[token.id] = reply.result })
     return result
   } catch (error) {
     if (signal.aborted) throw error
   }
-  await Promise.all(list.map(async (token, index) => {
-    result[token.id] = await client.readContract(contracts[index])
-  }))
+  const replies = await Promise.allSettled(list.map((_, index) => client.readContract(contracts[index])))
+  replies.forEach((reply, index) => { if (reply.status === 'fulfilled') result[list[index].id] = reply.value })
+  if (list.length && !Object.keys(result).length) throw new Error('The RPC could not load token balances.')
   return result
 }
 const multicall3 = '0xcA11bde05977b3631167028862bE2a173976CA11'
@@ -231,7 +245,7 @@ export type Prices = Partial<Record<string, number>>
 /** Spot prices and 24h change via the Still server. */
 export async function getPrices(currency: string, signal: AbortSignal): Promise<{ prices: Prices; changes: Prices }> {
   const ids = [...new Set([...Object.values(networks).map((network) => network.priceId), ...tokenPriceIds()])]
-  const response = await privateFetch(signal)(`/api/market/prices?currency=${encodeURIComponent(currency)}`)
+  const response = await privateFetch(signal)(api(`/api/market/prices?currency=${encodeURIComponent(currency)}`))
   if (!response.ok) throw new Error('Prices are unavailable.')
   const data = await response.json() as Record<string, Record<string, unknown> | undefined>
   const price = (id: string) => { const value = data[id]?.[currency]; return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined }
@@ -241,7 +255,7 @@ export async function getPrices(currency: string, signal: AbortSignal): Promise<
 
 /** Price history for one coin. Only sends the coin id and currency. */
 export async function getPriceHistory(priceId: string, currency: string, days: number, signal: AbortSignal): Promise<number[]> {
-  const response = await privateFetch(signal)(`/api/market/history/${encodeURIComponent(priceId)}?currency=${encodeURIComponent(currency)}&days=${days}`)
+  const response = await privateFetch(signal)(api(`/api/market/history/${encodeURIComponent(priceId)}?currency=${encodeURIComponent(currency)}&days=${days}`))
   if (!response.ok) throw Object.assign(new Error('Price history is unavailable.'), { status: response.status })
   const data = await response.json() as { prices?: unknown }
   if (!Array.isArray(data.prices)) throw new Error('Price history is unavailable.')
@@ -252,7 +266,7 @@ export type Candle = { time: number; open: number; high: number; low: number; cl
 
 /** Real OHLC candles for one coin, oldest first. */
 export async function getOhlc(priceId: string, currency: string, days: number, signal: AbortSignal): Promise<Candle[]> {
-  const response = await privateFetch(signal)(`/api/market/ohlc/${encodeURIComponent(priceId)}?currency=${encodeURIComponent(currency)}&days=${days}`)
+  const response = await privateFetch(signal)(api(`/api/market/ohlc/${encodeURIComponent(priceId)}?currency=${encodeURIComponent(currency)}&days=${days}`))
   if (!response.ok) throw Object.assign(new Error('Price history is unavailable.'), { status: response.status })
   const data = await response.json() as unknown
   if (!Array.isArray(data)) throw new Error('Price history is unavailable.')
@@ -265,7 +279,7 @@ export async function getOhlc(priceId: string, currency: string, days: number, s
 
 /** 7d lines for many coins in one call, keyed by coin id. */
 export async function getSparklines(priceIds: string[], currency: string, signal: AbortSignal): Promise<Record<string, number[]>> {
-  const response = await privateFetch(signal)(`/api/market/sparklines?currency=${encodeURIComponent(currency)}`)
+  const response = await privateFetch(signal)(api(`/api/market/sparklines?currency=${encodeURIComponent(currency)}`))
   if (!response.ok) throw Object.assign(new Error('Price history is unavailable.'), { status: response.status })
   const data = await response.json() as { id?: unknown; sparkline_in_7d?: { price?: unknown } }[]
   if (!Array.isArray(data)) throw new Error('Price history is unavailable.')
@@ -282,6 +296,7 @@ type SignedTransfer = {
   lastValidBlockHeight?: number
   lastLedgerSequence?: number
   from?: string
+  nonce?: number
   broadcast: () => Promise<void>
 }
 
@@ -296,16 +311,29 @@ export type Quote = {
   receive?: { amount: string; minimum: string; symbol: string; network?: string; slippage?: number; auto?: boolean; impact?: number; market?: number; unchecked?: boolean }
   /** Who receives the coins in a swap, shown on review. */
   via?: string
+  /** Swaps: the coin or token id that comes in, so it can join Home. */
+  buy?: string
   /** Cross-chain swaps: seconds until the coins arrive. */
   eta?: number
+  /** Cross-chain swaps: `to` is a one-time deposit address (with this memo, on chains that need one). */
+  deposit?: { memo?: string }
   /** Connected app that asked for this transaction. */
   app?: string
+  /** The network fee is as big as the amount or bigger: review takes a second tap. */
+  highFee?: boolean
+  /** The network fee is worth a lot by itself, whatever is being sent: red note and a second tap too. */
+  bigFee?: boolean
   network: Network
   expires: number
   sign: (session: Session) => Promise<SignedTransfer>
 }
 
+/** A transfer ready to review. The fee is checked against the chain's ceiling whichever chain builds it. */
 export async function quoteTransfer(network: Network, endpoint: string, addresses: Addresses, recipient: string, amount: string, signal: AbortSignal, asset?: string, tag = ''): Promise<Quote> {
+  return checkQuoteFee(await buildTransfer(network, endpoint, addresses, recipient, amount, signal, asset, tag))
+}
+
+async function buildTransfer(network: Network, endpoint: string, addresses: Addresses, recipient: string, amount: string, signal: AbortSignal, asset?: string, tag = ''): Promise<Quote> {
   const token = asset ? tokenById(asset) : undefined
   if (asset && (!token || token.network !== network.id)) throw new Error('Select an asset on the chosen network.')
   if (network.chain === 'monero') throw new Error('Monero transfers need the unlocked wallet.')
@@ -418,7 +446,15 @@ export async function quoteDapp(network: Network, endpoint: string, from: string
   return { ...await quoteEvm(network, client, getAddress(from), { to, value, data }, { to, value: formatAmount(value, network.decimals), kind: 'dapp' }), app }
 }
 
-export async function quoteEvm(network: Network, client: Awaited<ReturnType<typeof evmClient>>, from: Address, transaction: { to: Address; value: bigint; data?: Hex }, details: Pick<Quote, 'to' | 'value' | 'asset' | 'kind' | 'receive'>): Promise<Quote> {
+/** Highest fee price in gwei Still accepts from an RPC, far above anything these chains have charged. */
+const gasCeiling: Partial<Record<Network['chain'], bigint>> = Object.fromEntries(Object.entries({
+  ethereum: 2000, base: 200, optimism: 200, arbitrum: 200, zksync: 200, scroll: 200, bnb: 500, polygon: 50_000, avalanche: 10_000,
+  hyperevm: 1000, ethereumclassic: 2000, sonic: 20_000, cronos: 200_000, mantle: 500, flare: 20_000, hedera: 50_000, flow: 2000, sei: 20_000,
+}).map(([chain, gwei]) => [chain, BigInt(gwei) * 1_000_000_000n]))
+/** For an EVM chain added later without its own line: still a limit, never none. */
+const defaultGasCeiling = 200_000n * 1_000_000_000n
+
+export async function quoteEvm(network: Network, client: Awaited<ReturnType<typeof evmClient>>, from: Address, transaction: { to: Address; value: bigint; data?: Hex }, details: Pick<Quote, 'to' | 'value' | 'asset' | 'kind' | 'receive' | 'buy'>): Promise<Quote> {
   const request = { account: from, ...transaction }
   const feeFields = network.chain === 'bnb' || network.chain === 'ethereumclassic'
     ? client.getGasPrice().then((gasPrice) => ({ type: 'legacy' as const, gasPrice }))
@@ -440,11 +476,17 @@ export async function quoteEvm(network: Network, client: Awaited<ReturnType<type
     estimateL1Fee(client, { ...request, gasPriceOracleAddress: '0x420000000000000000000000000000000000000F' }),
     estimateOperatorFee(client, { ...request, gasPriceOracleAddress: '0x420000000000000000000000000000000000000F' }),
   ]) : [0n, 0n]
-  const fee = gas * (fees.type === 'legacy' ? fees.gasPrice : fees.maxFeePerGas) + extra[0] + extra[1]
+  // The fee price comes straight from the RPC: a bad node could set it to the whole balance.
+  const ceiling = gasCeiling[network.chain] ?? defaultGasCeiling
+  const price = fees.type === 'legacy' ? fees.gasPrice : fees.maxFeePerGas
+  const tip = fees.type === 'legacy' ? 0n : fees.maxPriorityFeePerGas
+  // The limit can't burn money by itself (unused gas isn't charged), the price and tip can. The review also flags a fee that's big in money.
+  if (price > ceiling || tip > ceiling) throw new Error(feeTooHigh)
+  const fee = gas * price + extra[0] + extra[1]
   if (balance < transaction.value + fee) throw new Error(`Insufficient ${network.symbol} to cover the amount and network fee.`)
   const expires = Date.now() + 45_000
   return {
-    ...details, fee: formatAmount(fee, network.decimals), network, expires,
+    ...details, fee: formatAmount(fee, network.decimals), network, expires, highFee: transaction.value > 0n && fee >= transaction.value,
     async sign(session) {
       if (await client.getTransactionCount({ address: from, blockTag: 'pending' }) !== nonce) {
         throw new Error('Your pending transactions changed. Request another quote.')
@@ -455,15 +497,34 @@ export async function quoteEvm(network: Network, client: Awaited<ReturnType<type
       const signed = await account.signTransaction({ ...transaction, ...fees, chainId: client.chain.id, nonce, gas })
       const hash = keccak256(signed)
       return {
-        hash,
+        hash, nonce, from,
         async broadcast() {
-          if (await client.sendRawTransaction({ serializedTransaction: signed }) !== hash) {
-            throw new Error('The RPC returned an unexpected transaction ID.')
+          let sent: Hex
+          try { sent = await client.sendRawTransaction({ serializedTransaction: signed }) } catch (problem) {
+            const reply = errorText(problem)
+            // The node already has it, which is a yes.
+            if (/already known|known transaction|already imported|already exists/i.test(reply)) return
+            // A plain no: it never went out, so it isn't left as "Unverified" (which would block the same send for good).
+            if (/nonce too low|nonce has already been used|insufficient funds|insufficient balance|underpriced|intrinsic gas too low|exceeds block gas limit|max fee per gas less than block base fee|fee cap less than|invalid sender|invalid signature|invalid chain ?id|transaction type not supported|oversized data/i.test(reply)) {
+              throw Object.assign(new Error('The network refused this transaction. Nothing was sent.'), { refused: true })
+            }
+            throw problem
           }
+          if (sent !== hash) throw new Error('The RPC returned an unexpected transaction ID.')
         },
       }
     },
   }
+}
+
+/** Everything an RPC error says, down its chain of causes. */
+function errorText(problem: unknown) {
+  const parts: string[] = []
+  for (let error = problem as { message?: unknown; details?: unknown; cause?: unknown } | undefined, depth = 0; error && typeof error === 'object' && depth < 6; error = error.cause as typeof error, depth++) {
+    if (typeof error.message === 'string') parts.push(error.message)
+    if (typeof error.details === 'string') parts.push(error.details)
+  }
+  return parts.join(' ').slice(0, 4000)
 }
 
 export async function checkTransaction(item: ActivityItem, network: Network, endpoint: string, signal: AbortSignal): Promise<ActivityItem['status']> {
@@ -488,6 +549,27 @@ export async function checkTransaction(item: ActivityItem, network: Network, end
     return item.status
   }
   const client = await evmClient(network, endpoint, signal)
-  const receipt = await client.request({ method: 'eth_getTransactionReceipt', params: [item.hash as Hex] })
-  return receipt ? receipt.status === '0x1' ? 'confirmed' : 'failed' : item.status
+  const outcome = async () => {
+    const receipt = await client.request({ method: 'eth_getTransactionReceipt', params: [item.hash as Hex] })
+    return receipt ? receipt.status === '0x1' ? 'confirmed' as const : 'failed' as const : undefined
+  }
+  const done = await outcome()
+  if (done) return done
+  // No receipt. A transaction the network never took (or dropped later) never gets one, so "Unverified" used to stay forever
+  // and block the same send. Ask whether the network still has it.
+  let known: unknown
+  try { known = await client.request({ method: 'eth_getTransactionByHash', params: [item.hash as Hex] }) } catch { return item.status }
+  if (known) return item.status === 'failed' ? item.status : 'submitted'
+  const age = Date.now() - item.created
+  // New transactions take a moment to spread between nodes.
+  if (age < 3 * 60_000) return item.status
+  if (item.nonce !== undefined && item.from) {
+    const used = await client.getTransactionCount({ address: getAddress(item.from), blockTag: 'latest' })
+    // Another transaction took its place in line, so this one can never go through. One more look for a receipt, in case this node was a block behind.
+    if (used > item.nonce) return await outcome() ?? 'failed'
+    // Its place is still free and no node has it: after 10 minutes it's gone. A new send takes the same place, so both can't go through.
+    return age > 10 * 60_000 ? 'expired' : item.status
+  }
+  // Saved before Still kept the place in line: only time can tell.
+  return age > 6 * 3_600_000 ? 'expired' : item.status
 }

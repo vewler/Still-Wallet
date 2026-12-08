@@ -15,16 +15,10 @@ export function createMarket(env: NodeJS.ProcessEnv, request: typeof fetch) {
   else if (demo) headers.set('x-cg-demo-api-key', demo)
   const root = pro ? 'https://pro-api.coingecko.com/api/v3' : 'https://api.coingecko.com/api/v3'
   const cache = new Map<string, { expires: number; body: string }>()
-  const pending = new Map<string, Promise<MarketResult>>()
   let throttledUntil = 0
-  // Max 2 upstream calls at once, the rest queue.
+  // A few upstream calls at once, the rest wait on a timer. No queue or shared promises: on Workers a request
+  // that waits on another request's promise is killed ("Worker threw exception", the 500s on charts).
   let running = 0
-  const waiting: (() => void)[] = []
-  const slot = async () => {
-    while (running >= 2) await new Promise<void>((resolve) => waiting.push(resolve))
-    running++
-  }
-  const release = () => { running--; waiting.shift()?.() }
   const STALE = 60 * 60_000
   const reject = (status: number): MarketResult => ({ status, body: '{"error":"Market data unavailable"}' })
   // Last good answer kept for a day in the Cloudflare edge cache (shared by every instance), shown when CoinGecko rate limits us.
@@ -61,7 +55,7 @@ export function createMarket(env: NodeJS.ProcessEnv, request: typeof fetch) {
     } else if (url.pathname === '/api/market/prices') {
       upstream = `/simple/price?ids=${ids.join(',')}&vs_currencies=${currency}&include_24hr_change=true`
     } else if (url.pathname === '/api/market/sparklines') {
-      upstream = `/coins/markets?ids=${ids.join(',')}&vs_currency=${currency}&sparkline=true`
+      upstream = `/coins/markets?ids=${ids.join(',')}&vs_currency=${currency}&sparkline=true&per_page=250`
       ttl = 15 * 60_000
     } else {
       const [, kind = '', priceId = ''] = /^\/api\/market\/(history|ohlc)\/([a-z0-9-]+)$/.exec(url.pathname) ?? []
@@ -71,40 +65,36 @@ export function createMarket(env: NodeJS.ProcessEnv, request: typeof fetch) {
       upstream = kind === 'ohlc' ? `/coins/${priceId}/ohlc?vs_currency=${currency}&days=${days}` : `/coins/${priceId}/market_chart?vs_currency=${currency}&days=${days}`
       ttl = (days === '1' ? 5 : days === '7' ? 15 : 60) * 60_000
     }
+    // Busy: wait on a timer (this request's own event), then check whether another request filled the cache.
+    for (let tries = 0; running >= 8 && tries < 40; tries++) await new Promise((done) => setTimeout(done, 150))
     const existing = cache.get(upstream)
     if (existing && existing.expires > Date.now()) return { status: 200, body: existing.body }
     // Stale but under an hour old: serve it while the provider is slow.
     const stale = existing && existing.expires + STALE > Date.now() ? { status: 200, body: existing.body } : undefined
-    const loading = pending.get(upstream)
-    if (loading) return loading
-    if (throttledUntil > Date.now() || waiting.length >= 64) return stale ?? backup(upstream, 429)
+    if (throttledUntil > Date.now() || running >= 8) return stale ?? backup(upstream, 429)
 
-    const load = (async (): Promise<MarketResult> => {
-      await slot()
-      try {
-        const response = await request(root + upstream, { headers, redirect: 'error', signal: AbortSignal.timeout(8_000) })
-        if (!response.ok) {
-          await response.body?.cancel()
-          if (response.status === 429) throttledUntil = Date.now() + 15_000
-          return stale ?? await backup(upstream, response.status === 429 ? 429 : 502)
-        }
-        // The fixed list of coins and chart ranges bound normal provider responses.
-        const body = await response.text()
-        if (body.length > 1024 * 1024) return stale ?? await backup(upstream, 502)
-        for (const [key, item] of cache) if (item.expires + STALE <= Date.now()) cache.delete(key)
-        if (cache.size >= 96) cache.delete(cache.keys().next().value!)
-        // Contracts CoinGecko doesn't know stay unknown for a while, don't ask again soon.
-        const unknown = upstream.startsWith('/simple/token_price/') && /^\s*\{\s*\}\s*$/.test(body)
-        cache.set(upstream, { body, expires: Date.now() + (unknown ? 6 * 60 * 60_000 : ttl) })
-        if (!unknown) keepBackup(upstream, body)
-        return { status: 200, body }
-      } catch {
-        return stale ?? await backup(upstream, 502)
-      } finally {
-        release()
+    running++
+    try {
+      const response = await request(root + upstream, { headers, redirect: 'error', signal: AbortSignal.timeout(8_000) })
+      if (!response.ok) {
+        await response.body?.cancel()
+        if (response.status === 429) throttledUntil = Date.now() + 15_000
+        return stale ?? await backup(upstream, response.status === 429 ? 429 : 502)
       }
-    })()
-    pending.set(upstream, load)
-    try { return await load } finally { pending.delete(upstream) }
+      // The fixed list of coins and chart ranges bound normal provider responses.
+      const body = await response.text()
+      if (body.length > 1024 * 1024) return stale ?? await backup(upstream, 502)
+      for (const [key, item] of cache) if (item.expires + STALE <= Date.now()) cache.delete(key)
+      if (cache.size >= 96) cache.delete(cache.keys().next().value!)
+      // Contracts CoinGecko doesn't know stay unknown for a while, don't ask again soon.
+      const unknown = upstream.startsWith('/simple/token_price/') && /^\s*\{\s*\}\s*$/.test(body)
+      cache.set(upstream, { body, expires: Date.now() + (unknown ? 6 * 60 * 60_000 : ttl) })
+      if (!unknown) keepBackup(upstream, body)
+      return { status: 200, body }
+    } catch {
+      return stale ?? await backup(upstream, 502)
+    } finally {
+      running--
+    }
   }
 }
