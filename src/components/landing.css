@@ -244,7 +244,7 @@
   .landing .landing-button.secondary:hover { background: #ffffff14; }
   .landing-community:hover { color: var(--link); }
   .build-steps button:hover { color: #fff; }
-  .float-card.is-hover { border-color: #4d4d52; }
+  .float-card.is-hover { border-color: #333338; }
   /* Hovered market card gets a 1px outline drawn right on its edge lines */
   .market-stage .market-card::before { content: ''; position: absolute; z-index: 1; inset: -1px; border: 1px solid #4d4d52; opacity: 0; transition: opacity .1s; pointer-events: none; }
   .market-stage .market-card.is-hover { z-index: 2; }
