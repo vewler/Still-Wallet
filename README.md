@@ -82,7 +82,7 @@ Activity only shows transactions sent from that browser, use an explorer for inc
 ## Security and privacy
 
 - Keys are derived in the browser. EVM `m/44'/60'/0'/0/n`, Solana `m/44'/501'/n'/0'`, Bitcoin `m/84'/0'/n'/0/0`, XRP `m/44'/144'/n'/0/0`, Monero SLIP-10 ed25519 `m/44'/128'/n'` with spend key = sc_reduce32(node key) and view key = H(spend), same as Trezor, `n` from 0. Recovery uses the same paths and an empty BIP-39 passphrase.
-- The phrase is encrypted with AES-256-GCM, key from PBKDF2-HMAC-SHA-256 at 600,000 iterations. The vault is tied to the site's origin and clearing site data deletes it, so keep an offline backup of the phrase and use a strong password.
+- The phrase is encrypted with AES-256-GCM, key from the password with Argon2id (64 MiB, 3 passes). Wallets saved before that used PBKDF2-HMAC-SHA-256 at 600,000 iterations and move over at the next password unlock. The vault is tied to the site's origin and clearing site data deletes it, so keep an offline backup of the phrase and use a strong password.
 - Once unlocked the keys are in browser memory. A compromised host, injected script, extension or device can grab them, so only use it on an origin, browser and device you trust.
 - Privacy first. No analytics, no accounts, no fiat onramp. Whoever hosts Still can see your IP and what's in RPC requests (public addresses, swap quotes, signed transactions). A custom RPC set in the app sees those requests directly. History and settings stay in browser storage.
 - Not audited. `npm test` checks signing and submission against fixtures. Everything runs on mainnet with real money, so try a new deploy with a fresh wallet and a small amount first.
