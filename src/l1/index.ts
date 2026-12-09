@@ -61,34 +61,34 @@ export async function l1Balance(network: Network, endpoint: string, owner: strin
   throw new Error('Unsupported network.')
 }
 
-export async function l1Quote(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function l1Quote(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const chain = network.chain
   if (chain === 'hypercore') {
     if (memo.trim()) throw new Error('Hyperliquid transfers don’t carry a memo.')
-    return quoteHypercore(network, endpoint, from, recipient, amount, fetcher)
+    return quoteHypercore(network, endpoint, from, recipient, amount, fetcher, own)
   }
-  if (chain === 'stacks') return quoteStacks(network, endpoint, from, recipient, amount, memo, fetcher)
+  if (chain === 'stacks') return quoteStacks(network, endpoint, from, recipient, amount, memo, fetcher, own)
   if (chain === 'filecoin') {
     if (memo.trim()) throw new Error('Filecoin transfers don’t carry a memo.')
-    return quoteFilecoin(network, endpoint, from, recipient, amount, fetcher)
+    return quoteFilecoin(network, endpoint, from, recipient, amount, fetcher, own)
   }
   if (chain === 'tezos') {
     if (memo.trim()) throw new Error('Tezos transfers don’t carry a memo.')
-    return quoteTezos(network, endpoint, from, recipient, amount, fetcher)
+    return quoteTezos(network, endpoint, from, recipient, amount, fetcher, own)
   }
-  if (chain === 'ton') return quoteTon(network, endpoint, from, recipient, amount, memo, fetcher)
+  if (chain === 'ton') return quoteTon(network, endpoint, from, recipient, amount, memo, fetcher, own)
   if (chain === 'cardano') {
     if (memo.trim()) throw new Error('Cardano transfers from Still don’t carry a memo.')
-    return quoteCardano(network, endpoint, from, recipient, amount, fetcher)
+    return quoteCardano(network, endpoint, from, recipient, amount, fetcher, own)
   }
-  if (chain === 'stellar') return quoteStellar(network, endpoint, from, recipient, amount, memo, fetcher)
+  if (chain === 'stellar') return quoteStellar(network, endpoint, from, recipient, amount, memo, fetcher, own)
   if (chain === 'near') {
     if (memo.trim()) throw new Error('NEAR transfers from Still don’t carry a memo.')
-    return quoteNear(network, endpoint, from, recipient, amount, fetcher)
+    return quoteNear(network, endpoint, from, recipient, amount, fetcher, own)
   }
-  if (chain === 'multiversx') return quoteMultiversx(network, endpoint, from, recipient, amount, memo, fetcher)
-  if (chain === 'algorand') return quoteAlgorand(network, endpoint, from, recipient, amount, memo, fetcher)
-  if (isCosmos(chain)) return quoteCosmos(chain, network, endpoint, from, recipient, amount, memo, fetcher)
+  if (chain === 'multiversx') return quoteMultiversx(network, endpoint, from, recipient, amount, memo, fetcher, own)
+  if (chain === 'algorand') return quoteAlgorand(network, endpoint, from, recipient, amount, memo, fetcher, own)
+  if (isCosmos(chain)) return quoteCosmos(chain, network, endpoint, from, recipient, amount, memo, fetcher, own)
   throw new Error('Unsupported network.')
 }
 

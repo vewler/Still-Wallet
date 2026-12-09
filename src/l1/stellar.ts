@@ -4,6 +4,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { base64, concat, notOwn, rest, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 
@@ -83,10 +84,10 @@ export async function stellarBalance(endpoint: string, owner: string, fetcher: F
   return account ? nativeBalance(account) : 0n
 }
 
-export async function quoteStellar(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteStellar(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const destination = stellarDecode(recipient)
   const to = stellarAddress(destination)
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   const value = parseAmount(amount, 7)
   const memoBytes = stellarMemo(memo)
   const [account, target, stats] = await Promise.all([
@@ -100,14 +101,15 @@ export async function quoteStellar(network: Network, endpoint: string, from: str
   const fee = Math.min(Math.max(Number(stats?.last_ledger_base_fee) || 100, Number(stats?.fee_charged?.p70) || 100), 100_000)
   const minimum = BigInt(2 + (account.subentry_count ?? 0) + (account.num_sponsoring ?? 0) - (account.num_sponsored ?? 0)) * reserve
   const balance = nativeBalance(account)
-  if (balance - value - BigInt(fee) < minimum) throw new Error(`Insufficient XLM. Stellar keeps ${formatAmount(minimum, 7)} XLM locked as the account reserve.`)
+  const room = { balance, need: BigInt(fee) + minimum }
+  if (balance - value - BigInt(fee) < minimum) throw shortOf(`Insufficient XLM. Stellar keeps ${formatAmount(minimum, 7)} XLM locked as the account reserve.`, room)
   const sequence = BigInt(account.sequence) + 1n
   const maxTime = BigInt(Math.floor(Date.now() / 1000) + 180)
   const source = stellarDecode(from)
   const transaction = stellarTransaction(source, fee, sequence, maxTime, memoBytes, destination, value, create)
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 7), fee: formatAmount(BigInt(fee), 7), network, expires,
+    to, value: formatAmount(value, 7), fee: formatAmount(BigInt(fee), 7), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'stellar')

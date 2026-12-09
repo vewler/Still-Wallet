@@ -10,7 +10,7 @@ import {
 } from 'viem'
 import type { Session } from '../vault'
 import { problems, type Ask, type BitcoinInput, type Driver, type Signature, type TypedData } from './driver'
-import { hardwareCoins, hardwarePaths, pathNumbers, type Hardware, type HardwareCoin, type HardwareKind } from './hardware'
+import { hardwareCoins, hardwarePaths, holdDevice, pathNumbers, type Hardware, type HardwareCoin, type HardwareKind } from './hardware'
 
 /**
  * Signing for hardware wallets. Still builds the transaction as for any wallet, the device shows it on its own screen and
@@ -20,9 +20,9 @@ import { hardwareCoins, hardwarePaths, pathNumbers, type Hardware, type Hardware
 
 /** Each device's code loads when a wallet of that kind is used. */
 export async function driverFor(kind: HardwareKind): Promise<Driver> {
-  if (kind === 'ledger') return (await import('./ledgerDriver')).ledger
-  if (kind === 'bitbox') return (await import('./bitbox')).bitbox
-  return (await import('./trezor')).trezor
+  const driver = kind === 'ledger' ? (await import('./ledgerDriver')).ledger : kind === 'bitbox' ? (await import('./bitbox')).bitbox : (await import('./trezor')).trezor
+  // Every call is marked open while the device waits for its button, so auto-lock doesn't cut it.
+  return Object.fromEntries(Object.entries(driver).map(([key, call]) => [key, (...args: unknown[]) => holdDevice(() => (call as (...args: unknown[]) => Promise<unknown>).apply(driver, args))])) as Driver
 }
 
 function hardwareOf(session: Session) {

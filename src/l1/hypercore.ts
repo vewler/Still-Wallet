@@ -2,6 +2,7 @@ import { getAddress, isAddress } from 'viem'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { notOwn, rest, sameWallet, type Fetcher } from './common'
 
 /** HYPE on Hyperliquid's own chain (HyperCore). Same address as Ethereum, transfers are signed EIP-712 actions. */
@@ -37,20 +38,21 @@ export function hypercoreRecipient(recipient: string) {
   if (!isAddress(text, { strict: false }) || (text !== text.toLowerCase() && text !== getAddress(text))) throw new Error('Enter a valid Ethereum-format address with the correct checksum.')
 }
 
-export async function quoteHypercore(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteHypercore(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const text = recipient.trim()
   if (!isAddress(text, { strict: false }) || (text !== text.toLowerCase() && text !== getAddress(text))) throw new Error('Enter a valid Ethereum-format address with the correct checksum.')
   const to = getAddress(text)
-  notOwn(getAddress(from), to)
+  if (!own) notOwn(getAddress(from), to)
   const value = parseAmount(amount, 8)
   const [balance, meta] = await Promise.all([spot(endpoint, from, fetcher), info<Meta>(endpoint, { type: 'spotMeta' }, fetcher)])
   const token = meta?.tokens?.find((item) => item.name === 'HYPE')
   if (!token?.tokenId || token.weiDecimals !== 8) throw new Error('Hyperliquid transfers are currently unavailable.')
-  if (balance.total - balance.held < value) throw new Error('Insufficient HYPE on Hyperliquid to cover this transfer.')
+  const room = { balance: balance.total - balance.held, need: 0n }
+  if (room.balance < value) throw shortOf('Insufficient HYPE on Hyperliquid to cover this transfer.', room)
   const display = formatAmount(value, 8)
   const expires = Date.now() + 60_000
   return {
-    to, value: display, fee: '0', network, expires,
+    to, value: display, fee: '0', network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The quote expired. Request another quote.')
       const account = (await import('../vault')).evmAccount(session.mnemonic, session.account)

@@ -9,6 +9,7 @@ import { Picker } from './Picker'
 import { priorityNetworks } from '../assets'
 import { t } from '../i18n'
 import { checkRecipient } from '../recipient'
+import { addressInputClass, useAddressesHidden } from './Address'
 
 export type EditContact = (contact: Contact, remove?: boolean) => Promise<boolean>
 
@@ -36,6 +37,7 @@ export function ContactFields({ value, change, networks, lockAddress = false }: 
   value: Omit<Contact, 'id'>; change: (value: Omit<Contact, 'id'>) => void; networks: Network[]; lockAddress?: boolean
 }) {
   const [picking, setPicking] = useState(false)
+  const hideAddresses = useAddressesHidden()
   const network = mainnets[value.network]
   return <>
     <button type="button" className="contact-avatar-button" onClick={() => setPicking(!picking)} aria-expanded={picking} aria-label={value.emoji ? t('Change emoji') : t('Add emoji')}>
@@ -53,7 +55,7 @@ export function ContactFields({ value, change, networks, lockAddress = false }: 
           search={t('Search networks')} empty={t('No networks found')} priority={priorityNetworks} more={t('Search to find more networks')}
           options={networks.map((item) => ({ value: item.id, label: item.name, sub: item.symbol, icon: <Coin chain={item.chain} /> }))} />
       </div>}
-    <label className="field">{t('Address')}<input className="mono" value={value.address} readOnly={lockAddress} onChange={(event) => change({ ...value, address: event.target.value.trim() })} name="contact-address" placeholder={network.chainId !== undefined ? '0x…' : t('{network} address', { network: network.name })} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={160} required /></label>
+    <label className="field">{t('Address')}<input className={addressInputClass(hideAddresses, value.address)} value={value.address} readOnly={lockAddress} onChange={(event) => change({ ...value, address: event.target.value.trim() })} name="contact-address" placeholder={network.chainId !== undefined ? '0x…' : t('{network} address', { network: network.name })} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={160} required /></label>
     {network.chainId !== undefined && <p className="field-note">{t('EVM addresses also show up when you send on other EVM networks.')}</p>}
   </>
 }
@@ -115,7 +117,7 @@ export function Contacts({ contacts, edit, networks, close }: { contacts: Contac
   </Dialog>
 
   if (editing) return <Dialog title={current ? t('Edit contact') : t('New contact')} step="edit" close={close} busy={busy}>
-    <form className="form" onSubmit={save}>
+    <form className="form form--flow" onSubmit={save}>
       <ContactFields value={value} change={setValue} networks={networks} />
       <ErrorSlot error={error} />
       <button className="button primary wide" type="submit" disabled={busy}>{current ? t('Save contact') : t('Add contact')}</button>
@@ -124,13 +126,14 @@ export function Contacts({ contacts, edit, networks, close }: { contacts: Contac
     </form>
   </Dialog>
 
+  const hideAddresses = useAddressesHidden()
   const sorted = [...contacts].sort((a, b) => a.name.localeCompare(b.name))
   return <Dialog title={t('Address book')} step="list" close={close}>
     {sorted.length ? <ul className="wallet-list contact-list">
       {sorted.map((contact) => <li key={contact.id}>
         <button type="button" className="wallet-pick" onClick={() => open(contact)} aria-label={t('Edit {name}', { name: contact.name })}>
           <ContactAvatar contact={contact} />
-          <span className="contact-text"><strong>{contact.name}</strong><small><span className="mono">{shortAddress(contact.address)}</span> · {mainnets[contact.network]?.name}</small></span>
+          <span className="contact-text"><strong>{contact.name}</strong><small>{hideAddresses ? <span className="address-hidden">{t('Hidden')}</span> : <span className="mono">{shortAddress(contact.address)}</span>} · {mainnets[contact.network]?.name}</small></span>
           <Coin chain={mainnets[contact.network].chain} />
         </button>
       </li>)}
@@ -159,7 +162,7 @@ export function SaveContact({ network, address, contacts, edit }: { network: Net
   }
 
   return <>
-    <Slot open={open}><div className="form contact-save">
+    <Slot open={open}><div className="form form--flow contact-save">
       <ContactFields value={value} change={setValue} networks={[network]} lockAddress />
       <ErrorSlot error={error} />
       <button type="button" className="button primary wide" onClick={() => void save()} disabled={busy}>{t('Save contact')}</button>

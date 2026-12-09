@@ -2,7 +2,8 @@ import { networks, pricePlatforms, type NetworkId } from '../src/networks.ts'
 import { tokenPriceIds } from '../src/tokens.ts'
 
 const ids = [...new Set([...Object.values(networks).map((network) => network.priceId), ...tokenPriceIds()])].sort()
-const currencies = new Set(['usd', 'eur', 'gbp', 'chf'])
+// chf left the app's list, still served so an old tab or extension build with it saved keeps its prices until it updates.
+const currencies = new Set(['usd', 'eur', 'gbp', 'jpy', 'cny', 'inr', 'krw', 'rub', 'try', 'ils', 'vnd', 'php', 'uah', 'ngn', 'thb', 'gel', 'bdt', 'chf'])
 const daysAllowed = new Set(['1', '7', '30', '365'])
 
 type MarketResult = { status: number; body: string }

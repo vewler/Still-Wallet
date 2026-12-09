@@ -47,7 +47,8 @@ export type Grant = {
   risk?: SpenderRisk
 }
 export type SpenderRisk = 'known' | 'contract' | 'personal'
-export type Simulation = { failed: boolean; changes: Change[]; grants: Grant[] }
+/** `native`: the net change of the network's own coin in the run (negative = left the wallet). */
+export type Simulation = { failed: boolean; changes: Change[]; grants: Grant[]; native: bigint }
 
 type Log = { address: string; topics: string[]; data: string }
 type SimulatedCall = { status?: string; logs?: Log[]; error?: unknown }
@@ -136,7 +137,7 @@ export function readSimulation(call: SimulatedCall, owner: string, chainId: numb
     const size = value < 0n ? -value : value
     changes.push({ text: id === '*' ? `${short(contract)} · several items` : `${size > 1n ? `${size} × ` : ''}#${id.length > 12 ? short(id) : id} · ${short(contract)}`, out: value < 0n, contract, known: false })
   }
-  return { failed, changes, grants }
+  return { failed, changes, grants, native: coins.get('native') ?? 0n }
 }
 
 /** Token contracts in the logs that Still doesn't know, so their symbol and decimals can be read from the chain. */

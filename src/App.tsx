@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
-import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Maximize2, Pencil, Plus, RectangleEllipsis, Settings, ShieldAlert, SlidersHorizontal, Trash2, Usb, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Maximize2, Pencil, Plus, Settings, ShieldAlert, SlidersHorizontal, Trash2, Usb, WifiOff, X } from 'lucide-react'
 import { Brand } from './components/Icons'
+import { setAddressesHidden } from './components/Address'
 import { passwordRules } from './passwords'
 import { registerSW } from 'virtual:pwa-register'
 import { activeNetworks, defaultEndpoint, formatAmount, networks, type NetworkId } from './networks'
@@ -18,7 +19,8 @@ import { credits, dataSources, supporters, team } from './credits'
 import { ManageCoins } from './components/Manage'
 import { ImportToken } from './components/ImportToken'
 import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy, TermsPage } from './components/Privacy'
-import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, closeAnimated, resetPageScroll } from './components/Dialog'
+import { edgeScroll } from './edgeScroll'
+import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, afterSheetBack, closeAnimated, keepOnTop, onSheetEntry, raiseNote, resetPageScroll, sheetBack, sheetEntryTaken, sheetsClosing } from './components/Dialog'
 import { useWallet } from './useWallet'
 import { PullRefresh } from './components/PullRefresh'
 import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
@@ -144,8 +146,12 @@ let pendingLink = ''
 }
 
 export function go(name: string) {
-  history.pushState(null, '', pathOf(name))
-  dispatchEvent(new Event('routechange'))
+  afterSheetBack(() => {
+    // From inside a sheet (a link in it, Send done -> Activity): the sheet's back entry becomes this page, so back doesn't land on the old page twice.
+    if (onSheetEntry()) { history.replaceState(null, '', pathOf(name)); sheetEntryTaken() }
+    else history.pushState(null, '', pathOf(name))
+    dispatchEvent(new Event('routechange'))
+  })
 }
 
 export default function App() {
@@ -153,10 +159,13 @@ export default function App() {
   const [route, setRoute] = useState(currentRoute)
   const [modal, setModal] = useState<Modal>()
   // Whether a toast is a notice (info icon) or a done mark is decided on the English text, or said by the caller for text that is already translated.
-  const [toast, setToast] = useState({ text: '', warn: false })
+  const [toast, setToast] = useState({ text: '', warn: false, top: false })
   const [updateReady, setUpdateReady] = useState(false)
   const updateWorker = useRef<ReturnType<typeof registerSW> | null>(null)
   const toastTimer = useRef<number | undefined>(undefined)
+  const toastBox = useRef<HTMLDivElement>(null)
+  // In the top layer, so a toast shows above an open sheet.
+  useEffect(() => keepOnTop(toastBox.current), [])
   const content = useRef<HTMLElement>(null)
   // Header border + shadow once the page scrolls, same as the home page bar.
   const [scrolled, setScrolled] = useState(false)
@@ -188,8 +197,10 @@ export default function App() {
   }, [under])
   const notify = useCallback((message: string, warn = message.endsWith('.')) => {
     window.clearTimeout(toastTimer.current)
-    setToast({ text: message, warn })
-    toastTimer.current = window.setTimeout(() => setToast({ text: '', warn: false }), 4200)
+    raiseNote(toastBox.current)
+    // With a sheet open the toast shows at the top of the screen, at the bottom it covered the sheet's main button. Picked when it shows, so it never jumps.
+    setToast({ text: message, warn, top: !!document.querySelector('dialog[open]:not(.dialog--closing)') })
+    toastTimer.current = window.setTimeout(() => setToast((shown) => ({ ...shown, text: '' })), 4200)
   }, [])
   const wallet = useWallet(close, notify)
   // WalletConnect needs a WebSocket, which has no Tor path, so connected apps pause while Tor is on.
@@ -220,16 +231,10 @@ export default function App() {
     const timer = window.setTimeout(() => setPauseIcon(false), 200)
     return () => window.clearTimeout(timer)
   }, [preferences.offline])
-  // Same for Hide addresses: an icon pops in while addresses are hidden, tap to show them again.
-  const [addressIcon, setAddressIcon] = useState(preferences.hideAddresses)
-  useEffect(() => {
-    if (preferences.hideAddresses) { setAddressIcon(true); return }
-    const timer = window.setTimeout(() => setAddressIcon(false), 200)
-    return () => window.clearTimeout(timer)
-  }, [preferences.hideAddresses])
+  setAddressesHidden(preferences.hideAddresses)
   // When one of those icons comes or goes, the others slide over instead of jumping.
   const headerIcons = useRef<HTMLDivElement>(null)
-  useSlide(headerIcons, `${pauseIcon}|${addressIcon}|${mode}`)
+  useSlide(headerIcons, `${pauseIcon}|${mode}`)
   const landing = route === 'about' || route === 'landing'
   useEffect(() => applyMeta(route), [route, language])
   const page = route === 'home' ? 'overview' : route
@@ -268,12 +273,16 @@ export default function App() {
   useEffect(() => { setLocking(false) }, [mode])
 
   useEffect(() => {
-    const onRoute = () => {
+    const onRoute = (keepClosing = false) => {
       // Old page is still mounted here, save its scroll.
       scrolls.current.set(scrollKey(shownRoute.current), savePlace(content.current))
       setRoute(currentRoute())
-      close()
+      if (!keepClosing) close()
     }
+    // Back with a sheet open only closes the sheet (with its animation), the page stays.
+    // A second quick back while the sheet is still closing changes the page, the sheet ends its own close instead of being cut.
+    const onPop = () => { if (!sheetBack()) onRoute(sheetsClosing()) }
+    const routeChange = () => onRoute()
     const onHash = () => { if (isRoute(location.hash.slice(1))) { adoptHash(); onRoute() } }
     // In-app #links become path changes.
     const onClick = (event: MouseEvent) => {
@@ -286,8 +295,8 @@ export default function App() {
       go(name)
     }
     addEventListener('hashchange', onHash)
-    addEventListener('popstate', onRoute)
-    addEventListener('routechange', onRoute)
+    addEventListener('popstate', onPop)
+    addEventListener('routechange', routeChange)
     document.addEventListener('click', onClick)
     if (import.meta.env.PROD) updateWorker.current = registerSW()
     // A new SW takes over on download but only shows on next launch. No auto reload, it would close the phone keyboard. The wallet has an Update button.
@@ -311,8 +320,8 @@ export default function App() {
     return () => {
       removeEventListener('vite:preloadError', onLoadError)
       removeEventListener('hashchange', onHash)
-      removeEventListener('popstate', onRoute)
-      removeEventListener('routechange', onRoute)
+      removeEventListener('popstate', onPop)
+      removeEventListener('routechange', routeChange)
       document.removeEventListener('click', onClick)
       navigator.serviceWorker?.removeEventListener('controllerchange', onTakeover)
       clearTimeout(toastTimer.current)
@@ -392,7 +401,7 @@ export default function App() {
 
   // Unlock and new wallets always open on Home, not the last page.
   function toHome() {
-    if (extension || location.pathname !== '/wallet') history.replaceState(null, '', pathOf('overview'))
+    if (extension || location.pathname !== '/wallet') { history.replaceState(null, '', pathOf('overview')); sheetEntryTaken() }
     setRoute('home')
     window.scrollTo(0, 0)
     resetPageScroll()
@@ -401,6 +410,7 @@ export default function App() {
   // No wallet left, so /wallet would be No access. Back to the landing page.
   function toLanding() {
     history.replaceState(null, '', pathOf(''))
+    sheetEntryTaken()
     setRoute('landing')
     window.scrollTo(0, 0)
     resetPageScroll()
@@ -441,6 +451,9 @@ export default function App() {
     return amount === undefined ? undefined : `${formatAmount(amount, network.decimals)} ${network.symbol}`
   }
 
+  /** What Home shows for a coin or token, in base units: what 25% and 50% in Send and Swap are of. */
+  const balanceOf = (asset: string) => tokenById(asset) ? wallet.tokenBalances[asset]?.amount : wallet.balances[asset as NetworkId]?.amount
+
   function tokenAmount(id: string) {
     const token = tokenById(id)
     if (!token) return undefined
@@ -472,7 +485,6 @@ export default function App() {
         <div className="header-icons" ref={headerIcons}>
           {popup && <button className="round-button small" onClick={openInTab} aria-label={t('Open in a tab')}><Maximize2 size={20} /></button>}
           {pauseIcon && <button className={preferences.offline ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ offline: false })} aria-label={t('Network requests paused. Tap to turn them back on')} disabled={!preferences.offline}><WifiOff size={20} /></button>}
-          {addressIcon && <button className={preferences.hideAddresses ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ hideAddresses: false })} aria-label={t('Addresses hidden. Tap to show them')} disabled={!preferences.hideAddresses}><RectangleEllipsis size={20} /></button>}
           <button className="round-button small" onClick={() => wallet.update({ hide: !preferences.hide })} aria-label={preferences.hide ? t('Show balances') : t('Hide balances')}><span key={String(preferences.hide)} className="icon-swap">{preferences.hide ? <EyeOff size={21} /> : <Eye size={21} />}</span></button>
           {mode === 'wallet' ? <button className="round-button small lock-button" onClick={(event) => {
             // Let the padlock close first.
@@ -501,11 +513,11 @@ export default function App() {
       </nav>
     </div>}
 
-    {updateReady && <div className="update-banner button secondary" role="status"><Download size={16} /> {t('Reload to update Still')}</div>}
-    <div className={`toast ${toast.text ? 'visible' : ''}${toast.warn ? ' toast--warn' : ''}`} role="status">{toast.text && <>{toast.warn ? <Info size={18} /> : <Check size={18} />}{tError(toast.text)}</>}</div>
+    {updateReady && <div className="update-banner button secondary" role="status"><Download size={16} /> {t('Reload to update')}</div>}
+    <div ref={toastBox} className={`toast ${toast.text ? 'visible' : ''}${toast.warn ? ' toast--warn' : ''}${toast.top ? ' toast--top' : ''}`} role="status">{toast.text && <>{toast.warn ? <Info size={18} /> : <Check size={18} />}{tError(toast.text)}</>}</div>
 
     {mode === 'wallet' && session && wallet.settingsNotice && <SettingsNotice notice={wallet.settingsNotice} answer={wallet.answerSettingsNotice} />}
-    {mode === 'wallet' && session && !preferences.offline && !tor && <DappPrompts prompts={dapps.prompts} wallet={{ session, name: wallet.name, hideAddresses: preferences.hideAddresses, prepareDapp: wallet.prepareDapp, withEndpoint: wallet.withEndpoint, submit: wallet.submit, notify }} />}
+    {mode === 'wallet' && session && !preferences.offline && !tor && <DappPrompts prompts={dapps.prompts} wallet={{ session, name: wallet.name, hideAddresses: preferences.hideAddresses, prepareDapp: wallet.prepareDapp, withEndpoint: wallet.withEndpoint, submit: wallet.submit, notify, stillOpen: wallet.stillOpen, lockedDuringSign: wallet.lockedDuringSign }} />}
     {[under?.modal, modal].map((sheet) => sheet && <div key={sheetKey(sheet)} className={sheet === modal ? (under ? 'sheet-over' : undefined) : under?.fading ? 'sheet-under fading' : 'sheet-under'}>{renderSheet(sheet)}</div>)}
   </div>
 
@@ -515,8 +527,8 @@ export default function App() {
     return <>
         {modal.type === 'access' && <Access locked={mode === 'locked'} protect={preferences.protect} intent={modal.intent} onSession={start} close={close} erased={(message) => { wallet.removed(); closeSheet(); notify(message) }} />}
         {modal.type === 'receive' && session && <Receive addresses={session.addresses} hideAddresses={preferences.hideAddresses} hardware={session.hardware} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
-        {modal.type === 'swap' && session && <Swap customSlippage={preferences.slippage} from={modal.network ? { network: modal.network, asset: modal.token ?? modal.network } : undefined} close={close} quote={wallet.prepareAnySwap} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
-        {modal.type === 'send' && session && <Send contacts={wallet.contacts} editContact={wallet.editContact} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} quote={wallet.prepare} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
+        {modal.type === 'swap' && session && <Swap everything={wallet.swapAll} balanceOf={balanceOf} customSlippage={preferences.slippage} from={modal.network ? { network: modal.network, asset: modal.token ?? modal.network } : undefined} close={close} quote={wallet.prepareAnySwap} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
+        {modal.type === 'send' && session && <Send estimate={wallet.estimateAll} balanceOf={balanceOf} contacts={wallet.contacts} editContact={wallet.editContact} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} quote={wallet.prepare} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
         {modal.type === 'asset' && selected && <AssetDetails network={selected} token={modal.token ? tokenById(modal.token) : undefined} amount={modal.token ? tokenAmount(modal.token) : assetAmount(selected)} noWallet={mode !== 'wallet'} close={close} send={(id) => openTransfer('send', id, modal.token)} receive={(id) => openTransfer('receive', id, modal.token)} swap={() => openTransfer('swap', selected.id, modal.token && tokenById(modal.token)?.user ? undefined : modal.token)} />}
         {modal.type === 'rpc' && selected && <RpcDialog network={selected} current={preferences.rpc[selected.id]} offline={preferences.offline} close={close} save={(value) => {
           const rpc = { ...preferences.rpc }
@@ -747,7 +759,20 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     main.append(ghost)
     const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 190, easing: 'ease-out', fill: 'forwards' })
     animation.onfinish = () => ghost.remove()
-    return () => { animation.cancel(); ghost.remove() }
+    // Password <-> forgot menu: the blue button stays where it is. Going from dim (no password typed) to bright or back, it fades
+    // like a button that gets enabled, instead of the bright one showing through the old dim one on the first frame.
+    const fresh = main.querySelector<HTMLElement>(':scope > .lock-card--quiet:not(.lock-card--ghost) > .button.primary')
+    const old = ghost.querySelector<HTMLElement>(':scope > .button.primary')
+    let dim: Animation | undefined
+    if (fresh && old) {
+      const from = getComputedStyle(old).opacity
+      const to = getComputedStyle(fresh).opacity
+      if (from !== to) {
+        old.style.visibility = 'hidden'
+        dim = fresh.animate([{ opacity: from }, { opacity: to }], { duration: 200, easing: 'ease' })
+      }
+    }
+    return () => { animation.cancel(); dim?.cancel(); ghost.remove() }
   }, [forgot])
   const [phrase, setPhrase] = useState('')
   const [next, setNext] = useState('')
@@ -1083,8 +1108,12 @@ function AddWalletMenu({ create, importPhrase, connect }: { create: () => void; 
 
 /** Drag wallets by the grip to reorder, trash to delete. The last wallet can't be deleted. */
 function ManageWallets({ wallets, reorder, remove }: { wallets: WalletEntry[]; reorder: (order: number[]) => void; remove: (item: WalletEntry) => void }) {
-  const [drag, setDrag] = useState<{ id: string; from: number; startY: number; dy: number; step: number; moved: boolean }>()
+  const [drag, setDrag] = useState<{ id: string; from: number; startY: number; dy: number; step: number; moved: boolean; y: number; scrolled: number }>()
   const list = useRef<HTMLUListElement>(null)
+  // A long list scrolls while the dragged row is held near the sheet's top or bottom edge.
+  const edge = useRef<ReturnType<typeof edgeScroll>>(undefined)
+  const clampDrag = <T extends { from: number; step: number; startY: number; y: number; scrolled: number }>(value: T) =>
+    ({ ...value, dy: Math.max(-value.from * value.step, Math.min((wallets.length - 1 - value.from) * value.step, value.y - value.startY + value.scrolled)) })
   const target = drag?.moved ? Math.max(0, Math.min(wallets.length - 1, drag.from + Math.round(drag.dy / drag.step))) : drag?.from ?? -1
 
   const commit = (from: number, to: number) => {
@@ -1099,7 +1128,9 @@ function ManageWallets({ wallets, reorder, remove }: { wallets: WalletEntry[]; r
     event.currentTarget.setPointerCapture(event.pointerId)
     const rows = [...(list.current?.children ?? [])] as HTMLElement[]
     const step = rows.length > 1 ? rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().top : rows[0]?.offsetHeight ?? 70
-    setDrag({ id, from: wallets.findIndex((item) => item.id === id), startY: event.clientY, dy: 0, step: step || 70, moved: false })
+    setDrag({ id, from: wallets.findIndex((item) => item.id === id), startY: event.clientY, dy: 0, step: step || 70, moved: false, y: event.clientY, scrolled: 0 })
+    edge.current?.stop()
+    edge.current = edgeScroll(event.currentTarget, (delta) => setDrag((current) => current?.moved ? clampDrag({ ...current, scrolled: current.scrolled + delta }) : current))
     // Lifts right away on grab, like the coin lists.
     document.documentElement.classList.add('is-reordering')
   }
@@ -1109,12 +1140,13 @@ function ManageWallets({ wallets, reorder, remove }: { wallets: WalletEntry[]; r
     const dy = event.clientY - drag.startY
     // A tap never drags, it starts after 8px.
     if (!drag.moved && Math.abs(dy) < 8) return
-    const min = -drag.from * drag.step
-    const max = (wallets.length - 1 - drag.from) * drag.step
-    setDrag({ ...drag, moved: true, dy: Math.max(min, Math.min(max, dy)) })
+    setDrag((current) => current && clampDrag({ ...current, moved: true, y: event.clientY }))
+    edge.current?.move(event.clientY)
   }
   function endDrag() {
     document.documentElement.classList.remove('is-reordering')
+    edge.current?.stop()
+    edge.current = undefined
     if (!drag) return
     setDrag(undefined)
     if (drag.moved) commit(drag.from, target)

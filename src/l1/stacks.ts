@@ -5,6 +5,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { concat, notOwn, rest, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 
@@ -88,10 +89,10 @@ export async function stacksBalance(endpoint: string, owner: string, fetcher: Fe
   return BigInt(reply.balance)
 }
 
-export async function quoteStacks(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteStacks(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const target = stacksDecode(recipient)
   const to = recipient.trim().toUpperCase()
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   const value = parseAmount(amount, 6)
   const [stx, nonces, rate] = await Promise.all([
     rest<{ balance?: string; locked?: string }>(endpoint, `/extended/v1/address/${from}/stx`, fetcher),
@@ -104,10 +105,11 @@ export async function quoteStacks(network: Network, endpoint: string, from: stri
   const size = BigInt(stacksTransfer(draft).length)
   const fee = [BigInt(Math.max(1, Number(rate) || 1)) * size, 3_000n].reduce((left, right) => left > right ? left : right)
   const available = BigInt(stx.balance) - BigInt(stx.locked ?? '0')
-  if (available < value + fee) throw new Error('Insufficient STX to cover the amount and network fee.')
+  const room = { balance: available, need: fee }
+  if (available < value + fee) throw shortOf('Insufficient STX to cover the amount and network fee.', room)
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires,
+    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'stacks')

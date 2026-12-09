@@ -152,6 +152,10 @@ const errorShapes = [
   'No {device} was found. Plug it in, unlock it and try again.',
   'Your {device} answered with an error. Unlock it and try again.',
   'Update your {device} in {app} and try again.',
+  "{symbol} on {network} can't be swapped with Monero right now.",
+  "{symbol} can't be swapped with Monero. Try a main coin, USDT or USDC.",
+  'Swap at least {amount} {symbol} with Monero.',
+  'Swap at most {amount} {symbol} with Monero.',
 ]
 let shapes: { key: string; match: RegExp; names: string[] }[] | undefined
 

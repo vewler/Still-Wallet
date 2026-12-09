@@ -5,6 +5,7 @@ import { tronAddressBytes, tronDecode, tronEncode, tronKey } from './keys'
 import { formatAmount, parseAmount, type Network } from './networks'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
+import { shortOf } from './fees'
 import type { Token } from './tokens'
 
 const genesis = '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc'
@@ -112,11 +113,11 @@ function recipientBytes(recipient: string) {
 type Resources = { freeNetLimit?: number; freeNetUsed?: number; NetLimit?: number; NetUsed?: number; EnergyLimit?: number; EnergyUsed?: number }
 type ChainParameters = { chainParameter?: { key: string; value?: number }[] }
 
-export async function quoteTron(network: Network, endpoint: string, from: string, recipient: string, amount: string, token: Token | undefined, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteTron(network: Network, endpoint: string, from: string, recipient: string, amount: string, token: Token | undefined, fetcher: typeof fetch, own = false): Promise<Quote> {
   const to = recipientBytes(recipient)
   const owner = tronDecode(from)
   const toText = tronEncode(to)
-  if (toText === from) throw new Error('Enter an address other than your own.')
+  if (toText === from && !own) throw new Error('Enter an address other than your own.')
   if (token && toText === token.contract) throw new Error(`That is the ${token.symbol} contract itself. Tokens sent there are lost; use the recipient's wallet address.`)
   const decimals = token?.decimals ?? network.decimals
   const value = parseAmount(amount, decimals)
@@ -175,11 +176,13 @@ export async function quoteTron(network: Network, endpoint: string, from: string
   const activation = !token && !exists ? parameter('getCreateNewAccountFeeInSystemContract') + parameter('getCreateAccountFee') : 0n
   const bandwidthFee = activation ? 0n : freeBandwidth >= size ? 0n : size * bandwidthPrice
   const fee = bandwidthFee + energyFee + activation
-  if (balance < (token ? 0n : value) + fee) throw new Error(`Insufficient TRX to cover the ${token ? '' : 'amount and '}network fee.`)
+  // Room for Max: the coin itself only. A few more bytes for a bigger amount can add a little bandwidth fee, the second try covers it.
+  const room = token ? undefined : { balance, need: fee }
+  if (balance < (token ? 0n : value) + fee) throw room ? shortOf('Insufficient TRX to cover the amount and network fee.', room) : new Error('Insufficient TRX to cover the network fee.')
   const expires = Date.now() + 45_000
   const hash = hex.encode(sha256(raw))
   return {
-    to: toText, value: formatAmount(value, decimals), fee: formatAmount(fee, 6), network, expires, asset: token?.id,
+    to: toText, value: formatAmount(value, decimals), fee: formatAmount(fee, 6), network, expires, asset: token?.id, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await tronKey(session.mnemonic, session.account)

@@ -7,6 +7,7 @@ import { isValidClassicAddress, isValidXAddress, xAddressToClassicAddress } from
 import { sign } from 'ripple-keypairs'
 import { bitcoinCashKey, bitcoinKey, dashKey, dogecoinKey, litecoinKey, xrpKey, zcashKey } from './keys'
 import { formatAmount, parseAmount, type Network } from './networks'
+import { shortOf } from './fees'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 
@@ -109,16 +110,16 @@ async function feeRate(endpoint: string, params: UtxoParams, fetcher: typeof fet
 
 type Utxo = { txid: string; vout: number; value: number; status?: { confirmed?: boolean } }
 
-export async function quoteBitcoin(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteBitcoin(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch, own = false): Promise<Quote> {
   if (network.chain === 'bitcoincash' || network.chain === 'zcash') {
     await checkBitcoinNetwork(endpoint, fetcher, network)
-    return (await import('./forkTransfers')).quoteFork(network, endpoint, from, recipient, amount, fetcher)
+    return (await import('./forkTransfers')).quoteFork(network, endpoint, from, recipient, amount, fetcher, own)
   }
   const params = utxoFor(network)
   const { name, symbol } = params
   const to = recipient.trim()
   try { Address(params.network).decode(to) } catch { throw new Error(`Enter a valid ${name} mainnet address.`) }
-  if (from.toLowerCase() === to.toLowerCase()) throw new Error('Enter an address other than your own.')
+  if (from.toLowerCase() === to.toLowerCase() && !own) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, 8)
   if (value < params.dust || value > 10n ** 20n) throw new Error(`Enter at least ${formatAmount(params.dust, 8)} ${symbol}.`)
   await checkBitcoinNetwork(endpoint, fetcher, network)
@@ -141,12 +142,15 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
     txid, index: vout, witnessUtxo: { script: spend, amount: BigInt(value) },
   }))
   if (!options.length) throw new Error(`There is no confirmed ${symbol} to spend from this address.`)
+  const selectOptions = { feePerByte: BigInt(rate), network: params.network, dust: params.dust, dustRelayFeeRate: 1n, allowLegacyWitnessUtxo: params.kind === 'pkh', strictPrevoutValidation: true }
+  // Room for Max: every input here into one output to the recipient, no change.
+  const total = options.reduce((sum, option) => sum + option.witnessUtxo.amount, 0n)
+  const sweep = selectUTXO(options, [], 'all', { ...selectOptions, changeAddress: to })
+  const sweepOutput = sweep?.change && sweep.tx?.outputsLength === 1 ? sweep.tx.getOutput(0).amount : undefined
+  const room = { balance: total, need: sweepOutput !== undefined && sweepOutput >= params.dust ? total - sweepOutput : total }
   // Legacy inputs pick by amount first, the full previous transaction is checked below before signing.
-  const selected = selectUTXO(options, [{ address: to, amount: value }], 'default', {
-    feePerByte: BigInt(rate), changeAddress: from, network: params.network, dust: params.dust, dustRelayFeeRate: 1n,
-    allowLegacyWitnessUtxo: params.kind === 'pkh', strictPrevoutValidation: true,
-  })
-  if (!selected?.tx) throw new Error(`Insufficient confirmed ${symbol} in the available inputs to cover this amount and fee.`)
+  const selected = selectUTXO(options, [{ address: to, amount: value }], 'default', { ...selectOptions, changeAddress: from })
+  if (!selected?.tx) throw shortOf(`Insufficient confirmed ${symbol} in the available inputs to cover this amount and fee.`, room)
   const { tx } = selected
   // The previous transactions prove every input amount (their txid is what gets signed), so a provider can't hide a fee.
   const step = params.kind === 'pkh' ? 1 : 6
@@ -161,7 +165,7 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
   const fee = tx.fee
   const expires = Date.now() + 45_000
   return {
-    to, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires,
+    to, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires, room,
     async sign(session) {
       if (session.hardware) {
         if (network.chain !== 'bitcoin') throw new Error('This wallet has no address on that network.')
@@ -240,9 +244,9 @@ function xrpDestination(recipient: string, tagInput: string) {
   return { to, tag }
 }
 
-export async function quoteXrp(network: Network, endpoint: string, from: string, recipient: string, amount: string, tagInput: string, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteXrp(network: Network, endpoint: string, from: string, recipient: string, amount: string, tagInput: string, fetcher: typeof fetch, own = false): Promise<Quote> {
   const { to, tag } = xrpDestination(recipient, tagInput)
-  if (from === to) throw new Error('Enter an address other than your own.')
+  if (from === to && !own) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, 6)
   if (value > 100_000_000_000_000_000n) throw new Error('The XRP amount is above the network supply.')
   const [ledger, source, target, fees] = await Promise.all([
@@ -265,9 +269,8 @@ export async function quoteXrp(network: Network, endpoint: string, from: string,
   if (fee <= 0n || fee > 10_000n) throw new Error('The XRP Ledger network fee is above 0.01 XRP or unavailable.')
   const reserveBase = base ? parseAmount(String(base), 6) : 0n
   const reserveIncrement = increment ? parseAmount(String(increment), 6) : 0n
-  if (BigInt(account.Balance) < value + fee + reserveBase + BigInt(account.OwnerCount) * reserveIncrement) {
-    throw new Error('Insufficient spendable XRP after the network fee and account reserve.')
-  }
+  const room = { balance: BigInt(account.Balance), need: fee + reserveBase + BigInt(account.OwnerCount) * reserveIncrement }
+  if (room.balance < value + room.need) throw shortOf('Insufficient spendable XRP after the network fee and account reserve.', room)
   if (target.error === 'actNotFound') {
     if (value < reserveBase) throw new Error(`Send at least ${formatAmount(reserveBase, 6)} XRP to activate this address.`)
   } else {
@@ -280,7 +283,7 @@ export async function quoteXrp(network: Network, endpoint: string, from: string,
   const lastLedgerSequence = ledger.seq + xrpLedgerWindow
   const expires = Date.now() + 20_000
   return {
-    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires, destinationTag: tag,
+    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires, destinationTag: tag, room,
     async sign(session) {
       if (session.addresses.xrp !== from) throw new Error('This quote belongs to a different wallet.')
       const current = await xrpRequest(endpoint, 'account_info', { account: from, ledger_index: 'current', queue: true }, fetcher)

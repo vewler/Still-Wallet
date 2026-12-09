@@ -316,7 +316,7 @@
 }
 /* No focus ring on market controls, keyboard focus uses the hover border */
 .market-tabs button:focus, .market-arrows button:focus, .landing .market-cta:focus { outline: none; }
-.market-arrows button:focus-visible, .landing .market-cta:focus-visible { background: #ffffff14; }
+:root[data-keys] :is(.market-arrows button, .landing .market-cta):focus-visible { background: #ffffff14; }
 /* Vertical room in the row so lifted cards and shadows aren't clipped (negative margins keep the layout) */
 .market-row { padding: 8px 0 36px; margin: -8px 0 -32px; }
 /* Tab switch: % and line color glide between red and green */
@@ -376,3 +376,8 @@
 }
 /* Extension popup without a wallet: only the header and the top of the page. */
 .landing--popup .landing-main > :not(.landing-hero), .landing--popup .landing-footer, .landing--popup .landing-nav-link { display: none; }
+/* Touch: when the footer links wrap to two lines their tap areas overlapped (half of FAQ and Credits opened MIT License).
+   The lines sit 40px apart, so each link keeps its own 40px area. */
+@media (pointer: coarse) {
+  .landing-footer-links { row-gap: 24px; }
+}

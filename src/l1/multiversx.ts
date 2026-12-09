@@ -4,6 +4,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { base64, concat, notOwn, rest, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 import { bytesField, uintField } from './proto'
@@ -49,10 +50,10 @@ export function multiversxHash(tx: Fields, signature: Uint8Array) {
   return hex.encode(blake2b(proto, { dkLen: 32 }))
 }
 
-export async function quoteMultiversx(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteMultiversx(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   multiversxDecode(recipient)
   const to = recipient.trim()
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   const value = parseAmount(amount, 18)
   const data = utf8(memo.trim())
   if (data.length > 200) throw new Error('Keep the memo under 200 bytes.')
@@ -65,11 +66,12 @@ export async function quoteMultiversx(network: Network, endpoint: string, from: 
   const gasPrice = settings.erd_min_gas_price
   const gasLimit = (settings.erd_min_gas_limit ?? 50_000) + (settings.erd_gas_per_data_byte ?? 1_500) * data.length
   const fee = BigInt(gasPrice) * BigInt(gasLimit)
-  if (BigInt(account.data.account.balance ?? '0') < value + fee) throw new Error('Insufficient EGLD to cover the amount and network fee.')
+  const room = { balance: BigInt(account.data.account.balance ?? '0'), need: fee }
+  if (room.balance < value + fee) throw shortOf('Insufficient EGLD to cover the amount and network fee.', room)
   const tx: Fields = { nonce: account.data.account.nonce ?? 0, value, receiver: to, sender: from, gasPrice, gasLimit, data }
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 18), fee: formatAmount(fee, 18), network, expires,
+    to, value: formatAmount(value, 18), fee: formatAmount(fee, 18), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'multiversx')

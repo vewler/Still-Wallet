@@ -6,6 +6,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { base64, concat, notOwn, rest, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 import { bytesField, messageField, uintField } from './proto'
@@ -67,9 +68,9 @@ export async function cosmosBalance(chain: CosmosChain, endpoint: string, owner:
   return BigInt(reply.balance.amount ?? '0')
 }
 
-export async function quoteCosmos(chain: CosmosChain, network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteCosmos(chain: CosmosChain, network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const to = cosmosRecipient(chain, recipient)
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   if (utf8(memo).length > 256) throw new Error('Keep the memo under 256 bytes.')
   const value = parseAmount(amount, network.decimals)
   const { gas, price } = cosmosChains[chain]
@@ -77,10 +78,11 @@ export async function quoteCosmos(chain: CosmosChain, network: Network, endpoint
   const [balance, reply] = await Promise.all([cosmosBalance(chain, endpoint, from, fetcher), rest<AccountReply>(endpoint, `/cosmos/auth/v1beta1/accounts/${from}`, fetcher)])
   const account = reply?.account?.base_account ?? reply?.account
   if (!account?.account_number) throw new Error(`Insufficient ${network.symbol}. Receive some first to activate this address.`)
-  if (balance < value + fee) throw new Error(`Insufficient ${network.symbol} to cover the amount and network fee.`)
+  const room = { balance, need: fee }
+  if (balance < value + fee) throw shortOf(`Insufficient ${network.symbol} to cover the amount and network fee.`, room)
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, network.decimals), fee: formatAmount(fee, network.decimals), network, expires,
+    to, value: formatAmount(value, network.decimals), fee: formatAmount(fee, network.decimals), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, chain)

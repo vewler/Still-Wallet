@@ -28,7 +28,7 @@ registerHooks({
 })
 const { accountSession, newPhrase, solanaKeypair } = await import('../src/vault.ts')
 const { checkTransaction, getBalance, quoteTransfer } = await import('../src/rpc.ts')
-const { quoteCrossSwap, quoteSwap } = await import('../src/swap.ts')
+const { moneroSwapProgress, quoteCrossSwap, quoteMoneroSwap, quoteSwap } = await import('../src/swap.ts')
 const { checkFee, checkQuoteFee, feeCeiling } = await import('../src/fees.ts')
 const { authorities, guardCertificates, verifyConsensus } = await import('../src/torConsensus.ts')
 const { tokens } = await import('../src/tokens.ts')
@@ -68,6 +68,7 @@ const gateway = createGateway({}, async (url, init) => {
   if (network.chain === 'bitcoin') {
     if (url.pathname.endsWith('/block-height/0')) return new Response('000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f')
     if (url.pathname.endsWith('/fee-estimates')) return Response.json({ 3: 2 })
+    if (/\/address\/[^/]+$/.test(url.pathname)) return Response.json({ chain_stats: { funded_txo_sum: 100_000, spent_txo_sum: 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 } })
     if (url.pathname.endsWith('/utxo')) return Response.json([{ txid: funding.id, vout: 0, value: 100_000, status: { confirmed: true } }])
     if (url.pathname.endsWith(`/${funding.id}/hex`)) return new Response(funding.hex)
     if (url.pathname.endsWith('/status')) return Response.json({ confirmed: confirmed.has(url.pathname.split('/').at(-2)) })
@@ -294,6 +295,18 @@ test('rate limits count by a scrambled ID, never by the address itself', async (
   assert.ok(keys.every((entry) => !entry.includes('203.0.113') && !entry.includes('198.51.100')))
   // Over the limit still answers 429.
   assert.equal((await ask('203.0.113.7')).status, 429)
+  // Rates and new swaps with Monero count on their own, tighter limit (each is a call to Exolix). Following a swap doesn't.
+  const swapKeys = []
+  env.XMR_SWAP_LIMIT = { limit: async ({ key: limited }) => { swapKeys.push(limited); return { success: swapKeys.length < 3 } } }
+  env.API_LIMIT = { limit: async () => ({ success: true }) }
+  const swap = (path) => worker.default.fetch(new Request(`https://stillwallet.net/api/swap/xmr/exolix/${path}`, { headers: { 'cf-connecting-ip': '203.0.113.7' } }), env, { waitUntil() {} })
+  assert.equal((await swap('rate?coinFrom=BTC')).status, 200)
+  assert.equal((await swap('trade?coinFrom=BTC')).status, 200)
+  assert.equal((await swap('trade?coinFrom=BTC')).status, 429)
+  assert.equal((await swap('rate?coinFrom=BTC')).status, 429)
+  assert.equal((await swap('status?id=ab93061434dd0s')).status, 200)
+  assert.equal((await swap('networks?coin=XMR')).status, 200)
+  assert.deepEqual(swapKeys, [keys[0], keys[0], keys[0], keys[0]])
 
   // What the worker hands to the gateway code: the ID in place of the address, and no header that says where the request came from.
   const headers = { host: 'stillwallet.net', 'cf-connecting-ip': '203.0.113.7', 'x-real-ip': '203.0.113.7', 'true-client-ip': '203.0.113.7', 'cf-ipcountry': 'ZZ', 'cf-ipcity': 'Fixture City', 'x-forwarded-for': '203.0.113.7' }
@@ -405,6 +418,54 @@ test('signs SOL and SPL payments and accounts for recipient ATA rent', async () 
   assert.equal(token.instructions.length, 2)
   assert.equal(token.instructions[1].data[0], 12)
   assert.equal(new DataView(token.instructions[1].data.buffer, token.instructions[1].data.byteOffset).getBigUint64(1, true), 1_250_000n)
+})
+
+test('Max sends everything but the fee, and the reserve where a chain keeps one', async () => {
+  const { sendAll } = await import('../src/fees.ts')
+  const { parseAmount } = await import('../src/networks.ts')
+  const all = (id, to, tag, own) => quoteTransfer(networks[id], endpoint(id), source.addresses, to, sendAll, signal, undefined, tag, own)
+  // EVM, Base with its L1 fee too: what's sent and the most the fee can be add up to the balance.
+  for (const id of ['ethereum-main', 'base-main', 'bnb-main']) {
+    const review = await all(id, recipient.addresses.ethereum)
+    assert.equal(parseAmount(review.value, 18) + parseAmount(review.fee, 18), 10n ** 19n)
+    const tx = await signAndConfirm(review)
+    assert.equal(tx.value, parseAmount(review.value, 18))
+  }
+  // Bitcoin: every coin into one output, no change.
+  const btc = await all('bitcoin-main', recipient.addresses.bitcoin)
+  const tx = await signAndConfirm(btc)
+  assert.equal(tx.outputsLength, 1)
+  assert.equal(tx.getOutputAddress(0), recipient.addresses.bitcoin)
+  assert.equal(tx.getOutput(0).amount + parseAmount(btc.fee, 8), 100_000n)
+  assert.equal(parseAmount(btc.value, 8), tx.getOutput(0).amount)
+  // XRP keeps its account reserve (1 XRP here) besides the fee.
+  const xrp = await all('xrp-main', recipient.addresses.xrp, '0')
+  assert.equal(xrp.value, '23.999988')
+  assert.equal((await signAndConfirm(xrp)).Amount, '23999988')
+  // Solana: all but the fee for the one signature.
+  const sol = await all('solana-main', recipient.addresses.solana)
+  assert.equal(sol.value, '9.999995')
+  // Before there's a recipient Max is worked out against the wallet itself, which a real send never takes.
+  await assert.rejects(all('ethereum-main', source.addresses.ethereum), /other than your own/)
+  assert.equal((await all('ethereum-main', source.addresses.ethereum, '', true)).value, (await all('ethereum-main', recipient.addresses.ethereum)).value)
+  // Tokens fill in their balance in the form, the fee is paid in the network's coin.
+  await assert.rejects(quoteTransfer(networks['ethereum-main'], endpoint('ethereum-main'), source.addresses, recipient.addresses.ethereum, sendAll, signal, 'ethereum-main:USDT'), /Select an asset/)
+  // Swapping all ETH on Uniswap leaves the swap's own fee, which is bigger than a send's.
+  const { sendEverything, shortOf } = await import('../src/fees.ts')
+  const swap = await sendEverything(10n ** 19n, 18, 'ETH', (value) => quoteSwap(networks['ethereum-main'], endpoint('ethereum-main'), source.addresses.ethereum, 'ethereum-main', 'ethereum-main:USDC', value, signal))
+  assert.equal(parseAmount(swap.value, 18) + parseAmount(swap.fee, 18), 10n ** 19n)
+  // A need that grows with the amount (a few more bytes) gets a second try with the new need, and never a third that sends more.
+  const tries = []
+  const grows = await sendEverything(1000n, 0, 'X', async (text) => {
+    const value = BigInt(text)
+    tries.push(value)
+    const room = { balance: 1000n, need: value > 900n ? 20n : 10n }
+    if (value + room.need > room.balance) throw shortOf('Insufficient X to cover the amount and network fee.', room)
+    return { value: text, room }
+  })
+  assert.deepEqual(tries, [500n, 990n, 980n])
+  assert.equal(grows.value, '980')
+  await assert.rejects(sendEverything(5n, 0, 'X', async () => { throw shortOf('Insufficient X to cover the amount and network fee.', { balance: 5n, need: 9n }) }), /Insufficient X/)
 })
 
 test('reviews swaps, signs with a slippage floor and asks separately for exact allowance', async () => {
@@ -673,6 +734,214 @@ test('swap status lookups through the gateway carry only a deposit address and g
     assert.equal(seen.length, 1)
   } finally {
     host.close()
+  }
+})
+
+test('swaps with Monero go through Exolix: the right coin on the right network, a fixed rate, and the answer has to match what was asked', async (context) => {
+  const realFetch = globalThis.fetch
+  context.after(() => { globalThis.fetch = realFetch })
+  const lists = {
+    XMR: [{ network: 'XMR', memoNeeded: false, contract: null, precision: 8 }, { network: 'SOL', memoNeeded: false, contract: 'APneViWumWc8Ai3xy27s85BAtpDy48Tz7bhoNRnxqknJ', precision: 8 }],
+    BTC: [{ network: 'BTC', memoNeeded: false, contract: null, precision: 8 }, { network: 'ETH', memoNeeded: false, contract: '0xc0bc84e95864bdfdcd1ccfb8a3aa522e79ca1410', precision: 8, blockExplorer: 'https://etherscan.io/tx/' }],
+    ETH: [{ network: 'ETH', memoNeeded: false, contract: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', precision: 6, blockExplorer: 'https://etherscan.io/tx/' },
+      { network: 'ARBITRUM', memoNeeded: false, contract: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', precision: 8, blockExplorer: 'https://arbiscan.io/tx/' },
+      { network: 'OPTIMISM', memoNeeded: false, contract: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', precision: 8, blockExplorer: 'https://arbiscan.io/tx/' },
+      { network: 'BASE', memoNeeded: false, contract: '0x4200000000000000000000000000000000000006', precision: 8, blockExplorer: 'https://basescan.org/tx/' }],
+    USDT: [{ network: 'TRX', memoNeeded: false, contract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', precision: 6, blockExplorer: 'https://tronscan.org/#/transaction/' }, { network: 'ETH', memoNeeded: false, contract: '0xdAC17F958D2ee523a2206206994597C13D831ec7', precision: 8, blockExplorer: 'https://etherscan.io/tx/' }],
+    USDC: [{ network: 'MATIC', memoNeeded: false, contract: '0x2791bca1f2de4661ed88a30c99a7a9449aa84174', precision: 8, blockExplorer: 'https://polygonscan.com/tx/' }, { network: 'ARBITRUM', memoNeeded: false, contract: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', precision: 6, blockExplorer: 'https://arbiscan.io/tx/' }],
+    // No memoNeeded flag: Still asks for the tag on XRP anyway.
+    XRP: [{ network: 'XRP', contract: 'xrp', precision: 6 }],
+  }
+  const deposit = 'bc1q' + 'e'.repeat(38)
+  let rateChange = (reply) => reply
+  let tradeChange = (reply) => reply
+  const calls = []
+  globalThis.fetch = async (input, init) => {
+    if (typeof input !== 'string' || !input.startsWith('/api/swap/xmr/')) return realFetch(input, init)
+    const url = new URL(input, 'https://stillwallet.net')
+    const query = Object.fromEntries(url.searchParams)
+    calls.push({ path: url.pathname, query })
+    if (url.pathname === '/api/swap/xmr/exolix/networks') return Response.json(lists[query.coin] ?? [])
+    if (url.pathname === '/api/swap/xmr/exolix/rate') {
+      return Response.json(rateChange({ fromAmount: Number(query.amount), toAmount: query.coinTo === 'XMR' ? Number(query.amount) * 176 : Number(query.amount) * 0.0057, minAmount: query.coinFrom === 'BTC' ? 0.001 : 0.1, maxAmount: query.coinFrom === 'BTC' ? 10 : 500, message: null }))
+    }
+    if (url.pathname === '/api/swap/xmr/exolix/trade') {
+      return Response.json(tradeChange({ id: 'ab93061434dd0s', amount: Number(query.amount), amountTo: query.coinTo === 'XMR' ? Number(query.amount) * 176 : Number(query.amount) * 0.0057,
+        coinFrom: { coinCode: query.coinFrom, network: query.networkFrom }, coinTo: { coinCode: query.coinTo, network: query.networkTo }, rateType: query.rateType, status: 'wait',
+        depositAddress: query.coinFrom === 'BTC' ? deposit : query.coinFrom === 'XRP' ? 'rN7n7otQDd6FczFgLdSqtcsAUxDkw6fzRH' : '4' + '7'.repeat(94), depositExtraId: query.coinFrom === 'XRP' ? '987654' : null,
+        withdrawalAddress: query.withdrawalAddress, withdrawalExtraId: null, refundAddress: query.refundAddress, refundExtraId: null }))
+    }
+    return new Response('{}', { status: 404 })
+  }
+  const sent = []
+  const transfer = async (network, to, amount, asset, tag) => {
+    sent.push({ network: network.id, to, amount, asset, tag })
+    return { network, to, value: amount, fee: '0.0001', sign: async () => ({ hash: '0x1', broadcast: async () => {} }) }
+  }
+  const quote = (prices = { bitcoin: 60000, monero: 340 }, sell = 'bitcoin-main', buy = 'monero-main', amount = '0.01') => quoteMoneroSwap(source.addresses, sell, buy, amount, signal, transfer, prices)
+  const wrong = /doesn’t match what was asked/
+
+  const good = await quote()
+  const trade = calls.find((call) => call.path === '/api/swap/xmr/exolix/trade')
+  assert.deepEqual(trade.query, { coinFrom: 'BTC', networkFrom: 'BTC', coinTo: 'XMR', networkTo: 'XMR', amount: '0.01', rateType: 'fixed', withdrawalAddress: source.addresses.monero, refundAddress: source.addresses.bitcoin })
+  assert.deepEqual(sent.at(-1), { network: 'bitcoin-main', to: deposit, amount: '0.01', asset: undefined, tag: undefined })
+  assert.equal(good.via, 'Exolix deposit')
+  assert.equal(good.receive.amount, '1.76')
+  assert.equal(good.receive.exchange, 'Exolix')
+  assert.equal(good.receive.floating, false)
+  assert.equal(good.receive.unchecked, false)
+  assert.deepEqual(good.deposit, { memo: undefined, trade: 'ab93061434dd0s' })
+  // Monero back to a token, matched by its contract: the wallet's own addresses go the other way round.
+  const back = await quote({ monero: 340, tether: 1 }, 'monero-main', 'tron-main:USDT', '1')
+  const backTrade = calls.filter((call) => call.path === '/api/swap/xmr/exolix/trade').at(-1).query
+  assert.equal(backTrade.withdrawalAddress, source.addresses.tron)
+  assert.equal(backTrade.refundAddress, source.addresses.monero)
+  assert.equal(backTrade.coinTo, 'USDT')
+  assert.equal(backTrade.networkTo, 'TRX')
+  assert.equal(back.network.id, 'monero-main')
+  // Ether on a layer 2 is the real ether there: Exolix's explorer for the name is that chain's. A copy under another contract, a name with
+  // another chain's explorer, or a dollar coin that's the bridged one, is refused.
+  await quote({}, 'arbitrum-main', 'monero-main', '0.5')
+  assert.equal(calls.filter((call) => call.path === '/api/swap/xmr/exolix/trade').at(-1).query.networkFrom, 'ARBITRUM')
+  // Cut to the decimals Exolix keeps (6 for ETH, 8 for XMR): that much is asked for and that much is sent.
+  await quote({}, 'ethereum-main', 'monero-main', '0.123456789012345678')
+  assert.equal(calls.filter((call) => call.path === '/api/swap/xmr/exolix/trade').at(-1).query.amount, '0.123456')
+  assert.equal(sent.at(-1).amount, '0.123456')
+  await quote({}, 'monero-main', 'bitcoin-main', '1.123456789012')
+  assert.equal(sent.at(-1).amount, '1.12345678')
+  await assert.rejects(quote({}, 'ethereum-main', 'monero-main', '0.0000001'), /at least 0\.000001 ETH/)
+  const before = sent.length
+  await assert.rejects(quote({}, 'base-main', 'monero-main', '0.5'), /can't be swapped with Monero right now/)
+  await assert.rejects(quote({}, 'polygon-main:USDC', 'monero-main', '10'), /can't be swapped with Monero right now/)
+  await assert.rejects(quote({}, 'optimism-main', 'monero-main', '0.5'), /can't be swapped with Monero right now/)
+  await assert.rejects(quote({}, 'ethereum-main:UNI', 'monero-main', '1'), /can't be swapped with Monero/)
+  await assert.rejects(quote({}, 'stellar-main', 'monero-main', '100'), /can't be swapped with Monero/)
+  // XRP needs the destination tag Exolix gives. Without one nothing is sent.
+  const xrp = await quote({ ripple: 2, monero: 340 }, 'xrp-main', 'monero-main', '50')
+  assert.equal(sent.at(-1).tag, '987654')
+  assert.equal(xrp.deposit.memo, '987654')
+  const tagged = sent.length
+  for (const memo of [null, '', { tag: 1 }, 'a b', -1]) {
+    tradeChange = (reply) => ({ ...reply, depositExtraId: memo })
+    await assert.rejects(quote({ ripple: 2, monero: 340 }, 'xrp-main', 'monero-main', '50'), wrong, JSON.stringify(memo))
+  }
+  tradeChange = (reply) => ({ ...reply, depositExtraId: 987654 })
+  await quote({ ripple: 2, monero: 340 }, 'xrp-main', 'monero-main', '50')
+  assert.equal(sent.at(-1).tag, '987654')
+  assert.equal(sent.length, tagged + 1)
+  tradeChange = (reply) => reply
+  // Limits come from the rate.
+  await assert.rejects(quote({}, 'bitcoin-main', 'monero-main', '0.0001'), /at least 0\.001 BTC/)
+  await assert.rejects(quote({}, 'bitcoin-main', 'monero-main', '25'), /at most 10 BTC/)
+  rateChange = (reply) => ({ ...reply, toAmount: 0, message: 'Such exchange pair is not available' })
+  await assert.rejects(quote(), /can't be swapped with Monero right now/)
+  rateChange = (reply) => ({ ...reply, fromAmount: 1 })
+  await assert.rejects(quote(), wrong)
+  rateChange = (reply) => reply
+  // Exolix says it will pay someone else, refund someone else, swap other coins or another amount, float the rate, or it's already moving: nothing is built.
+  const sentBefore = sent.length
+  for (const change of [{ withdrawalAddress: 'someone-else-entirely-here' }, { refundAddress: 'someone-else-entirely-here' }, { withdrawalExtraId: '5' }, { refundExtraId: '5' }, { amount: 0.02 }, { amount: 0.0100001 },
+    { coinTo: { coinCode: 'BTC', network: 'XMR' } }, { coinFrom: { coinCode: 'BTC', network: 'BSC' } }, { coinFrom: undefined }, { rateType: 'float' }, { status: 'confirmation' }, { amountTo: 0 }, { amountTo: 1e-13 },
+    { amountTo: '1e3' }, { withdrawalAddress: undefined }, { id: '../x' }, { id: undefined }, { depositAddress: source.addresses.bitcoin }]) {
+    tradeChange = (reply) => ({ ...reply, ...change })
+    await assert.rejects(quote(), wrong, JSON.stringify(change))
+  }
+  tradeChange = (reply) => ({ ...reply, depositAddress: undefined })
+  await assert.rejects(quote(), /deposit address/)
+  tradeChange = (reply) => reply
+  assert.equal(sent.length, sentBefore)
+  assert.equal(sent.length, before + 2)
+  // A rate far above the market isn't believed; no prices means not checked.
+  tradeChange = (reply) => ({ ...reply, amountTo: 5 })
+  assert.equal((await quote()).receive.unchecked, true)
+  tradeChange = (reply) => reply
+  assert.equal((await quote({})).receive.unchecked, true)
+  // Exolix's states map to Still's, and only the trade id is asked for.
+  const asked = []
+  let status = 'wait'
+  globalThis.fetch = async (input) => { asked.push(input); return Response.json({ status }) }
+  for (const [given, expected] of [['wait', 'pending'], ['confirmation', 'pending'], ['confirmed', 'pending'], ['exchanging', 'pending'], ['sending', 'pending'], ['refund', 'pending'],
+    ['success', 'done'], ['refunded', 'refunded'], ['overdue', 'failed'], ['', 'pending']]) {
+    status = given
+    assert.equal(await moneroSwapProgress('ab93061434dd0s', signal), expected, given)
+  }
+  assert.equal(asked[0], '/api/swap/xmr/exolix/status?id=ab93061434dd0s')
+})
+
+test('Monero swaps through Exolix on the gateway: only Still’s fields, the key only when set, and nothing about the sender', async () => {
+  const seen = []
+  const answers = {
+    '/api/v2/currencies/XMR/networks': [{ coinNetworkId: 851, network: 'XMR', name: 'Monero', memoNeeded: false, contract: null, precision: 8, blockExplorer: 'https://monerohash.com/explorer/search?value=', icon: 'x', addressRegex: '.*' }],
+    '/api/v2/rate': { fromAmount: 0.01, toAmount: 1.37, rate: 137, message: null, minAmount: 0.001, withdrawMin: 0.0007, maxAmount: 10, priceImpact: '0' },
+    '/api/v2/transactions': { id: 'ab93061434dd0s', amount: 0.01, amountTo: 1.37, coinFrom: { coinCode: 'BTC', coinName: 'Bitcoin', network: 'BTC', networkName: 'Bitcoin', icon: 'x' }, coinTo: { coinCode: 'XMR', network: 'XMR' },
+      comment: 'x', createdAt: 'now', depositAddress: 'bc1qdeposit', depositExtraId: null, withdrawalAddress: '4abc', withdrawalExtraId: null, hashIn: { hash: null, link: null }, rate: 137, rateType: 'fixed', refundAddress: 'bc1qme', refundExtraId: null, status: 'wait', source: 'api' },
+    '/api/v2/transactions/ab93061434dd0s': { id: 'ab93061434dd0s', status: 'exchanging', withdrawalAddress: '4abc', hashIn: { hash: 'x', link: 'y' } },
+  }
+  let reply = (path) => Response.json(answers[path])
+  const handle = async (env) => {
+    const local = createGateway(env, async (url, init) => {
+      seen.push({ url: String(url), method: init.method, headers: init.headers, body: init.body })
+      return reply(new URL(String(url)).pathname)
+    })
+    const host = createServer((request, response) => { void local(request, response, () => response.writeHead(404).end()) })
+    host.listen(0, '127.0.0.1')
+    await once(host, 'listening')
+    return host
+  }
+  const host = await handle({})
+  try {
+    const base = `http://127.0.0.1:${host.address().port}/api/swap/xmr/exolix`
+    const pair = 'coinFrom=BTC&networkFrom=BTC&coinTo=XMR&networkTo=XMR&amount=0.01&rateType=fixed'
+    const networks = await fetch(`${base}/networks?coin=XMR`, { headers: { 'X-Forwarded-For': '203.0.113.9', 'User-Agent': 'mine', Cookie: 'a=b' } })
+    assert.deepEqual(await networks.json(), [{ network: 'XMR', memoNeeded: false, contract: null, precision: 8, blockExplorer: 'https://monerohash.com/explorer/search?value=' }])
+    // No key: no Authorization header, and nothing about the sender.
+    assert.deepEqual(seen[0], { url: 'https://exolix.com/api/v2/currencies/XMR/networks', method: 'GET', headers: { accept: 'application/json' }, body: undefined })
+    await fetch(`${base}/networks?coin=XMR`)
+    assert.equal(seen.length, 1)
+    const rate = await (await fetch(`${base}/rate?${pair}`)).json()
+    assert.equal(seen[1].url, `https://exolix.com/api/v2/rate?${pair}`)
+    assert.deepEqual(rate, { fromAmount: 0.01, toAmount: 1.37, minAmount: 0.001, maxAmount: 10, message: null })
+    const address = '4'.repeat(95)
+    const trade = await (await fetch(`${base}/trade?${pair}&withdrawalAddress=${address}&refundAddress=bc1q${'w'.repeat(38)}`)).json()
+    assert.equal(seen[2].url, 'https://exolix.com/api/v2/transactions')
+    assert.equal(seen[2].method, 'POST')
+    assert.deepEqual(JSON.parse(seen[2].body), { coinFrom: 'BTC', networkFrom: 'BTC', coinTo: 'XMR', networkTo: 'XMR', amount: 0.01, rateType: 'fixed', withdrawalAddress: address, refundAddress: `bc1q${'w'.repeat(38)}` })
+    assert.deepEqual(trade, { id: 'ab93061434dd0s', amount: 0.01, amountTo: 1.37, coinFrom: { coinCode: 'BTC', network: 'BTC' }, coinTo: { coinCode: 'XMR', network: 'XMR' }, rateType: 'fixed', status: 'wait',
+      depositAddress: 'bc1qdeposit', depositExtraId: null, withdrawalAddress: '4abc', withdrawalExtraId: null, refundAddress: 'bc1qme', refundExtraId: null })
+    assert.deepEqual(await (await fetch(`${base}/status?id=ab93061434dd0s`)).json(), { status: 'exchanging' })
+    assert.equal(seen[3].url, 'https://exolix.com/api/v2/transactions/ab93061434dd0s')
+    // Under the minimum, Exolix answers 422 with the limits. Still gets them; a pair it doesn't offer comes back as a reason.
+    reply = () => Response.json({ fromAmount: 0.00001, toAmount: 0, message: 'Amount to exchange is below the possible min amount to exchange', minAmount: 0.001, maxAmount: 10 }, { status: 422 })
+    assert.deepEqual(await (await fetch(`${base}/rate?${pair}`)).json(), { fromAmount: 0.00001, toAmount: 0, minAmount: 0.001, maxAmount: 10, message: 'Amount to exchange is below the possible min amount to exchange' })
+    reply = () => Response.json({ error: 'Such exchange pair is not available' }, { status: 422 })
+    assert.equal((await (await fetch(`${base}/rate?${pair}`)).json()).message, 'Such exchange pair is not available')
+    const refused = await fetch(`${base}/trade?${pair}&withdrawalAddress=${address}&refundAddress=bc1q${'w'.repeat(38)}`)
+    assert.equal(refused.status, 400)
+    assert.deepEqual(await refused.json(), { message: 'Such exchange pair is not available' })
+    reply = (path) => Response.json(answers[path])
+    // Anything Still doesn't send is refused before it leaves.
+    const count = seen.length
+    for (const query of [`/rate?${pair}&slippage=5`, `/rate?${pair}&amount=1`, '/rate?coinFrom=BTC', `/rate?${pair.replace('0.01', '1e3')}`, `/rate?${pair.replace('fixed', 'other')}`,
+      `/rate?${pair.replace('coinFrom=BTC', 'coinFrom=b%2Ftc')}`, `/trade?${pair}&withdrawalAddress=${address}`, `/trade?${pair}&withdrawalAddress=${address}&refundAddress=x`,
+      `/trade?${pair}&withdrawalAddress=${address}&refundAddress=bc1q${'w'.repeat(38)}&webhook=https%3A%2F%2Fevil.example`, '/networks?coin=..%2Frate', '/networks', '/networks?coin=xmr', '/networks?coin=FOO', '/networks?coin=XLM',
+      '/status?id=..%2Ftransactions', '/status', '/status?id=ab93061434dd0s&x=1']) {
+      assert.equal((await fetch(base + query)).status, 400, query)
+    }
+    assert.equal((await fetch(`${base}/other`)).status, 404)
+    // Trocador's old routes are gone.
+    assert.equal((await fetch(`http://127.0.0.1:${host.address().port}/api/swap/xmr/coins`)).status, 404)
+    assert.equal((await fetch(`${base}/status?id=ab93061434dd0s`, { method: 'POST', body: '{}' })).status, 405)
+    assert.equal(seen.length, count)
+  } finally {
+    host.close()
+  }
+  // With a key set it goes in the Authorization header.
+  const keyed = await handle({ STILL_EXOLIX_KEY: 'exolix-key' })
+  try {
+    await fetch(`http://127.0.0.1:${keyed.address().port}/api/swap/xmr/exolix/status?id=ab93061434dd0s`)
+    assert.deepEqual(seen.at(-1).headers, { accept: 'application/json', Authorization: 'exolix-key' })
+  } finally {
+    keyed.close()
   }
 })
 
@@ -1153,7 +1422,13 @@ test('test runs: what moves and what gets handed out is read from the run, risky
   assert.deepEqual(result.changes.map((change) => [change.out, change.text]), [[true, '1 ETH'], [false, '2.5 USDC'], [true, '7 ODD (0xcdcd…cdcd)'], [true, '#42 · 0xcdcd…cdcd']])
   assert.deepEqual(result.grants.map((grant) => [grant.kind, grant.asset, grant.amount, grant.unlimited]), [['token', 'USDC', 'Unlimited', true], ['all', '0xcdcd…cdcd', 'All items', true], ['token', 'USDC', '5 USDC', false]])
   // A failed run shows no changes, only that it failed.
-  assert.deepEqual(readSimulation({ status: '0x0', logs: call.logs }, me, 1, 'ETH', 18, new Map()), { failed: true, changes: [], grants: [] })
+  assert.deepEqual(readSimulation({ status: '0x0', logs: call.logs }, me, 1, 'ETH', 18, new Map()), { failed: true, changes: [], grants: [], native: 0n })
+  assert.equal(result.native, -(10n ** 18n))
+  // A contract that pays the coins back only inside the run (it sees a base fee of 0 there) nets to no change: the review compares
+  // that with what the transaction itself sends and warns, instead of saying nothing moves.
+  const back = readSimulation({ status: '0x1', logs: [call.logs[0], { address: '0x' + 'ee'.repeat(20), topics: [transfer, topic(other), topic(me)], data: '0x' + pad(10n ** 18n) }] }, me, 1, 'ETH', 18, new Map())
+  assert.deepEqual([back.changes, back.native], [[], 0n])
+  assert.equal(dapps.describeCall({ to: usdc, data: '0x23b872dd' + topic(other).slice(2) + topic(me).slice(2) + pad(5n) }, 1)?.from?.toLowerCase(), other)
 
   // Spenders: known names, contracts, and personal addresses (no code, or only an EIP-7702 delegation).
   const code = (value) => ({ getCode: async () => value })

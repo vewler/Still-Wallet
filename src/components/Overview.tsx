@@ -114,9 +114,9 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
           const notice = state?.unavailable ? t('RPC unavailable') : preferences.offline && mode === 'wallet' ? t('Requests paused') : asset.chain === 'monero' && !state && mode === 'wallet' ? t('Scanning blocks…') : undefined
           return <button key={asset.id} className="token" onClick={() => asset.token ? openToken(asset.token) : openAsset(network)}>
             {asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} />}
-            <span className="token-name"><strong>{asset.token ? asset.symbol : asset.name}</strong><small>{notice && !hidden ? notice : <><span className={asset.token ? undefined : 'token-where'}>{where} · </span><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? '••••' : quantity}</span></>}</small></span>
+            <span className="token-name"><strong>{asset.token ? asset.symbol : asset.name}</strong><small>{notice && !hidden ? notice : <><span className={asset.token ? undefined : 'token-where'}>{where} · </span><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? <span className="dots">••••</span> : quantity}</span></>}</small></span>
             <span className="token-value">
-              <strong><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? '••••' : value === undefined ? quantity : <Rolling value={value} ms={600} format={(amount) => formatFiat(amount, preferences.currency)} />}</span></strong>
+              <strong><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? <span className="dots">••••</span> : value === undefined ? quantity : <Rolling value={value} ms={600} format={(amount) => formatFiat(amount, preferences.currency)} />}</span></strong>
               {changes[asset.priceId] !== undefined && !preferences.offline && <small className={changes[asset.priceId]! < 0 ? 'down' : 'up'}>{percentText(changes[asset.priceId]!)}</small>}
             </span>
           </button>
@@ -141,7 +141,7 @@ function percentText(value: number) {
 }
 
 function formatFiat(value: number, currency: string) {
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase() }).format(value)
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), currencyDisplay: 'narrowSymbol' }).format(value)
 }
 
 function BalanceAmount({ value, currency }: { value: number; currency: string }) {

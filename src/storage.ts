@@ -6,7 +6,8 @@ export const VAULT_KEY = 'still.vault.v1'
 export const SETTINGS_KEY = 'still.preferences.v1'
 const ACTIVITY_PREFIX = 'still.activity.v1.'
 
-export const currencies = ['usd', 'eur', 'gbp', 'chf'] as const
+/** Only currencies with a sign of their own (not letters like CHF) that CoinGecko serves on every market endpoint, charts included. */
+export const currencies = ['usd', 'eur', 'gbp', 'jpy', 'cny', 'inr', 'krw', 'rub', 'try', 'ils', 'vnd', 'php', 'uah', 'ngn', 'thb', 'gel', 'bdt'] as const
 export type Currency = typeof currencies[number]
 
 export type Preferences = {
@@ -52,7 +53,7 @@ export type ActivityItem = {
   /** EVM: its place in the sender's line. Tells a dropped transaction from one that is still waiting. */
   nonce?: number
   /** Swaps between networks: the deposit is only the first half. `state` follows the swap service until the coins arrive or come back. */
-  swap?: { memo?: string; state: 'pending' | 'done' | 'refunded' | 'failed' }
+  swap?: { memo?: string; trade?: string; state: 'pending' | 'done' | 'refunded' | 'failed' }
 }
 
 function read<T>(key: string, fallback: T): T {
@@ -311,9 +312,15 @@ export function saveWalletEmoji(id: string, emoji: string) {
 }
 
 /** Wipes every Still key in this browser (vault, wallets, names, emoji, activity, settings, counters). */
+/** The BitBox02 library keeps its pairing keys here, in plain storage. No seed, but it shows a BitBox02 was used on this browser. */
+export function forgetBitboxPairing() {
+  try { localStorage.removeItem('bitbox02Config') } catch { /* Nothing saved. */ }
+}
+
 export function forgetVault() {
   sealed.clear()
   for (const key of Object.keys(localStorage)) if (key.startsWith('still.')) localStorage.removeItem(key)
+  forgetBitboxPairing()
   // Encrypted XMR scan caches.
   try { indexedDB.deleteDatabase('still-monero') } catch { /* Nothing saved. */ }
   // Connected apps belong to the deleted wallet too.

@@ -2,7 +2,7 @@ import { SuiGraphQLClient } from '@mysten/sui/graphql'
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions'
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519'
 import { formatAmount, parseAmount, type Network } from './networks'
-import { checkFee } from './fees'
+import { checkFee, shortOf } from './fees'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 import { suiKey } from './vault'
@@ -41,10 +41,10 @@ export function suiRecipient(recipient: string) {
   if (!addressPattern.test(recipient.trim().toLowerCase())) throw new Error('Enter a valid Sui address (0x and 64 characters).')
 }
 
-export async function quoteSui(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteSui(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch, own = false): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   if (!addressPattern.test(to)) throw new Error('Enter a valid Sui address (0x and 64 characters).')
-  if (to === from) throw new Error('Enter an address other than your own.')
+  if (to === from && !own) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, network.decimals)
   const client = await checkSui(endpoint, fetcher)
   const { balance } = await client.core.getBalance({ owner: from })
@@ -61,7 +61,8 @@ export async function quoteSui(network: Network, endpoint: string, from: string,
   const budget = BigInt(Transaction.from(bytes).getData().gasData.budget ?? 0)
   // The budget and the price in it come from the node, and the budget is the most this transfer can be charged.
   checkFee(network, budget)
-  if (BigInt(balance.balance) < value + budget) throw new Error('Insufficient SUI to cover the amount and network fee.')
+  const room = { balance: BigInt(balance.balance), need: budget }
+  if (room.balance < value + budget) throw shortOf('Insufficient SUI to cover the amount and network fee.', room)
   const simulated = await client.core.simulateTransaction({ transaction: bytes, include: { effects: true } })
   const effects = simulated.Transaction?.effects
   if (!effects?.status.success) throw new Error('The network rejected this transaction in a test run. Check the amount and balance, then try again.')
@@ -70,7 +71,7 @@ export async function quoteSui(network: Network, endpoint: string, from: string,
   const fee = used > 0n ? used : 0n
   const expires = Date.now() + 45_000
   return {
-    to, value: formatAmount(value, network.decimals), fee: formatAmount(fee, network.decimals), network, expires,
+    to, value: formatAmount(value, network.decimals), fee: formatAmount(fee, network.decimals), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const secret = await suiKey(session.mnemonic, session.account)

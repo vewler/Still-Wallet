@@ -217,6 +217,78 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     }
   }
 
+  // Swaps with Monero go through Exolix (NEAR Intents can't route XMR): no key needed, no ID asked unless its checks flag the coins.
+  // Proxied like the rest: Exolix never sees the user's IP. Only Still's fields in their shapes, replies cut to what Still reads.
+  const decimal = /^\d{1,20}(?:\.\d{1,18})?$/
+  const wallet = /^[\w:.-]{20,200}$/
+  const memoValue = /^[\w-]{1,100}$/
+  const tradeId = /^[A-Za-z\d]{5,40}$/
+  const exolix = 'https://exolix.com/api/v2'
+  const exolixCoin = /^[A-Z\d]{2,10}$/
+  const exolixNetwork = /^[A-Z\d]{2,12}$/
+  const exolixPair = { coinFrom: exolixCoin, networkFrom: exolixNetwork, coinTo: exolixCoin, networkTo: exolixNetwork, amount: decimal, rateType: /^(?:fixed|float)$/ }
+  const exolixFields: Record<string, [fields: Record<string, RegExp>, optional?: string[]]> = {
+    '/api/swap/xmr/exolix/networks': [{ coin: /^(?:XMR|BTC|LTC|DOGE|BCH|ZEC|DASH|XRP|SOL|TRX|ADA|SUI|ETH|BNB|POL|AVAX|USDT|USDC)$/ }],
+    '/api/swap/xmr/exolix/rate': [exolixPair],
+    '/api/swap/xmr/exolix/trade': [{ ...exolixPair, withdrawalAddress: wallet, withdrawalExtraId: memoValue, refundAddress: wallet, refundExtraId: memoValue }, ['withdrawalExtraId', 'refundExtraId']],
+    '/api/swap/xmr/exolix/status': [{ id: tradeId }],
+  }
+  const exolixNetworks = new Map<string, { at: number; body: string }>()
+  const shortText = (value: unknown) => typeof value === 'string' && value.length < 140 && !/key|token/i.test(value) ? value : undefined
+  const exolixProxy = async (path: string, given: URLSearchParams, request: IncomingMessage, response: ServerResponse, fail: (status: number) => void) => {
+    const route = Object.hasOwn(exolixFields, path) ? exolixFields[path] : undefined
+    if (!route) return fail(404)
+    if (request.method !== 'GET') return fail(405)
+    const [fields, optional = []] = route
+    const keys = [...given.keys()]
+    if (new Set(keys).size !== keys.length || keys.some((key) => !Object.hasOwn(fields, key)) ||
+      Object.entries(fields).some(([key, shape]) => given.has(key) ? !shape.test(given.get(key)!) : !optional.includes(key))) return fail(400)
+    const coin = given.get('coin')
+    const cached = coin ? exolixNetworks.get(coin) : undefined
+    if (cached && Date.now() - cached.at < 3_600_000) return void response.end(cached.body)
+    const values = Object.fromEntries(given)
+    const key = env.STILL_EXOLIX_KEY
+    const headers = { accept: 'application/json', ...key ? { Authorization: key } : {} }
+    const url = path.endsWith('/networks') ? `${exolix}/currencies/${coin}/networks` : path.endsWith('/rate') ? `${exolix}/rate?${new URLSearchParams(values)}`
+      : path.endsWith('/status') ? `${exolix}/transactions/${values.id}` : `${exolix}/transactions`
+    const trade = path.endsWith('/trade')
+    try {
+      const upstream = await fetchUpstream(url, trade
+        ? { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(25_000), headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...values, amount: Number(values.amount) }) }
+        : { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(25_000), headers })
+      const text = await upstream.text()
+      if (text.length > responseLimit) throw new GatewayError(502)
+      if (upstream.status >= 500 || upstream.status === 429) return fail(upstream.status === 429 ? 429 : 502)
+      let data: unknown
+      try { data = JSON.parse(text) } catch { throw new GatewayError(502) }
+      const value = (data && typeof data === 'object' && !Array.isArray(data) ? data : {}) as Record<string, unknown>
+      let body: unknown
+      if (path.endsWith('/rate') && (upstream.ok || upstream.status === 422)) {
+        // A rate under the minimum or a pair it doesn't offer comes back as 422 with the limits or a reason. Still reads both.
+        body = { fromAmount: value.fromAmount, toAmount: value.toAmount, minAmount: value.minAmount, maxAmount: value.maxAmount, message: shortText(value.message) ?? shortText(value.error) ?? null }
+      } else if (!upstream.ok) {
+        const reason = shortText(value.error) ?? shortText(value.message)
+        response.statusCode = upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status === 404 ? 404 : 400
+        return void response.end(JSON.stringify(reason ? { message: reason } : { error: 'RPC request rejected' }))
+      } else if (path.endsWith('/networks')) {
+        if (!Array.isArray(data)) throw new GatewayError(502)
+        body = data.flatMap((item) => item && typeof item === 'object' ? [{ network: item.network, memoNeeded: item.memoNeeded, contract: item.contract, precision: item.precision, blockExplorer: item.blockExplorer }] : [])
+      } else if (path.endsWith('/status')) {
+        body = { status: String(value.status ?? '') }
+      } else {
+        const side = (part: unknown) => part && typeof part === 'object' ? { coinCode: (part as Record<string, unknown>).coinCode, network: (part as Record<string, unknown>).network } : undefined
+        body = { id: value.id, amount: value.amount, amountTo: value.amountTo, coinFrom: side(value.coinFrom), coinTo: side(value.coinTo), rateType: value.rateType, status: value.status,
+          depositAddress: value.depositAddress, depositExtraId: value.depositExtraId, withdrawalAddress: value.withdrawalAddress, withdrawalExtraId: value.withdrawalExtraId, refundAddress: value.refundAddress, refundExtraId: value.refundExtraId }
+      }
+      const reply = JSON.stringify(body)
+      // An empty list is a hiccup on their side, not an answer worth keeping for an hour.
+      if (coin && Array.isArray(body) && body.length) exolixNetworks.set(coin, { at: Date.now(), body: reply })
+      response.end(reply)
+    } catch (error) {
+      if (!response.destroyed) fail(error instanceof GatewayError ? error.status : 502)
+    }
+  }
+
   // Tokens an EVM address holds, from Blockscout. Proxied so the explorer never sees the user's IP; trimmed to what discovery needs.
   // Curated token lists (Uniswap's, plus PancakeSwap's on BNB Chain): spam-free, the app reads balances on chain.
   type Listed = { contract: string; name: string; symbol: string; decimals: number; curated: true }
@@ -359,6 +431,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     }
     // WalletConnect project id lives in a worker secret, not in the code.
     if (path === '/api/walletconnect') return request.method === 'GET' ? void response.end(JSON.stringify({ projectId: env.STILL_WALLETCONNECT_PROJECT_ID ?? '' })) : fail(405)
+    if (path.startsWith('/api/swap/xmr/')) { const [route, query = ''] = path.split('?'); return void await exolixProxy(route, new URLSearchParams(query), request, response, fail) }
     if (path.startsWith('/api/swap/')) return void await swapProxy(path, request, response, fail)
     if (path.startsWith('/api/tokens/')) return void await tokenList(path, request, response, fail)
     const match = /^\/api\/rpc\/([a-z\d]+-main)(\/[^?#]*)?(\?[^#]*)?$/.exec(path)

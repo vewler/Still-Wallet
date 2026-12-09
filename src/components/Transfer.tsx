@@ -1,21 +1,22 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, ExternalLink, LoaderCircle, QrCode, ShieldAlert, Shuffle } from 'lucide-react'
-import { addressFor, crossNetworks, explorerUrl, holds, networks as mainnets, type Addresses, type Network, type NetworkId } from '../networks'
+import { addressFor, crossNetworks, explorerUrl, formatAmount, holds, networks as mainnets, type Addresses, type Network, type NetworkId } from '../networks'
 import type { Quote } from '../rpc'
 import { wideSlippage, type ActivityItem, type Contact } from '../storage'
+import { sendAll } from '../fees'
 import { ContactAvatar, contactsFor, findContact, SaveContact, shortAddress, type EditContact } from './Contacts'
 import { Coin, TokenIcon } from './Icons'
 import { tokenById, tokens, unswappable, type Token } from '../tokens'
 import { afterTap, Dialog, ErrorSlot, Glide, Notice, Slot } from './Dialog'
 import { Picker } from './Picker'
 import { priorityAssets, priorityNetworks } from '../assets'
-import { t } from '../i18n'
+import { dateLocale, t, useLanguage } from '../i18n'
 
 /** Priority tokens as symbols (USDC), for the token list of one network. Its own coin always counts. */
 const prioritySymbols = new Set(priorityAssets.flatMap((id) => tokenById(id)?.symbol ?? []))
 import { copyText } from '../clipboard'
-import { RevealButton } from './Address'
+import { addressInputClass, MaskedAddress, RevealButton, useAddressesHidden } from './Address'
 import { isDebugItem } from '../debug'
 import { popup } from '../extension'
 import { hardwareNames, hardwareReachable, type Hardware, type HardwareCoin } from '../hw/hardware'
@@ -35,6 +36,74 @@ function AssetField({ network, label, value, change }: { network: Network; label
       { value: network.id, label: network.symbol, sub: network.name, icon: <Coin chain={network.chain} /> },
       ...tokens.filter((token) => token.network === network.id).map((token) => ({ value: token.id, label: token.symbol, sub: token.name, icon: <TokenIcon token={token} /> })),
     ]} />
+  </div>
+}
+
+/** Which of the quick amounts filled the field. Typing over it clears it. */
+type Pick = 25 | 50 | 'max'
+
+/** A part of a balance in base units, rounded down, as plain text. */
+const part = (balance: bigint, percent: number, decimals: number) => formatAmount(balance * BigInt(percent) / 100n, decimals)
+
+/**
+ * Amount field with 25%, 50% and Max next to its label. 25% and 50% are of the balance shown in the wallet. Max of a token is its whole
+ * balance (the fee is paid in the network's coin), Max of a network's own coin is worked out by `everything`, fee and reserve left over.
+ */
+function AmountField({ label, amount, setAmount, pick, setPick, decimals, balance, everything }: {
+  label: string; amount: string; setAmount: (amount: string) => void; pick?: Pick; setPick: (pick?: Pick) => void
+  decimals: number; balance?: bigint
+  /** Max of a network's own coin. Missing for tokens. */
+  everything?: (signal: AbortSignal) => Promise<string>
+}) {
+  const language = useLanguage()
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState<{ message: string; attempt: number }>()
+  const percent = (value: number) => new Intl.NumberFormat(dateLocale(language), { style: 'percent' }).format(value / 100)
+  // 25% and 50% follow the balance and the coin, Max of a token too. Max of a network's coin asks the network again.
+  useEffect(() => {
+    if (pick === undefined || (pick === 'max' && everything)) return
+    if (balance === undefined) return
+    setAmount(part(balance, pick === 'max' ? 100 : pick, decimals))
+    setError(undefined)
+  }, [pick, balance, decimals, everything, setAmount])
+  useEffect(() => {
+    if (pick !== 'max' || !everything) return
+    const controller = new AbortController()
+    setWorking(true)
+    setError(undefined)
+    const timer = window.setTimeout(() => {
+      everything(controller.signal).then((value) => {
+        if (controller.signal.aborted) return
+        setAmount(value)
+        setWorking(false)
+      }, (problem: unknown) => {
+        if (controller.signal.aborted) return
+        setWorking(false)
+        setPick(undefined)
+        setError((current) => ({ message: problem instanceof Error && !('details' in problem) && problem.message.length < 180 ? problem.message : 'The RPC could not prepare this transfer. Check your balance and network settings.', attempt: (current?.attempt ?? 0) + 1 }))
+      })
+    }, 300)
+    return () => { controller.abort(); window.clearTimeout(timer); setWorking(false) }
+  }, [pick, everything, setAmount, setPick])
+  const choose = (next: Pick) => {
+    setError(undefined)
+    if (next === pick) return
+    setPick(next)
+    // Max of a network's coin can't be known yet: the old number would look like the answer.
+    if (next === 'max' && everything) setAmount('')
+  }
+  const none = balance === undefined || balance <= 0n
+  return <div className="field">
+    <span className="amount-head"><label htmlFor="transfer-amount">{label}</label>
+      <span className="amount-picks">
+        {([25, 50] as const).map((value) => <button key={value} type="button" className={pick === value ? 'amount-pick amount-pick--on' : 'amount-pick'} disabled={none} onClick={() => choose(value)}>{percent(value)}</button>)}
+        <button type="button" className={pick === 'max' ? 'amount-pick amount-pick--on' : 'amount-pick'} disabled={!everything && none} onClick={() => choose('max')}>
+          <span key={String(working)} className="label-swap">{working ? <LoaderCircle size={14} className="spin" aria-label={t('Working out the most you can send…')} /> : t('Max')}</span>
+        </button>
+      </span>
+    </span>
+    <input id="transfer-amount" name="amount" inputMode="decimal" autoComplete="off" autoCorrect="off" placeholder={working ? '' : '0.00'} value={amount} onChange={(event) => { setPick(undefined); setError(undefined); setAmount(event.target.value) }} maxLength={36} required />
+    <ErrorSlot error={error?.message ?? ''} attempt={error?.attempt} />
   </div>
 }
 
@@ -97,7 +166,7 @@ export function Receive({ initial, initialAsset, networks, addresses, hideAddres
   }, [address])
 
   return <Dialog title={t('Receive')} close={close}>
-    <div className="form">
+    <div className="form form--flow">
       <NetworkField networks={networks} selected={selected} change={(network) => { setSelected(network); setAsset(network.id) }} />
       <Slot open={tokens.some((token) => token.network === selected.id)}><AssetField label="Asset" network={selected} value={asset} change={setAsset} /></Slot>
       <div className={visible ? 'qr-wrap' : 'qr-wrap qr-wrap--hidden'}>{qr?.address === address && qr.image ? <img src={qr.image} alt={visible ? t('QR code for your {network} address', { network: selected.name }) : ''} width="196" height="196" /> : <span>{qr?.address === address ? t('QR code unavailable') : t('Preparing QR code…')}</span>}</div>
@@ -132,19 +201,36 @@ type TransactionActions = { close: () => void; submit: (review: Quote) => Promis
 /** Send only: saved contacts to pick from, and save after sending. */
 type Book = { contacts: Contact[]; editContact: EditContact }
 
-export function Send({ initial, initialAsset, networks, quote, contacts, editContact, ...actions }: TransactionActions & Book & {
+export function Send({ initial, initialAsset, networks, quote, estimate, balanceOf, contacts, editContact, ...actions }: TransactionActions & Book & {
   initial?: Network; initialAsset?: string; networks: Network[]
   quote: (network: Network, to: string, amount: string, signal: AbortSignal, asset?: string, tag?: string) => Promise<Quote>
+  /** Max of a network's own coin, to this recipient (or worked out against the wallet itself while there's none). */
+  estimate: (network: Network, signal: AbortSignal, to?: string, tag?: string) => Promise<{ value: string }>
+  /** The balance the wallet shows for a coin or token, in base units. */
+  balanceOf: (asset: string) => bigint | undefined
 }) {
   const [selected, setSelected] = useState(initial ?? networks[0])
   const [asset, setAsset] = useState(initialAsset ?? selected.id)
   const [recipient, setRecipient] = useState('')
+  const hideAddresses = useAddressesHidden()
   const [amount, setAmount] = useState('')
+  const [pick, setPick] = useState<Pick>()
   const [tag, setTag] = useState('')
   const token = tokenById(asset)
   const saved = contactsFor(contacts, selected).sort((a, b) => a.name.localeCompare(b.name))
   const picked = findContact(contacts, selected, recipient)
-  return <TransactionDialog {...actions} title="Send" prepare={(signal) => quote(selected, recipient, amount, signal, token?.id, tag)}
+  // Max follows the recipient: a new address can cost more (activation, rent). Until there's a valid one it's worked out without.
+  const [target, setTarget] = useState('')
+  useEffect(() => {
+    let current = true
+    const to = recipient.trim()
+    if (!to) { setTarget(''); return }
+    void import('../recipient').then(({ checkRecipient }) => checkRecipient(selected, to)).then(() => { if (current) setTarget(to) }, () => { if (current) setTarget('') })
+    return () => { current = false }
+  }, [recipient, selected])
+  const everything = useMemo(() => token ? undefined : (signal: AbortSignal) => estimate(selected, signal, target || undefined, tag).then((result) => result.value),
+    [token, selected, target, tag])
+  return <TransactionDialog {...actions} title="Send" prepare={(signal) => quote(selected, recipient, pick === 'max' && !token ? sendAll : amount, signal, token?.id, tag)}
     contactName={(to) => findContact(contacts, selected, to)?.name}
     after={(item) => !item.kind && item.status === 'submitted' ? <SaveContact network={selected} address={recipient} contacts={contacts} edit={editContact} /> : null}>
     <NetworkField networks={networks} selected={selected} change={(network) => { setSelected(network); setAsset(network.id); setTag('') }} />
@@ -152,17 +238,19 @@ export function Send({ initial, initialAsset, networks, quote, contacts, editCon
     <Slot open={saved.length > 0}><div className="field"><span>{t('Contact')}</span>
       <Picker label={t('Contact')} value={picked?.id ?? ''} onChange={(id) => { const contact = saved.find((item) => item.id === id); setRecipient(contact?.address ?? '') }} options={[
         { value: '', label: t('New address'), sub: t('Type or paste it below') },
-        ...saved.map((contact) => ({ value: contact.id, label: contact.name, sub: `${shortAddress(contact.address)} · ${mainnets[contact.network].name}`, icon: <ContactAvatar contact={contact} /> })),
+        ...saved.map((contact) => ({ value: contact.id, label: contact.name, sub: `${hideAddresses ? t('Hidden') : shortAddress(contact.address)} · ${mainnets[contact.network].name}`, icon: <ContactAvatar contact={contact} /> })),
       ]} />
     </div></Slot>
-    <label className="field">{token && selected.chain === 'solana' ? t('Recipient wallet address') : t('Recipient address')}<input className="mono" name="recipient" placeholder={selected.addressHint ?? (selected.chain === 'bitcoin' ? t('{network} address', { network: 'Bitcoin' }) : selected.chain === 'litecoin' ? t('{network} address', { network: 'Litecoin' }) : selected.chain === 'dogecoin' ? t('{network} address', { network: 'Dogecoin' }) + ' (D…)' : selected.chain === 'tron' ? t('{network} address', { network: 'Tron' }) + ' (T…)' : selected.chain === 'xrp' ? t('{network} address', { network: 'XRP' }) : selected.chain === 'monero' ? t('{network} address', { network: 'Monero' }) + ' (4…, 8…)' : selected.chain === 'solana' ? t('{network} address', { network: 'Solana' }) : selected.chain === 'sui' ? t('{network} address', { network: 'Sui' }) + ' (0x…)' : selected.chain === 'aptos' ? t('{network} address', { network: 'Aptos' }) + ' (0x…)' : '0x…')} value={recipient} onChange={(event) => setRecipient(event.target.value)} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={160} required /></label>
+    <label className="field">{token && selected.chain === 'solana' ? t('Recipient wallet address') : t('Recipient address')}<input className={addressInputClass(hideAddresses, recipient)} name="recipient" placeholder={selected.addressHint ?? (selected.chain === 'bitcoin' ? t('{network} address', { network: 'Bitcoin' }) : selected.chain === 'litecoin' ? t('{network} address', { network: 'Litecoin' }) : selected.chain === 'dogecoin' ? t('{network} address', { network: 'Dogecoin' }) + ' (D…)' : selected.chain === 'tron' ? t('{network} address', { network: 'Tron' }) + ' (T…)' : selected.chain === 'xrp' ? t('{network} address', { network: 'XRP' }) : selected.chain === 'monero' ? t('{network} address', { network: 'Monero' }) + ' (4…, 8…)' : selected.chain === 'solana' ? t('{network} address', { network: 'Solana' }) : selected.chain === 'sui' ? t('{network} address', { network: 'Sui' }) + ' (0x…)' : selected.chain === 'aptos' ? t('{network} address', { network: 'Aptos' }) + ' (0x…)' : '0x…')} value={recipient} onChange={(event) => setRecipient(event.target.value)} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={160} required /></label>
     <Slot open={selected.chain === 'xrp'}><label className="field">{t('Destination tag (if required)')}<input name="tag" inputMode="numeric" autoComplete="off" value={tag} onChange={(event) => setTag(event.target.value)} maxLength={10} /></label></Slot>
     <Slot open={Boolean(selected.memo)}><label className="field">{t('Memo (if required)')}<input name="memo" autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false} value={tag} onChange={(event) => setTag(event.target.value)} maxLength={selected.chain === 'stellar' ? 28 : selected.chain === 'stacks' ? 34 : 200} /></label></Slot>
-    <label className="field">{t('Amount in {symbol}', { symbol: token?.symbol ?? selected.symbol })}<input name="amount" inputMode="decimal" autoComplete="off" autoCorrect="off" placeholder="0.00" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={36} required /></label>
+    <AmountField label={t('Amount in {symbol}', { symbol: token?.symbol ?? selected.symbol })} amount={amount} setAmount={setAmount} pick={pick} setPick={setPick}
+      decimals={token?.decimals ?? selected.decimals} balance={balanceOf(asset)} everything={everything} />
   </TransactionDialog>
 }
 
-const everySwapAsset = crossNetworks.flatMap((id) => [id as string, ...tokens.filter((token) => token.network === id && !unswappable.has(token.id)).map((token) => token.id)])
+// Monero swaps go through Exolix, the rest through NEAR Intents (or Uniswap on one network).
+const everySwapAsset = [...crossNetworks, 'monero-main' as NetworkId].flatMap((id) => [id as string, ...tokens.filter((token) => token.network === id && !unswappable.has(token.id)).map((token) => token.id)])
 /** What the open wallet can swap. A hardware wallet only has the networks its device was read for. */
 export const swapAssets = () => everySwapAsset.filter((id) => holds((tokenById(id)?.network ?? id) as NetworkId))
 
@@ -209,10 +297,14 @@ function flipSwap(button: HTMLButtonElement, swap: () => void) {
   ], timing)
 }
 
-export function Swap({ quote, from, customSlippage, ...actions }: TransactionActions & {
+export function Swap({ quote, everything: swapAll, balanceOf, from, customSlippage, ...actions }: TransactionActions & {
   /** Custom slippage from Settings, in basis points. Adds a Custom option when set. */
   customSlippage?: number
   quote: (sell: string, buy: string, amount: string, signal: AbortSignal, slippage: number) => Promise<Quote>
+  /** Max when paying with a network's own coin. */
+  everything: (sell: string, buy: string, signal: AbortSignal, slippage: number) => Promise<{ amount: string }>
+  /** The balance the wallet shows for a coin or token, in base units. */
+  balanceOf: (asset: string) => bigint | undefined
   /** From a coin sheet: preselect that coin if it can be swapped. */
   from?: { network: NetworkId; asset: string }
 }) {
@@ -227,22 +319,43 @@ export function Swap({ quote, from, customSlippage, ...actions }: TransactionAct
     return list.includes(pick) ? pick : list.find((id) => id !== sell) ?? pick
   })
   const [amount, setAmount] = useState('')
+  const [pick, setPick] = useState<Pick>()
   const [slippage, setSlippage] = useState(0)
   const [turns, setTurns] = useState(0)
+  const selling = tokenById(sell)
+  // Uniswap's own fee depends on the pair, so Max asks again when the coin to receive changes (only there).
+  const sameNetwork = (tokenById(sell)?.network ?? sell) === (tokenById(buy)?.network ?? buy)
+  const everything = useMemo(() => selling ? undefined : (signal: AbortSignal) => swapAll(sell, buy, signal, 0).then((result) => result.amount),
+    [selling, sell, sameNetwork ? buy : ''])
   const sellNetwork = tokenById(sell)?.network ?? sell
   const buyNetwork = tokenById(buy)?.network ?? buy
   const uniswap = sellNetwork === buyNetwork && (sellNetwork === 'ethereum-main' || sellNetwork === 'base-main')
-  return <TransactionDialog {...actions} title="Swap" prepare={(signal) => quote(sell, buy, amount, signal, slippage === -1 ? customSlippage ?? 0 : slippage)}>
+  // Monero swaps: the exchange sets the rate, so there's no slippage to pick.
+  const monero = sell === 'monero-main' || buy === 'monero-main'
+  return <TransactionDialog {...actions} title="Swap" prepare={(signal) => quote(sell, buy, pick === 'max' && !selling ? sendAll : amount, signal, slippage === -1 ? customSlippage ?? 0 : slippage)}
+    after={(item) => item.swap?.trade ? <SwapId id={item.swap.trade} /> : null}>
     <SwapAssetField label="You pay" value={sell} change={(next) => { if (next === buy) setBuy(sell); setSell(next) }} />
     <button type="button" className="swap-flip" aria-label={t('Switch coins')} title={t('Switch coins')} onClick={(event) => flipSwap(event.currentTarget, () => { setSell(buy); setBuy(sell); setTurns((turn) => turn + 1) })}><SwitchArrows turns={turns} /></button>
     <SwapAssetField label="You receive" value={buy} change={(next) => { if (next === sell) setSell(buy); setBuy(next) }} />
-    <label className="field">{t('Amount in {symbol}', { symbol: tokenById(sell)?.symbol ?? mainnets[sell as NetworkId].symbol })}<input name="amount" inputMode="decimal" autoComplete="off" placeholder="0.00" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={36} required /></label>
-    <div className="field"><span>{t('Max slippage')}</span>
+    <AmountField label={t('Amount in {symbol}', { symbol: selling?.symbol ?? mainnets[sell as NetworkId].symbol })} amount={amount} setAmount={setAmount} pick={pick} setPick={setPick}
+      decimals={selling?.decimals ?? mainnets[sell as NetworkId].decimals} balance={balanceOf(sell)} everything={everything} />
+    <Slot open={!monero}><div className="field"><span>{t('Max slippage')}</span>
       <Picker label={t('Max slippage')} value={slippage} onChange={setSlippage} options={[...[0, 50, 100, 200, 300].map((value) => ({ value, label: value ? `${value / 100}%` : t('Auto'), sub: !value ? t('Picked for each swap') : value < 100 ? t('May fail when prices move') : value > 100 ? t('Fills more often, can cost more') : t('Standard') })),
         ...(customSlippage ? [{ value: -1, label: `${t('Custom')} ${customSlippage / 100}%`, sub: t('Set in Settings') }] : [])]} />
-    </div>
-    <Glide><p key={String(uniswap)} className="field-note">{uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. The new coins land in this wallet, usually within a few minutes.')}</p></Glide>
+    </div></Slot>
+    <Glide><p key={monero ? 'xmr' : String(uniswap)} className="field-note">{monero ? t('Swaps with Monero go through Exolix, which asks for no ID. If its checks flag the coins, Exolix can hold the swap and ask where they came from.') : uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. The new coins land in this wallet, usually within a few minutes.')}</p></Glide>
   </TransactionDialog>
+}
+
+/** Swaps with Monero: Exolix's ID for the swap. Its support asks for it when a swap is held or fails. */
+function SwapId({ id }: { id: string }) {
+  const [copied, setCopied] = useState<boolean>()
+  return <>
+    <p className="field-note">{t('{service} swap ID: {id}. Keep it in case the swap gets stuck, support asks for it. Activity shows it too.', { id, service: 'Exolix' })}</p>
+    <button className="button secondary wide" onClick={() => void copyText(id).then(() => setCopied(true), () => setCopied(false))}>
+      <span key={String(!!copied)} className="label-swap">{copied ? <Check size={18} /> : <Copy size={18} />}{copied ? t('Swap ID copied') : t('Copy swap ID')}</span>
+    </button>
+  </>
 }
 
 function TransactionDialog({ title, close, prepare, submit, finished, device, contactName, after, children }: TransactionActions & {
@@ -318,19 +431,22 @@ function TransactionDialog({ title, close, prepare, submit, finished, device, co
     {review ? <div className="form">
       <dl className="review-list">
         <div><dt>{t('Network')}</dt><dd>{review.network.name} · {review.network.label}</dd></div>
-        <div><dt>{review.via ? t(review.via) : approval || swapping ? t('Uniswap v2 router') : t('Recipient')}</dt><dd className="mono">{!approval && !swapping && contactName?.(review.to) && <strong className="review-contact">{contactName(review.to)}</strong>}{review.to}</dd></div>
+        <div><dt>{review.via ? t(review.via) : approval || swapping ? t('Uniswap v2 router') : t('Recipient')}</dt><dd className="mono">{!approval && !swapping && contactName?.(review.to) && <strong className="review-contact">{contactName(review.to)}</strong>}<MaskedAddress value={review.to} /></dd></div>
         {review.destinationTag !== undefined && <div><dt>{t('Destination tag')}</dt><dd>{review.destinationTag}</dd></div>}
         <div><dt>{approval ? t('Spending limit') : swapping ? t('You pay') : t('Amount')}</dt><dd>{review.value} {symbol}</dd></div>
         {review.receive && <>
           <div><dt>{t('Estimated receive')}</dt><dd>{review.receive.amount} {review.receive.symbol}{review.receive.network ? ` · ${review.receive.network}` : ''}</dd></div>
-          <div><dt>{t('Minimum receive ({slippage} slippage)', { slippage: `${review.receive.auto ? t('Auto') + ' ' : ''}${(review.receive.slippage ?? 100) / 100}%` })}</dt><dd>{review.receive.minimum} {review.receive.symbol}</dd></div>
+          {review.receive.exchange ? <>
+            <div><dt>{t('Exchange')}</dt><dd>{review.receive.exchange} · {t('No ID check')}</dd></div>
+            <div><dt>{t('Rate')}</dt><dd>{review.receive.floating ? t('Floats until your coins arrive') : t('Fixed')}</dd></div>
+          </> : <div><dt>{t('Minimum receive ({slippage} slippage)', { slippage: `${review.receive.auto ? t('Auto') + ' ' : ''}${(review.receive.slippage ?? 100) / 100}%` })}</dt><dd>{review.receive.minimum} {review.receive.symbol}</dd></div>}
           {tested && <div><dt>{t('Test run receive')}</dt><dd>{tested.text}</dd></div>}
         </>}
         <div><dt>{t('Network fee estimate')}</dt><dd>{review.fee} {review.network.symbol}</dd></div>
         {review.rent && <div><dt>{t('Recipient token account rent')}</dt><dd>{review.rent} SOL</dd></div>}
         {review.eta !== undefined && <div><dt>{t('Arrives in about')}</dt><dd>{review.eta < 90 ? t('1 minute') : t('{count} minutes', { count: Math.round(review.eta / 60) })}</dd></div>}
       </dl>
-      <Notice>{approval ? review.value === '0' ? t('This clears the router’s current allowance. Confirm it before granting a new one.') : t('This lets Uniswap spend the amount shown. The swap requires a separate confirmation.') : swapping ? review.via ? t('Your coins go to a one-time deposit address and the swapped coins come back to this wallet. If the swap can’t fill at the minimum, it refunds to this wallet.') : t('The swap returns assets to this wallet. If the price falls below the minimum or the quote expires on-chain, the swap can fail and still cost gas.') : t('This is a mainnet transfer. Check the full address and network. Broadcast transfers cannot be recalled.')}</Notice>
+      <Notice>{approval ? review.value === '0' ? t('This clears the router’s current allowance. Confirm it before granting a new one.') : t('This lets Uniswap spend the amount shown. The swap requires a separate confirmation.') : swapping ? review.receive?.exchange ? t('Your coins go to a one-time deposit address at the exchange and the swapped coins come to this wallet. If the swap can’t go through, the exchange refunds to this wallet.') : review.via ? t('Your coins go to a one-time deposit address and the swapped coins come back to this wallet. If the swap can’t fill at the minimum, it refunds to this wallet.') : t('The swap returns assets to this wallet. If the price falls below the minimum or the quote expires on-chain, the swap can fail and still cost gas.') : t('This is a mainnet transfer. Check the full address and network. Broadcast transfers cannot be recalled.')}</Notice>
       {(review.receive?.market ?? 0) >= .03 ? <Notice error>{t('This rate is about {percent}% worse than the market price. Check the amount and coins before you swap.', { percent: Math.round(review.receive!.market! * 100) })}</Notice>
         : review.receive?.unchecked && <Notice>{t('Still can’t check this rate against the market price.')}</Notice>}
       {lowFloor && <Notice error>{t('The minimum is {percent}% below the estimate. If the price moves or a bot steps in, the minimum is what you get.', { percent: Math.round((1 - Number(review.receive!.minimum) / Number(review.receive!.amount)) * 100) })}</Notice>}

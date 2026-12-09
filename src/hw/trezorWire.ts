@@ -1,4 +1,5 @@
 import { problems } from './driver'
+import { duringPrompt } from '../prompts'
 
 /**
  * How Still talks to a Trezor: its open USB protocol, spoken directly over WebUSB. No Trezor Connect, no Trezor Suite
@@ -138,7 +139,7 @@ async function connect<T>(task: (call: Call) => Promise<T>): Promise<T> {
   const mine = (device: UsbDevice) => device.vendorId === vendor && device.productId === product
   let device = (await bus.getDevices()).find(mine)
   if (!device) {
-    try { device = await bus.requestDevice({ filters: [{ vendorId: vendor, productId: product }] }) } catch { /* Closed without a pick, or no tap to show it on. */ }
+    try { device = await duringPrompt(() => bus.requestDevice({ filters: [{ vendorId: vendor, productId: product }] })) } catch { /* Closed without a pick, or no tap to show it on. */ }
   }
   if (!device || !mine(device)) throw new Error(trezorMessages.none)
   const found = device

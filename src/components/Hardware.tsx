@@ -68,11 +68,19 @@ export function ConnectHardware({ add, leave, close, hideAddresses }: { add: (ha
     </div>
   </Dialog>
 
+  // iPhone (and any browser without USB): said right away, not after picking a device. Android Chrome reaches a Trezor only, the others are dimmed.
+  if (!kind && !hardwareKinds.some(hardwareReachable)) return <Dialog title={title} step="hardware" back={back} close={close}>
+    <div className="form">
+      <p className="dialog-intro">{t('This browser can’t reach USB devices. Use Chrome, Brave or Edge on a computer.')}</p>
+      {backButton(leave)}
+    </div>
+  </Dialog>
+
   if (!kind) return <Dialog title={title} step="hardware" back={back} close={close}>
     <div className="form">
       <p className="dialog-intro">{t('Still reads the addresses only. The keys stay on the device, and it asks you to confirm every transaction on its own screen.')}</p>
       <div className="group">
-        {hardwareKinds.map((device) => <button key={device} type="button" className="row" onClick={() => { setBack(false); setError(''); setFound({}); setKind(device) }}>
+        {hardwareKinds.map((device) => <button key={device} type="button" className="row" disabled={!hardwareReachable(device)} onClick={() => { setBack(false); setError(''); setFound({}); setKind(device) }}>
           <span className="row-text"><strong>{hardwareNames[device]}</strong>{models[device] && <small>{models[device]}</small>}</span>
           <ChevronRight size={18} className="row-chevron" />
         </button>)}

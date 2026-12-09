@@ -5,6 +5,7 @@ import { cashDecode, kaspaAddress, kaspaKey } from './keys'
 import { formatAmount, parseAmount, type Network } from './networks'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
+import { shortOf } from './fees'
 
 /** Kaspa through a kaspa-rest-server style API (api.kaspa.org). Schnorr P2PK only. */
 
@@ -132,12 +133,12 @@ export async function kaspaBalance(endpoint: string, owner: string, fetcher: typ
 
 type KaspaUtxo = { outpoint?: { transactionId?: string; index?: number }; utxoEntry?: { amount?: string | number; scriptPublicKey?: { scriptPublicKey?: string }; isCoinbase?: boolean } }
 
-export async function quoteKaspa(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteKaspa(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch, toSelf = false): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   let toScript: Uint8Array
   try { toScript = kaspaScript(to.includes(':') ? to : `kaspa:${to}`) } catch { throw new Error('Enter a valid Kaspa mainnet address (kaspa:…).') }
   const ownScript = kaspaScript(from)
-  if (hex.encode(toScript) === hex.encode(ownScript)) throw new Error('Enter an address other than your own.')
+  if (hex.encode(toScript) === hex.encode(ownScript) && !toSelf) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, 8)
   if (value < dust || value > 3n * 10n ** 18n) throw new Error(`Enter at least ${formatAmount(dust, 8)} KAS.`)
   await checkKaspa(endpoint, fetcher)
@@ -167,6 +168,11 @@ export async function quoteKaspa(network: Network, endpoint: string, from: strin
     const mass = kaspaMass(inputs.map((input) => input.amount), outputs)
     return { mass, fee: BigInt(Math.ceil(mass * rate)) }
   }
+  // Room for Max: every input here into one output, no change. The fee depends a little on the amount, so settle it twice.
+  const everything = candidates.reduce((sum, input) => sum + input.amount, 0n)
+  let sweepFee = 0n
+  for (let round = 0; round < 3; round++) sweepFee = feeFor(candidates, [{ amount: everything - sweepFee, script: toScript }]).fee
+  const room = { balance: everything, need: sweepFee }
   const inputs: KaspaInput[] = []
   let total = 0n
   let outputs: KaspaOutput[] = []
@@ -180,7 +186,7 @@ export async function quoteKaspa(network: Network, endpoint: string, from: strin
     if (total >= value + estimate) break
   }
   ;({ fee, mass } = feeFor(inputs, [{ amount: value, script: toScript }]))
-  if (total < value + fee) throw new Error('Insufficient KAS in the available coins to cover this amount and fee.')
+  if (total < value + fee) throw shortOf('Insufficient KAS in the available coins to cover this amount and fee.', room)
   const change = total - value - fee
   outputs = [{ amount: value, script: toScript }]
   if (change >= dust) {
@@ -196,7 +202,7 @@ export async function quoteKaspa(network: Network, endpoint: string, from: strin
   }
   const expires = Date.now() + 45_000
   return {
-    to: to.includes(':') ? to : `kaspa:${to}`, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires,
+    to: to.includes(':') ? to : `kaspa:${to}`, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires, room,
     async sign(session) {
       const key = await kaspaKey(session.mnemonic, session.account)
       let signed: ReturnType<typeof signKaspa>

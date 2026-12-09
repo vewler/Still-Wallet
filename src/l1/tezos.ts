@@ -5,6 +5,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { concat, notOwn, rest, sameWallet, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 
@@ -79,10 +80,10 @@ const gasLimit = 1_200n
 const newAccountStorage = 277n
 const costPerByte = 250n
 
-export async function quoteTezos(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteTezos(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const to = tezosDestination(recipient)
   const target = recipient.trim()
-  notOwn(from, target)
+  if (!own) notOwn(from, target)
   const value = parseAmount(amount, 6)
   const [header, balance, counter, managerKey, targetBalance] = await Promise.all([
     rest<{ hash?: string; chain_id?: string; level?: number }>(endpoint, `${head}/header`, fetcher),
@@ -109,10 +110,11 @@ export async function quoteTezos(network: Network, endpoint: string, from: strin
   const sendFee = fee(reveal ? Math.ceil(size / 2) : size)
   const burn = storage * costPerByte
   const total = revealFee + sendFee + burn
-  if (balance < value + total) throw new Error(`Insufficient tez to cover the amount and network fee${burn ? ', including 0.06425 tez to activate the new address' : ''}.`)
+  const room = { balance, need: total }
+  if (balance < value + total) throw shortOf(`Insufficient tez to cover the amount and network fee${burn ? ', including 0.06425 tez to activate the new address' : ''}.`, room)
   const expires = Date.now() + 60_000
   return {
-    to: target, value: formatAmount(value, 6), fee: formatAmount(total, 6), network, expires,
+    to: target, value: formatAmount(value, 6), fee: formatAmount(total, 6), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'tezos')

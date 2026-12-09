@@ -13,7 +13,7 @@ import * as wc from '../walletconnect'
 import { pauseSockets } from '../tor'
 import { cleanLabel, tokens } from '../tokens'
 import { currentPrompts, currentSessions, evmNetworks, hostOf, networkForChain, pauseApps, sessionAccount, solanaChain, subscribe, walletConnectUsed, walletKit, type Prompt } from '../walletconnect'
-import { OwnAddress } from './Address'
+import { MaskedAddress, OwnAddress } from './Address'
 import { hardwareNames } from '../hw/hardware'
 
 /** Plain errors only, library errors (viem dumps request bodies) get a short line. */
@@ -172,7 +172,7 @@ export function ConnectedApps({ close, offline: paused, tor = false, address = '
         <span className="input-row">
           <input className="mono" name="link" placeholder="wc:…" value={link} onChange={(event) => setLink(event.target.value)} autoCapitalize="none" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={600} />
           <button type="button" className="input-action" aria-label={t('Paste link')} onClick={async () => {
-            try { const text = await navigator.clipboard.readText(); if (text) setLink(text.trim()) } catch { setError(t('Paste isn’t allowed here. Long-press the field and paste instead.')); setTries((count) => count + 1) }
+            try { const text = await duringPrompt(() => navigator.clipboard.readText()); if (text) setLink(text.trim()) } catch { setError(t('Paste isn’t allowed here. Long-press the field and paste instead.')); setTries((count) => count + 1) }
           }}><ClipboardPaste size={18} /></button>
         </span>
       </label>
@@ -255,7 +255,14 @@ export type DappWallet = {
   withEndpoint: <T>(network: Network, signal: AbortSignal, task: (endpoint: string, wallet: Session, signal: AbortSignal) => Promise<T>) => Promise<T>
   submit: (quote: Quote) => Promise<ActivityItem>
   notify: (message: string, warn?: boolean) => void
+  /** False once Still has locked (or switched) since this session opened. */
+  stillOpen: (session: Session) => boolean
+  /** Tells the user a lock dropped what a hardware wallet signed. */
+  lockedDuringSign: () => void
 }
+
+/** Marks an app request a lock cut short. */
+const cutByLock = Symbol('locked')
 
 const chainSwitches = new Set(['wallet_switchEthereumChain', 'wallet_addEthereumChain'])
 
@@ -439,7 +446,13 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
         const risks = await spenderCheck(network, unchecked.map((grant) => grant.spender), signal)
         unchecked.forEach((grant, index) => { grant.risk = risks[index] })
       }
-      return { kind: 'transaction' as const, quote, call: decoded, grants }
+      // A contract can tell a test run from the real thing (the run sees a base fee of 0), so it can hand coins back only there.
+      // A run that shows less leaving than the transaction itself sends is a warning, never a clean result.
+      const value = call.value ? BigInt(call.value) : 0n
+      const tested = quote.simulation && !quote.simulation.failed ? quote.simulation : undefined
+      const ownTransfer = decoded?.kind === 'transfer' && (!decoded.from || decoded.from.toLowerCase() === mine.toLowerCase())
+      const hidden = Boolean(tested && ((value > 0n && -tested.native < value) || (ownTransfer && !tested.changes.some((change) => change.out))))
+      return { kind: 'transaction' as const, quote, call: decoded, grants, value, hidden }
     }
     const list = dapps.solanaTransactions(method, params)
     const solanaNetwork = networks['solana-main']
@@ -459,10 +472,10 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt])
 
-  // Solana transactions Still can't fully read, or that hand out permissions.
+  // Solana transactions Still can't fully read, that call programs it doesn't know (they can act differently than in the test run), or that hand out permissions.
   // Same for a call to a contract Still can't read, and for signed data that can move tokens or items later.
-  const unclear = (details?.kind === 'solana' && (!details.preview || details.preview.failed || details.preview.partial || details.preview.fails || details.preview.approve || details.preview.authority))
-    || (details?.kind === 'transaction' && (details.call?.kind === 'call' || details.quote.simulation?.failed || details.grants.some(riskyGrant)))
+  const unclear = (details?.kind === 'solana' && (!details.preview || details.preview.failed || details.preview.partial || details.preview.fails || details.preview.unknown > 0 || details.preview.approve || details.preview.authority))
+    || (details?.kind === 'transaction' && (details.call?.kind === 'call' || details.quote.simulation?.failed || details.hidden || details.grants.some(riskyGrant)))
     || (details?.kind === 'typed' && (details.permit || details.rights))
     || (details?.kind === 'message' && !!details.site)
 
@@ -474,6 +487,7 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       // Debug mode never signs anything, app requests included.
       if (debugOn()) throw new Error('Connected apps are paused while debug mode is on.')
       const dapps = await import('../dapps')
+      const session = wallet.session
       let result: unknown
       if (details?.kind === 'transaction') {
         const item = await wallet.submit(details.quote)
@@ -481,14 +495,22 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       } else if (method === 'personal_sign') result = await dapps.signPersonal(wallet.session, params)
       else if (method.startsWith('eth_signTypedData')) result = await dapps.signTyped(wallet.session, params, requestChain ? Number(requestChain) : undefined)
       else if (method === 'solana_signMessage') result = await dapps.signSolanaMessage(wallet.session, params)
-      else result = await wallet.withEndpoint(networks['solana-main'], AbortSignal.timeout(30_000), (endpoint, session, signal) => dapps.signSolana(session, method, params, endpoint, signal))
+      // signSolana starts its own time limit once signed, so a hardware wallet can take its time.
+      else result = await wallet.withEndpoint(networks['solana-main'], new AbortController().signal, (endpoint, session, signal) => dapps.signSolana(session, method, params, endpoint, signal))
+        .catch((problem: unknown) => { if (wallet.stillOpen(session)) throw problem; return cutByLock })
+      // Still locked while the device waited: a locked wallet hands out no signature. The request stays open for after unlock.
+      // (A transaction that already went out is still answered: its hash is public anyway.)
+      if (result === cutByLock || (!wallet.stillOpen(session) && details?.kind !== 'transaction' && method !== 'solana_signAndSendTransaction')) {
+        if (session.hardware) wallet.lockedDuringSign()
+        return
+      }
       await wc.respond(prompt, result)
       wallet.notify(details?.kind === 'transaction' || method === 'solana_signAndSendTransaction' ? t('Transaction sent') : t('Signed'), false)
       leave()
     })
   }
 
-  // A test run that went through: its balance changes replace the plain amount row.
+  // A test run that went through: its balance changes show under the transaction's own amount, never in its place.
   const sim = details?.kind === 'transaction' && details.quote.simulation && !details.quote.simulation.failed ? details.quote.simulation : undefined
   const sends = method === 'eth_sendTransaction' || method === 'solana_signAndSendTransaction'
   const title = details?.kind === 'message' ? t('Sign message') : details?.kind === 'typed' ? t('Sign data') : sends ? t('Review transaction') : t('Sign transaction')
@@ -507,12 +529,12 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
         </> : details.kind === 'typed' ? <>
           <dl className="review-list">
             {typeof details.data.domain?.name === 'string' && <div><dt>{t('Contract')}</dt><dd>{cleanLabel(details.data.domain.name, 60)}</dd></div>}
-            {typeof details.data.domain?.verifyingContract === 'string' && <div><dt>{t('Used by')}</dt><dd className="mono">{cleanLabel(details.data.domain.verifyingContract, 64)}</dd></div>}
+            {typeof details.data.domain?.verifyingContract === 'string' && <div><dt>{t('Used by')}</dt><dd className="mono"><MaskedAddress value={cleanLabel(details.data.domain.verifyingContract, 64)} /></dd></div>}
             {details.data.domain?.chainId !== undefined && <div><dt>{t('Network')}</dt><dd>{evmNetworks.get(Number(details.data.domain.chainId))?.name ?? t('Chain {id}', { id: String(details.data.domain.chainId) })}</dd></div>}
             <div><dt>{t('Type')}</dt><dd>{cleanLabel(details.data.primaryType, 60)}</dd></div>
             {details.permits.map((permit, index) => <Fragment key={`permit-${index}`}>
               <div><dt>{t('Permission')}</dt><dd>{permit.unlimited ? `${t('Unlimited')} ${permit.asset}` : permit.amount !== undefined ? `${permit.limit} ${permit.asset}` : permit.asset}</dd></div>
-              <div><dt>{t('Spender')}</dt><dd className={spenderName(permit.spender) ? undefined : 'mono'}>{spenderText(permit.spender)}{permit.risk === 'personal' ? ` · ${t('personal address')}` : ''}</dd></div>
+              <div><dt>{t('Spender')}</dt><dd className={spenderName(permit.spender) ? undefined : 'mono'}>{spenderName(permit.spender) ?? <MaskedAddress value={shortAddress(permit.spender)} />}{permit.risk === 'personal' ? ` · ${t('personal address')}` : ''}</dd></div>
               <div><dt>{t('Valid until')}</dt><dd>{permit.until && permit.until < Date.now() / 1_000 + 50 * 365 * 86_400 ? new Date(permit.until * 1_000).toLocaleDateString() : t('No end date')}</dd></div>
             </Fragment>)}
           </dl>
@@ -523,26 +545,27 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
         </> : details.kind === 'transaction' ? <>
           <dl className="review-list">
             <div><dt>{t('Network')}</dt><dd>{details.quote.network.name} · {details.quote.network.label}</dd></div>
-            <div><dt>{details.call ? t('Contract') : t('Recipient')}</dt><dd className="mono">{shortAddress(details.quote.to)}</dd></div>
-            {details.call?.kind === 'transfer' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('To')}</dt><dd className="mono">{shortAddress(details.call.to)}</dd></div>{!sim && <div><dt>{details.call.raw ? t('Amount or item') : t('Amount')}</dt><dd>{['Unlimited', 'All items', 'Removed', 'Several items'].includes(details.call.amount) ? t(details.call.amount) : details.call.amount}</dd></div>}</>}
-            {details.call?.kind === 'approve' && details.call.amount === 'Removed' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('Spender')}</dt><dd className="mono">{shortAddress(details.call.spender)}</dd></div><div><dt>{t('Limit')}</dt><dd>{t('Removed')}</dd></div></>}
+            <div><dt>{details.call ? t('Contract') : t('Recipient')}</dt><dd className="mono"><MaskedAddress value={shortAddress(details.quote.to)} /></dd></div>
+            {details.call?.kind === 'transfer' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('To')}</dt><dd className="mono"><MaskedAddress value={shortAddress(details.call.to)} /></dd></div><div><dt>{details.call.raw ? t('Amount or item') : t('Amount')}</dt><dd>{['Unlimited', 'All items', 'Removed', 'Several items'].includes(details.call.amount) ? t(details.call.amount) : details.call.amount}</dd></div></>}
+            {details.call?.kind === 'approve' && details.call.amount === 'Removed' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('Spender')}</dt><dd className="mono"><MaskedAddress value={shortAddress(details.call.spender)} /></dd></div><div><dt>{t('Limit')}</dt><dd>{t('Removed')}</dd></div></>}
             {details.call?.kind === 'call' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('Function')}</dt><dd className="mono">{details.call.selector}</dd></div></>}
             {details.grants.map((grant, index) => <Fragment key={`grant-${index}`}>
               <div><dt>{t('Permission')}</dt><dd>{grant.kind === 'all' ? `${t('All items')} · ${grant.asset}` : grant.kind === 'item' ? `${grant.amount} · ${grant.asset}` : grant.amount === 'Unlimited' ? `${t('Unlimited')} ${grant.asset}` : grant.amount.includes(' ') ? grant.amount : `${amountText(grant.amount)} ${grant.asset}`}</dd></div>
-              <div><dt>{t('Spender')}</dt><dd className={spenderName(grant.spender) ? undefined : 'mono'}>{spenderText(grant.spender)}{grant.risk === 'personal' ? ` · ${t('personal address')}` : ''}</dd></div>
+              <div><dt>{t('Spender')}</dt><dd className={spenderName(grant.spender) ? undefined : 'mono'}>{spenderName(grant.spender) ?? <MaskedAddress value={shortAddress(grant.spender)} />}{grant.risk === 'personal' ? ` · ${t('personal address')}` : ''}</dd></div>
             </Fragment>)}
-            {sim ? sim.changes.length ? sim.changes.map((change, index) => <div key={`change-${index}`}><dt>{change.out ? t('You send') : t('You get')}</dt><dd>{change.text}</dd></div>)
-              : <div><dt>{t('Balance changes')}</dt><dd>{t('None, only the network fee')}</dd></div>
-              : <div><dt>{t('You send')}</dt><dd>{details.quote.value} {details.quote.network.symbol}</dd></div>}
+            {(!sim || details.value > 0n) && <div><dt>{sim ? t('Amount') : t('You send')}</dt><dd>{details.quote.value} {details.quote.network.symbol}</dd></div>}
+            {sim && (sim.changes.length ? sim.changes.map((change, index) => <div key={`change-${index}`}><dt>{change.out ? t('You send') : t('You get')}</dt><dd>{change.text}</dd></div>)
+              : <div><dt>{t('Balance changes')}</dt><dd>{t('None, only the network fee')}</dd></div>)}
             <div><dt>{t('Network fee estimate')}</dt><dd>{details.quote.fee} {details.quote.network.symbol}</dd></div>
           </dl>
+          {details.hidden && <Notice error>{t('A test run showed less leaving your wallet than this sends. The contract may act differently for real. Only sign if you fully trust this site.')}</Notice>}
           {details.quote.simulation?.failed ? <Notice error>{t('A test run of this transaction failed. It will probably fail on chain too.')}</Notice>
             : details.grants.length ? <GrantNotice grants={details.grants} />
             : details.call?.kind === 'approve' ? <Notice>{t('This removes an app’s permission.')}</Notice>
             : details.call?.kind === 'call' && sim ? <Notice error>{t('Still test-ran this and shows the changes above, but can’t read the contract itself. Only sign on sites you trust.')}</Notice>
             : details.call?.kind === 'call' && details.call.onToken ? <Notice error>{t('This is an unusual action on a token contract. Still can’t read what it does. Only continue on sites you trust.')}</Notice>
             : details.call?.kind === 'call' ? <Notice error>{simulationChains.has(details.quote.network.chain) ? t('Still can’t show what this does. Only sign if you fully trust this site.') : t('Still can’t test-run transactions on {network}, so it can’t show what this does. Only sign if you fully trust this site.', { network: details.quote.network.name })}</Notice>
-            : <Notice>{t('This is a mainnet transaction. Once sent it can’t be recalled.')}</Notice>}
+            : details.hidden ? null : <Notice>{t('This is a mainnet transaction. Once sent it can’t be recalled.')}</Notice>}
           {details.call?.kind === 'call' && <>
             <button className="button text-button wide" onClick={() => setShowData((open) => !open)}>{showData ? t('Hide data') : t('Show data')}</button>
             {showData && <pre className="sign-box">{details.call.data}</pre>}
@@ -559,6 +582,7 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
           {details.preview?.approve && <Notice error>{t('This lets another address move your tokens later. Only approve on sites you trust.')}</Notice>}
           {!details.preview || details.preview.failed || details.preview.partial ? <Notice error>{t('Still can’t show what this does. Only sign if you fully trust this site.')}</Notice>
             : details.preview.fails ? <Notice error>{t('A test run of this transaction failed. It will probably fail on chain too.')}</Notice>
+            : details.preview.unknown > 0 ? <Notice error>{t('Still test-ran this and shows the changes above, but can’t read the other programs it uses. They may act differently for real. Only sign on sites you trust.')}</Notice>
             : !details.preview.approve && !details.preview.authority && <Notice>{t('Still shows the SOL and token changes from a test run. Only approve on sites you trust.')}</Notice>}
         </>}
       <ErrorSlot error={error} attempt={tries} />

@@ -6,6 +6,7 @@ import { networks } from '../networks'
 import { Coin, TokenIcon } from './Icons'
 import { Dialog } from './Dialog'
 import { t } from '../i18n'
+import { edgeScroll } from '../edgeScroll'
 import { useListFade } from '../listFade'
 
 function AssetIcon({ asset }: { asset: Asset }) {
@@ -98,7 +99,7 @@ function useFlip(root: RefObject<HTMLElement | null>, paused = false, search = '
 
 const where = (asset: Asset) => asset.token ? `${asset.name} · ${networks[asset.network].name}${asset.token.user && !asset.token.verified ? ` · ${t('Unverified')}` : ''}` : asset.symbol
 
-type Drag = { id: string; from: number; startY: number; dy: number; step: number }
+type Drag = { id: string; from: number; startY: number; dy: number; step: number; y: number; scrolled: number }
 
 /** Choose which coins show on Home and in what order. Saved per wallet. */
 export type TokenImports = {
@@ -138,6 +139,8 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
   const updateDrag = (next: Drag | undefined) => { dragging.current = next; setDrag(next) }
   const list = useRef<HTMLDivElement>(null)
   const body = useRef<HTMLDivElement>(null)
+  // A long list scrolls while the dragged row is held near the sheet's top or bottom edge.
+  const edge = useRef<ReturnType<typeof edgeScroll>>(undefined)
   // Search by ticker, name or network.
   const needle = searchable ? query.trim().toLowerCase() : ''
   useFlip(body, !!drag, needle)
@@ -182,7 +185,12 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
     event.currentTarget.setPointerCapture(event.pointerId)
     const rows = [...(list.current?.querySelectorAll<HTMLElement>('[data-asset]') ?? [])]
     const step = rows.length > 1 ? rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().top : rows[0]?.offsetHeight ?? 58
-    updateDrag({ id, from: order.findIndex((asset) => asset.id === id), startY: event.clientY, dy: 0, step: step || 58 })
+    updateDrag({ id, from: order.findIndex((asset) => asset.id === id), startY: event.clientY, dy: 0, step: step || 58, y: event.clientY, scrolled: 0 })
+    edge.current?.stop()
+    edge.current = edgeScroll(event.currentTarget, (delta) => {
+      const current = dragging.current
+      if (current) updateDrag(dragTo({ ...current, scrolled: current.scrolled + delta }))
+    })
     // No text selection (or its autoscroll) during a drag.
     document.documentElement.classList.add('is-reordering')
   }
@@ -190,14 +198,20 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
     const current = dragging.current
     if (!current) return
     event.preventDefault()
-    // Clamp to the first/last slot.
+    updateDrag(dragTo({ ...current, y: event.clientY }))
+    edge.current?.move(event.clientY)
+  }
+  // Clamp to the first/last slot.
+  function dragTo(current: Drag): Drag {
     const min = -current.from * current.step
     const max = (order.length - 1 - current.from) * current.step
-    updateDrag({ ...current, dy: Math.max(min, Math.min(max, event.clientY - current.startY)) })
+    return { ...current, dy: Math.max(min, Math.min(max, current.y - current.startY + current.scrolled)) }
   }
   // Release, cancel, lost capture or focus moving to search all drop the row where it is.
   function endDrag() {
     document.documentElement.classList.remove('is-reordering')
+    edge.current?.stop()
+    edge.current = undefined
     const current = dragging.current
     if (!current) return
     const to = slot(current)

@@ -15,7 +15,7 @@ import { gatewayOrigin, api } from './api'
 import { addressFor, formatAmount, l1Chains, networks, parseAmount, utxoChains, type Addresses, type Network } from './networks'
 import { tokenById, tokenPriceIds, type Token } from './tokens'
 import { type ActivityItem } from './storage'
-import { checkQuoteFee, feeTooHigh } from './fees'
+import { checkQuoteFee, feeTooHigh, sendAll, sendEverything, shortOf, type Room } from './fees'
 import { torState } from './torState'
 import { checkSpender, simulateEvm, type Simulation, type SpenderRisk } from './simulate'
 import { evmAccount, solanaKeypair, type Session } from './vault'
@@ -313,7 +313,9 @@ export type Quote = {
   rent?: string
   destinationTag?: number
   kind?: ActivityItem['kind']
-  receive?: { amount: string; minimum: string; symbol: string; network?: string; slippage?: number; auto?: boolean; impact?: number; market?: number; unchecked?: boolean }
+  receive?: { amount: string; minimum: string; symbol: string; network?: string; slippage?: number; auto?: boolean; impact?: number; market?: number; unchecked?: boolean
+    /** Swaps with Monero: the exchange (Exolix), and whether the rate floats until the coins arrive. */
+    exchange?: string; floating?: boolean }
   /** Who receives the coins in a swap, shown on review. */
   via?: string
   /** Swaps: the coin or token id that comes in, so it can join Home. */
@@ -321,7 +323,7 @@ export type Quote = {
   /** Cross-chain swaps: seconds until the coins arrive. */
   eta?: number
   /** Cross-chain swaps: `to` is a one-time deposit address (with this memo, on chains that need one). */
-  deposit?: { memo?: string }
+  deposit?: { memo?: string; trade?: string }
   /** Connected app that asked for this transaction. */
   app?: string
   /** The network fee is as big as the amount or bigger: review takes a second tap. */
@@ -330,27 +332,36 @@ export type Quote = {
   bigFee?: boolean
   /** EVM: what a test run of this exact transaction changed for the wallet. Missing where the network or node can't test-run. */
   simulation?: Simulation
+  /** The balance this transfer spends from and what it needs besides the amount. Max is worked out from it. */
+  room?: Room
   network: Network
   expires: number
   sign: (session: Session) => Promise<SignedTransfer>
 }
 
-/** A transfer ready to review. The fee is checked against the chain's ceiling whichever chain builds it. */
-export async function quoteTransfer(network: Network, endpoint: string, addresses: Addresses, recipient: string, amount: string, signal: AbortSignal, asset?: string, tag = ''): Promise<Quote> {
-  return checkQuoteFee(await buildTransfer(network, endpoint, addresses, recipient, amount, signal, asset, tag))
+/**
+ * A transfer ready to review. The fee is checked against the chain's ceiling whichever chain builds it.
+ * `sendAll` as the amount sends everything the coin's own balance can (tokens fill in their balance in the form instead).
+ * `own` lets the recipient be this wallet: only for working out Max before there's a recipient, such a quote is never signed.
+ */
+export async function quoteTransfer(network: Network, endpoint: string, addresses: Addresses, recipient: string, amount: string, signal: AbortSignal, asset?: string, tag = '', own = false): Promise<Quote> {
+  if (amount !== sendAll) return checkQuoteFee(await buildTransfer(network, endpoint, addresses, recipient, amount, signal, asset, tag, own))
+  if (asset) throw new Error('Select an asset on the chosen network.')
+  const balance = await getBalance(network, endpoint, addresses, signal)
+  return checkQuoteFee(await sendEverything(balance, network.decimals, network.symbol, (value) => buildTransfer(network, endpoint, addresses, recipient, value, signal, undefined, tag, own)))
 }
 
-async function buildTransfer(network: Network, endpoint: string, addresses: Addresses, recipient: string, amount: string, signal: AbortSignal, asset?: string, tag = ''): Promise<Quote> {
+async function buildTransfer(network: Network, endpoint: string, addresses: Addresses, recipient: string, amount: string, signal: AbortSignal, asset?: string, tag = '', own = false): Promise<Quote> {
   const token = asset ? tokenById(asset) : undefined
   if (asset && (!token || token.network !== network.id)) throw new Error('Select an asset on the chosen network.')
   if (network.chain === 'monero') throw new Error('Monero transfers need the unlocked wallet.')
-  if (utxoChains.has(network.chain)) return (await import('./ledgerTransfers')).quoteBitcoin(network, endpoint, addressFor(network, addresses), recipient, amount, privateFetch(signal))
-  if (network.chain === 'sui') return (await import('./sui')).quoteSui(network, endpoint, addresses.sui, recipient, amount, privateFetch(signal))
-  if (network.chain === 'aptos') return (await import('./aptos')).quoteAptos(network, endpoint, addresses.aptos, addresses.aptosPublicKey, recipient, amount, privateFetch(signal))
-  if (network.chain === 'kaspa') return (await import('./kaspa')).quoteKaspa(network, endpoint, addresses.kaspa, recipient, amount, privateFetch(signal))
-  if (network.chain === 'tron') return (await import('./tron')).quoteTron(network, endpoint, addresses.tron, recipient, amount, token, privateFetch(signal))
-  if (l1Chains.has(network.chain)) return (await import('./l1/index')).l1Quote(network, endpoint, addressFor(network, addresses), recipient, amount, tag, privateFetch(signal))
-  if (network.chain === 'xrp') return (await import('./ledgerTransfers')).quoteXrp(network, endpoint, addresses.xrp, recipient, amount, tag, privateFetch(signal))
+  if (utxoChains.has(network.chain)) return (await import('./ledgerTransfers')).quoteBitcoin(network, endpoint, addressFor(network, addresses), recipient, amount, privateFetch(signal), own)
+  if (network.chain === 'sui') return (await import('./sui')).quoteSui(network, endpoint, addresses.sui, recipient, amount, privateFetch(signal), own)
+  if (network.chain === 'aptos') return (await import('./aptos')).quoteAptos(network, endpoint, addresses.aptos, addresses.aptosPublicKey, recipient, amount, privateFetch(signal), own)
+  if (network.chain === 'kaspa') return (await import('./kaspa')).quoteKaspa(network, endpoint, addresses.kaspa, recipient, amount, privateFetch(signal), own)
+  if (network.chain === 'tron') return (await import('./tron')).quoteTron(network, endpoint, addresses.tron, recipient, amount, token, privateFetch(signal), own)
+  if (l1Chains.has(network.chain)) return (await import('./l1/index')).l1Quote(network, endpoint, addressFor(network, addresses), recipient, amount, tag, privateFetch(signal), own)
+  if (network.chain === 'xrp') return (await import('./ledgerTransfers')).quoteXrp(network, endpoint, addresses.xrp, recipient, amount, tag, privateFetch(signal), own)
   const decimals = token?.decimals ?? network.decimals
   const value = parseAmount(amount, decimals)
   const display = formatAmount(value, decimals)
@@ -358,7 +369,7 @@ async function buildTransfer(network: Network, endpoint: string, addresses: Addr
     let to: ReturnType<typeof address>
     try { to = address(recipient.trim()) } catch { throw new Error('Enter a valid Solana address.') }
     const from = address(addresses.solana)
-    if (from === to) throw new Error('Enter an address other than your own.')
+    if (from === to && !own) throw new Error('Enter an address other than your own.')
     const client = await solanaClient(network, endpoint, signal)
     const [{ value: lifetime }, { value: balance }, { value: [recipientAccount] }] = await Promise.all([
       client.getLatestBlockhash({ commitment: 'confirmed' }).send(),
@@ -395,10 +406,12 @@ async function buildTransfer(network: Network, endpoint: string, addresses: Addr
     const messageBase64 = getBase64Decoder().decode(transaction.messageBytes) as TransactionMessageBytesBase64
     const { value: fee } = await client.getFeeForMessage(messageBase64, { commitment: 'confirmed' }).send()
     if (fee === null) throw new Error('The Solana fee quote expired. Request another quote.')
-    if (balance < (token ? 0n : value) + fee + rent) throw new Error('Insufficient SOL to cover this transfer and any token account rent.')
+    // Room for Max: the coin itself only, a token's rent and fee come out of SOL next to it.
+    const room = token ? undefined : { balance, need: fee + rent }
+    if (balance < (token ? 0n : value) + fee + rent) throw room ? shortOf('Insufficient SOL to cover this transfer and any token account rent.', room) : new Error('Insufficient SOL to cover this transfer and any token account rent.')
     const expires = Date.now() + 30_000
     return {
-      to, value: display, fee: formatAmount(fee, 9), network, expires, asset,
+      to, value: display, fee: formatAmount(fee, 9), network, expires, asset, room,
       rent: rent ? formatAmount(rent, 9) : undefined,
       async sign(session) {
         const key = session.hardware ? undefined : await solanaKeypair(session.mnemonic, session.account)
@@ -437,7 +450,7 @@ async function buildTransfer(network: Network, endpoint: string, addresses: Addr
     if (BigInt(to) === 0n) throw new Error('Zero address.')
   } catch { throw new Error('Enter a valid Ethereum-format address with the correct checksum.') }
   const from = getAddress(addresses.ethereum)
-  if (from === to) throw new Error('Enter an address other than your own.')
+  if (from === to && !own) throw new Error('Enter an address other than your own.')
   if (token && to === getAddress(token.contract)) throw new Error(`That is the ${token.symbol} contract itself. Tokens sent there are lost; use the recipient's wallet address.`)
   const client = await evmClient(network, endpoint, signal)
   const request = token ? {
@@ -505,10 +518,11 @@ export async function quoteEvm(network: Network, client: Awaited<ReturnType<type
   // The limit can't burn money by itself (unused gas isn't charged), the price and tip can. The review also flags a fee that's big in money.
   if (price > ceiling || tip > ceiling) throw new Error(feeTooHigh)
   const fee = gas * price + extra[0] + extra[1]
-  if (balance < transaction.value + fee) throw new Error(`Insufficient ${network.symbol} to cover the amount and network fee.`)
+  const room = { balance, need: fee }
+  if (balance < transaction.value + fee) throw shortOf(`Insufficient ${network.symbol} to cover the amount and network fee.`, room)
   const expires = Date.now() + 45_000
   return {
-    ...details, fee: formatAmount(fee, network.decimals), network, expires, highFee: transaction.value > 0n && fee >= transaction.value, simulation,
+    ...details, fee: formatAmount(fee, network.decimals), network, expires, highFee: transaction.value > 0n && fee >= transaction.value, simulation, room,
     async sign(session) {
       if (await client.getTransactionCount({ address: from, blockTag: 'pending' }) !== nonce) {
         throw new Error('Your pending transactions changed. Request another quote.')

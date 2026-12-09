@@ -188,7 +188,7 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
   }
   const swapClass = swapIn ? 'form lock-card--in' : 'form'
 
-  return <Dialog title={titles[step]} step={step === 'forgot' || step === 'recover' ? 'unlock' : step} titleFade={fadeTitle.current} anchorBottom={swapIn} close={close} busy={busy || unlocked || step === 'done'} back={back}>
+  return <Dialog title={titles[step]} step={step === 'forgot' || step === 'recover' ? 'unlock' : step} titleFade={fadeTitle.current} anchorBottom={swapIn} fade={step} close={close} busy={busy || unlocked || step === 'done'} back={back}>
     {step === 'forgot' && <div className={swapClass}>
       {/* Invisible copy of the unlock text + field keeps the blue button exactly where Unlock was. */}
       <div className="swap-stack">

@@ -4,6 +4,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { concat, notOwn, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 
@@ -56,10 +57,10 @@ export function nearRecipient(recipient: string) {
   if (!accountPattern.test(to) || to.length < 2) throw new Error('Enter a valid NEAR account (name.near or a 64-character implicit account).')
 }
 
-export async function quoteNear(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteNear(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   if (!accountPattern.test(to) || to.length < 2) throw new Error('Enter a valid NEAR account (name.near or a 64-character implicit account).')
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   const implicit = /^[a-f\d]{64}$/.test(to) || /^0x[a-f\d]{40}$/.test(to)
   const value = parseAmount(amount, 24)
   const publicKey = hex.decode(from)
@@ -74,12 +75,13 @@ export async function quoteNear(network: Network, endpoint: string, from: string
   // A transfer (with account creation for new implicit accounts) burns under 1 Tgas.
   const fee = BigInt(price.result?.gas_price ?? '100000000') * 10n ** 12n
   const locked = BigInt(account.storage_usage ?? 0) * storagePrice
-  if (BigInt(account.amount ?? '0') < value + fee + locked) throw new Error(`Insufficient NEAR. ${formatAmount(locked, 24)} NEAR stays locked for account storage.`)
+  const room = { balance: BigInt(account.amount ?? '0'), need: fee + locked }
+  if (room.balance < value + fee + locked) throw shortOf(`Insufficient NEAR. ${formatAmount(locked, 24)} NEAR stays locked for account storage.`, room)
   const transaction = nearTransaction(from, publicKey, BigInt(key.result.nonce) + 1n, to, base58.decode(key.result.block_hash), value)
   const hash = sha256(transaction)
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 24), fee: formatAmount(fee, 24), network, expires,
+    to, value: formatAmount(value, 24), fee: formatAmount(fee, 24), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const secret = await l1PrivateKey(session.mnemonic, session.account, 'near')

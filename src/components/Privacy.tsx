@@ -21,7 +21,7 @@ function useScrolledHeader() {
 }
 import { t, tx, useLanguage } from '../i18n'
 
-const updated = 'December 8, 2026'
+const updated = 'December 9, 2026'
 
 /** Privacy policy. Keep in sync with what the app does. */
 export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
@@ -58,6 +58,7 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
         <li><strong>Network servers.</strong> By default your requests go to the Still host, which passes them on to the chain providers. While it does that it can see your IP address and what the request asks for, like any server you connect to. It doesn’t log or store either, and it doesn’t pass your IP address on. Providers get the wallet addresses, swap quotes and signed transactions in those requests, arriving from a Cloudflare server near you. To keep your IP address from the Still host as well, turn on <strong>Route through Tor</strong> in <strong>Settings</strong>. If you set a custom RPC under <strong>Networks</strong>, requests for that network skip the Still host and go straight to your RPC, which then sees your IP address. You can pause requests in <strong>Settings</strong>.</li>
         <li><strong>Helius.</strong> The Still host forwards Solana requests to Helius. Those requests can contain your Solana address and signed transactions, but not your IP address.</li>
         <li><strong>NEAR Intents.</strong> Only if you swap between coins or networks. The Still host forwards the quote request, which contains the coins, the amount and your wallet addresses for receiving and refunds, but not your IP address. Swaps on the same network on Ethereum and Base use Uniswap contracts through the network servers.</li>
+        <li><strong>Exolix.</strong> Only if you swap with Monero. The Still host asks Exolix for a rate and sets up the swap. That request contains the coins, the amount and your wallet addresses for receiving and refunds, but not your IP address. Exolix sees your deposit and your payout address, like any swap service. It asks for no ID, but if its checks flag the coins it can hold the swap and ask where they came from.</li>
         <li><strong>Block explorers.</strong> To find tokens your wallet already holds, the Still host asks public explorers (Blockscout, Routescan and TronGrid) about your address. They don’t get your IP address.</li>
         <li><strong>WalletConnect.</strong> Only if you connect an app under <strong>Connected apps</strong>. Your device then talks to the WalletConnect relay directly, so it sees your IP address. Messages between Still and the app are end-to-end encrypted. Still turns off WalletConnect analytics.</li>
         <li><strong>Tor.</strong> Only if you turn on <strong>Route through Tor</strong> in <strong>Settings</strong>. Every request then goes through the Tor network, so the Still host and the providers see a Tor address instead of your IP address. Your device reaches Tor through a public Snowflake bridge, which sees your IP address but only encrypted traffic. Connected apps are paused while Tor is on.</li>
@@ -85,14 +86,14 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
   </div>
 }
 
-const termsUpdated = new Date('2026-12-03T12:00:00Z')
+const termsUpdated = new Date('2026-12-09T12:00:00Z')
 
 const terms: [heading: string, body: string][] = [
   ['What Still is', 'Still is a self-custody crypto wallet that runs in your browser, made by ow2 and developed by vewler. There is no sign-up and no account. Still never holds your coins, keys or recovery phrase, so we can’t move, freeze or recover your funds.'],
   ['Still is still in testing', 'Still is still being tested and can have bugs. Don’t put a lot of money in it, only amounts you can afford to lose.'],
   ['Your keys are your responsibility', 'You alone keep your recovery phrase and password safe. Anyone with your recovery phrase can take your funds, and if you lose it nobody can get your wallet back. Write it down on paper and keep it private.'],
   ['Transactions are final', 'You check and sign every transaction yourself. Transactions on a blockchain can’t be reversed, so always check the address, network and amount before you send. You pay the network fee. Still adds no fee of its own.'],
-  ['Swaps', 'Swaps run through services we don’t run: NEAR Intents for swaps between coins and networks, and Uniswap for some swaps on the same network. Prices can move between the quote and the swap, and these services can be slow, fail or refuse a swap.'],
+  ['Swaps', 'Swaps run through services we don’t run: NEAR Intents for swaps between coins and networks, Exolix for swaps with Monero, and Uniswap for some swaps on the same network. Prices can move between the quote and the swap, and these services can be slow, fail or refuse a swap. Exolix can hold a swap and ask where the coins came from if its checks flag them.'],
   ['Mainnet only, no buying', 'Still only works with real coins on mainnet. It doesn’t sell crypto and has no buy with card. Still is not a bank, exchange or broker and doesn’t give financial advice.'],
   ['Other services', 'Still connects to network providers, market data services and, if you use them, apps through WalletConnect. Their own terms apply. Prices and balances can be late or wrong, so don’t rely on them alone.'],
   ['Privacy', 'Still is privacy first: no sign-up, no tracking, no analytics. The {link} explains what is stored and what is sent.'],
@@ -177,6 +178,7 @@ const faq: [question: string, answer: string][] = [
   ['Which networks are supported?', 'More than 40 networks, all on mainnet: Bitcoin, Ethereum, Solana, Litecoin, Monero, XRP Ledger, BNB Chain, Tron, Dogecoin, TON and more, plus popular stablecoins and other tokens. The full list is under Networks in Settings.'],
   ['Does Still charge fees?', 'No. You only pay the network fee, which is shown on the review screen before you sign.'],
   ['How do swaps work?', 'Swaps between coins and networks use NEAR Intents: you send your coins to a one-time deposit address and the new coins land in this wallet, usually within a few minutes. Swaps on the same network on Ethereum and Base use Uniswap v2. You choose the max slippage (0.5% to 3%, or Auto), and Still warns you when a swap gets much less than the market price.'],
+  ['Can I swap Monero?', 'Yes. NEAR Intents doesn’t support Monero, so swaps with Monero go through Exolix. It asks for no ID, swaps at a fixed rate and only holds a swap if its checks flag the coins. You send to a one-time deposit address and the new coins land in this wallet, usually within 10 to 30 minutes.'],
   ['Can I use my own RPC?', 'Yes. Open Networks in Settings and add a custom RPC URL for any network. Leave it blank to use the Still gateway.'],
   ['What does account protection do?', 'When it’s on, five wrong passwords in a row erase the wallet from this device. Only turn it on if your recovery phrase is backed up.'],
   ['Does Still track me?', 'No. There are no analytics, ads or trackers. The Privacy Policy lists what gets stored and what gets sent.'],

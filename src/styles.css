@@ -52,6 +52,8 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 button:disabled { cursor: default; opacity: .4; }
 a { color: inherit; text-decoration: none; }
 :focus-visible { outline: var(--focus); outline-offset: 2px; }
+/* Rings only while using the keyboard. Chrome also shows one on a clicked button after any key press (screenshot keys), main.tsx sets data-keys. */
+:root:not([data-keys]) :focus-visible { outline: none; }
 h1, h2, h3, p, dl, dd { margin: 0; }
 svg { flex-shrink: 0; }
 .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
@@ -62,7 +64,9 @@ svg { flex-shrink: 0; }
 .up { color: var(--green); }
 .danger-text { color: var(--danger) !important; }
 .center { text-align: center; }
-.redacted { letter-spacing: .08em; }
+/* Hidden balance dots: a bullet's middle sits lower than a digit's middle (Inter), lift them to where the number sits (measured on Home) */
+.redacted { position: relative; top: -.035em; letter-spacing: .08em; }
+.dots { position: relative; top: -.05em; }
 
 /* Brand (used by the landing page) */
 .brand { display: inline-flex; align-items: center; gap: 10px; white-space: nowrap; }
@@ -121,8 +125,8 @@ svg { flex-shrink: 0; }
 .account--open .account-edit { transform: rotate(180deg); }
 :root:has(dialog[open]:is(.dialog--closing, .dialog--leaving)) .account--open .account-edit { transform: none; }
 .header-icons { display: flex; align-items: center; gap: 10px; }
-/* Phone buttons are 44px, so the old 4px gap keeps the same spacing */
-:root[data-layout='phone'] .header-icons { gap: 4px; }
+/* Phone and one column desktop: same 2px gap as the Tokens refresh + manage buttons under them, so the icons line up */
+:root[data-layout='phone'] .header-icons { gap: 2px; }
 
 .app-main { flex: 1; padding: 4px var(--gutter) calc(var(--tabbar) + env(safe-area-inset-bottom) + 8px); outline: none; }
 
@@ -324,6 +328,15 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .field textarea { resize: vertical; line-height: 1.5; }
 .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--edge); outline: none; }
 .field-note { color: var(--quiet); font-size: 13px; line-height: 1.5; }
+/* Amount: 25%, 50% and Max on the label line as plain text, the one that filled the field turns white. 44px tall to tap, grown up into the gap, never over the field. */
+.amount-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.amount-head label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.amount-picks { display: flex; flex: none; align-items: center; margin: -7px -10px -7px 0; }
+.amount-pick { position: relative; display: grid; place-items: center; min-width: 44px; height: 30px; padding: 0 10px; color: var(--muted); font-size: 13px; font-weight: 500; transition: color .15s; -webkit-tap-highlight-color: transparent; }
+.amount-pick::after { content: ''; position: absolute; inset: -14px 0 0; }
+.amount-pick--on { color: var(--text); }
+.amount-pick .label-swap { animation-name: fade-in; }
+:root[data-layout='desktop']:where(:not([data-touch])) .amount-pick:not(:disabled):hover { color: var(--text); }
 .address-field { font-size: 13px !important; }
 .address-input { position: relative; display: block; }
 .address-text { display: flex; align-items: center; min-height: 50px; padding: 12px 14px; border: 1px solid transparent; border-radius: var(--r); background: var(--card); color: var(--text); font-weight: 400; line-height: 1.5; word-break: break-all; }
@@ -398,6 +411,8 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .toast svg { flex: none; color: var(--green); }
 .toast--warn svg { color: var(--danger); }
 .toast.visible { opacity: 1; transform: translate(-50%, 0); }
+/* The toast is a popover in the top layer (above open sheets), drop the browser's popover box. */
+.toast[popover] { top: auto; right: auto; margin: 0; border: 0; color: var(--text); overflow: visible; }
 .update-banner { position: fixed; z-index: 39; left: 50%; transform: translateX(-50%); bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 64px); border-radius: 999px !important; }
 
 .app-body { display: flex; flex-direction: column; flex: 1; min-width: 0; }
@@ -657,7 +672,7 @@ button.text-link { padding: 0; }
 .charts-range { grid-template-columns: repeat(4, minmax(44px, auto)); }
 .charts-range button { min-height: 32px; padding: 0 10px; font-size: 13px; }
 .chart-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
-.chart-card { display: grid; gap: 12px; padding: 16px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--stroke); animation: rise-in .27s var(--ease-out) backwards; }
+.chart-card { display: grid; gap: 12px; padding: 16px; border-radius: var(--radius); background: var(--card); animation: rise-in .27s var(--ease-out) backwards; }
 .chart-card header { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .chart-name { display: grid; flex: 1; min-width: 0; line-height: 1.3; }
 .chart-name strong { font-size: 15px; font-weight: 640; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -683,7 +698,7 @@ button.text-link { padding: 0; }
 @keyframes shimmer { to { background-position: -200% 0; } }
 .chart-empty { display: grid; place-items: center; height: 110px; color: var(--muted); font-size: 13px; }
 /* Whole card opens the full chart */
-.chart-card { position: relative; transition: background .15s, border-color .15s, transform .12s ease; }
+.chart-card { position: relative; transition: background .15s, transform .12s ease; }
 .chart-hit { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
 .chart-hit:focus-visible { outline-offset: -2px; }
 .chart-card .chart-empty .text-link { position: relative; z-index: 2; }
@@ -778,7 +793,7 @@ button.text-link { padding: 0; }
 /* Picker dropdown (replaces <select>) */
 .picker { position: relative; }
 .picker-button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 14px 8px 10px; border-radius: var(--r); border: 1px solid transparent; background: var(--card); color: var(--text); text-align: left; transition: border-color .15s, background .15s; }
-.picker.open .picker-button, .picker-button:focus-visible { border-color: var(--edge); outline: none; }
+.picker.open .picker-button, :root[data-keys] .picker-button:focus-visible { border-color: var(--edge); outline: none; }
 .picker-button .coin, .picker-list .coin, .picker-button .token-icon, .picker-list .token-icon { width: 32px; height: 32px; flex: none; }
 .picker-text { display: grid; flex: 1; min-width: 0; line-height: 1.25; }
 .picker-text strong { font-size: 15px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -801,6 +816,11 @@ button.text-link { padding: 0; }
 /* Inline validation message (see main.tsx) */
 .field[data-error] input, .field[data-error] textarea { border-color: var(--danger); }
 .field[data-error]::after { content: attr(data-error); display: block; color: #ffb3b3; font-size: 13px; font-weight: 400; animation: shake .4s ease, fade-in .15s ease; }
+/* Same error again: no fade, only the shake replays. */
+.field[data-error].field--shake-a::after { animation: shake-a .4s ease; }
+.field[data-error].field--shake-b::after { animation: shake-b .4s ease; }
+@keyframes shake-a { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
+@keyframes shake-b { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
 /* Touch targets 44px+ on phones */
 :root[data-layout='phone'] .round-button.small, :root[data-layout='phone'] .icon-button.small { width: 44px; height: 44px; }
 :root[data-layout='phone'] .picker--compact .picker-button { min-height: 44px; padding: 0 2px 0 12px; }
@@ -906,7 +926,7 @@ html, body { overscroll-behavior-y: contain; }
 /* Flip pay and receive. Centered between the two boxes: the bottom margin pulls up over the "You receive" label row. */
 .swap-flip { position: relative; z-index: 1; display: grid; place-items: center; width: 36px; height: 36px; margin: -4px auto -27px; border-radius: 50%; border: 3px solid var(--surface); background: var(--card-hover); color: var(--muted); transition: color .15s, background .15s, transform .25s var(--ease-out); }
 .swap-arrow { transform-box: fill-box; transform-origin: center; transition: transform .42s cubic-bezier(.2, .8, .2, 1); }
-.swap-flip:focus-visible { color: var(--text); }
+:root[data-keys] .swap-flip:focus-visible { color: var(--text); }
 @media (hover: hover) and (pointer: fine) { .swap-flip:hover { color: var(--text); background: var(--raised-hover); } }
 .picker-float.closing .picker-list { animation: picker-out .15s ease-in forwards; }
 @keyframes picker-out { to { opacity: 0; transform: translateY(-4px); } }
@@ -966,6 +986,9 @@ div.manage-row:not(.is-sorting) { transition: background .15s, box-shadow .2s; }
 .lock-card.lock-card--swap { animation: pane-up .34s var(--ease-out) backwards; }
 /* Steps come up from the bottom both ways, never from the side (user rule). */
 .lock-card.lock-card--back { animation-name: pane-up; }
+/* Every step's title sits on the same line, so it only crossfades: this cancels the card's rise (same time and ease), the card's fade still plays. */
+.lock-card.lock-card--swap > h1 { animation: pane-hold .34s var(--ease-out) backwards; }
+@keyframes pane-hold { from { transform: translateY(-22px); } }
 /* Lock form <-> forgot menu: no slide. Blue button stays put, everything else just fades. */
 .lock-card.lock-card--quiet { animation: none; }
 .lock-card--in > :is(h1, .field, .lock-intro, .dialog-intro, .swap-stack) { animation: fade-in .3s ease backwards; }
@@ -1023,8 +1046,10 @@ svg.unlocking { overflow: visible; }
 /* No coins: the top card folds away and the "No coins" note shows. First add grows it back like any other add. */
 .manage-bg { transition: transform .3s cubic-bezier(.3, 1.1, .4, 1), opacity .2s; }
 .manage-list:has(> .manage-empty.shown) > .manage-bg { transform: scaleY(0); opacity: 0; }
-/* iPhone: the keyboard strip shows the root background, match the sheet while one is open */
-:root:has(dialog[open]), :root:has(dialog[open]) body { background: var(--surface); }
+/* iPhone: the keyboard strip shows the root background, match the sheet while a field in it is typed in (Dialog.tsx followKeyboard).
+   Only then: on every sheet open it made the lock screen and the sides of a phone on its side flash lighter. */
+:root.sheet-typing, :root.sheet-typing body { background: var(--surface); }
+:root, body { transition: background-color .25s ease; }
 /* Phones: small amounts skip the blur (a dozen blurs at once dropped frames), the big balance keeps it */
 .home--mask-anim .mask-swap:not(.mask-swap--hero), .home--mask-anim .mask-row { animation-name: mask-swap-lite; }
 @keyframes mask-swap-lite { 0% { opacity: 0; transform: translateY(-3px); } }
@@ -1047,7 +1072,7 @@ svg.unlocking { overflow: visible; }
 :root[data-layout='desktop']:where(:not([data-touch])) .back-link:hover, :root[data-layout='desktop']:where(:not([data-touch])) .text-link:hover { color: var(--text); text-decoration-color: currentColor; }
 :root[data-layout='desktop']:where(:not([data-touch])) .emoji-tabs button:hover { background: #ffffff08; }
 :root[data-layout='desktop']:where(:not([data-touch])) .emoji-picker .emoji-grid button:hover { background: var(--card-hover); }
-:root[data-layout='desktop']:where(:not([data-touch])) .chart-card:has(.chart-hit:hover) { background: var(--card); border-color: #303038; }
+:root[data-layout='desktop']:where(:not([data-touch])) .chart-card:has(.chart-hit:hover) { background: var(--card-hover); }
 /* Full chart view */
 :root[data-layout='desktop'] .dialog:has(.chart-view) { width: min(600px, calc(100% - 32px)); }
 /* Mouse/trackpad: sidebar layout at any width (data-layout comes from main.tsx) */
@@ -1136,6 +1161,12 @@ svg.unlocking { overflow: visible; }
   .app-main { max-width: var(--content-max); }
   .app-header { padding-inline: max(40px, calc((100% - var(--content-max)) / 2 + 40px)); }
 }
+/* One column Home (up to 999px): header icons sit right above the Tokens refresh + manage buttons, same gap and right edge */
+@media (max-width: 999px) {
+  :root[data-layout='desktop'] .header-icons { gap: 2px; }
+  :root[data-layout='desktop'] .header-icons .round-button::after { inset: -8px -1px; }
+}
+@media (max-width: 675px) { :root[data-layout='desktop'] .app-header { padding-inline: 16px; } }
 /* Narrow phones: gap between the charts title and range picker */
 .charts-page .page-title { gap: 12px; }
 @media (max-width: 420px) {
@@ -1163,7 +1194,7 @@ svg.unlocking { overflow: visible; }
   .address-input .reveal-button::after { inset: -11px -12px -11px -14px; }
   .own-address .reveal-button::after { inset: -8px; }
   .header-icons .round-button::after { inset: -8px -5px; }
-  :root[data-layout='phone'] .header-icons .round-button::after { inset: -8px -2px; }
+  :root[data-layout='phone'] .header-icons .round-button::after { inset: -8px -1px; }
   /* Phone sheet X: grows up and out to the corner, not down over the list that scrolls under it */
   :root[data-layout='phone'] .dialog-head .icon-button::after { inset: -10px -10px 0 -6px; }
   :root[data-layout='phone'] .dialog-head .dialog-lead .icon-button::after { inset: -10px -6px 0 -10px; }
@@ -1260,12 +1291,17 @@ svg.unlocking { overflow: visible; }
 .app.app--leaving { animation: fade-out .2s ease-out forwards; pointer-events: none; }
 .lock-top { animation: fade-in .3s ease-out backwards; }
 .lock-screen.lock-screen--leaving { animation: fade-out .2s ease-out forwards; pointer-events: none; }
-.lock-screen { position: relative; }
+/* Own background: nothing under it can show through when a sheet opens on the lock screen. */
+.lock-screen { position: relative; background: var(--bg); }
 .lock-card.lock-card--ghost { position: absolute; margin: 0; pointer-events: none; }
 .lock-card--ghost, .lock-card--ghost * { animation: none !important; transition: none !important; }
 /* Send fields: closed rows (asset, contact, tag, memo) give their gap back, so the open fields sit 14px apart like every other form row.
    In a grid a 0 high row keeps its gap; in a flex column the slot's -14px margin takes it back. */
 .form.form--flow { display: flex; flex-direction: column; }
+/* Same in Receive, New contact, the RPC sheet and the Wallets list. An error row keeps its gap there like in every other form (28px over the button). */
+.form--flow > .error-slot { --slot-gap: 0px; }
+.dialog-pane:has(> .add-wallet-slot) { display: flex; flex-direction: column; }
+.dialog-pane:has(> .add-wallet-slot) > .wallet-list { margin-bottom: 0; }
 /* Mouse hover where it was missing: dropdown buttons, wallet rows, chart range / chart type, the Networks card Manage link */
 :root[data-layout='desktop']:where(:not([data-touch])) .picker-button:hover { background: var(--card-hover); }
 :root[data-layout='desktop']:where(:not([data-touch])) .picker--compact .picker-button:hover { background: none; color: var(--text); }
@@ -1287,3 +1323,18 @@ svg.unlocking { overflow: visible; }
 /* A wrapped address splits into even lines, never one letter left alone. */
 .address-text.mono { text-wrap: balance; }
 .row-text .glide small { display: block; }
+/* Phone in the background: the wallet is covered so the app switcher picture (and the first frame back) shows no balances (useWallet auto-lock). */
+:root.app-covered body, :root.app-covered dialog, :root.app-covered dialog::backdrop { visibility: hidden; }
+/* Touch: the last few tap areas under 44px, grown into the empty space around them only (never over a neighbor), nothing looks different. */
+@media (pointer: coarse) {
+  .emoji-grid button, .emoji-tabs button { position: relative; }
+  /* Emoji grid: half the 6px gap on each side. Group tabs: up into the bar's padding. */
+  .emoji-grid button::after { content: ''; position: absolute; inset: -4px; }
+  .emoji-tabs button::after { content: ''; position: absolute; inset: -4px -2px; }
+  .swap-flip::after { inset: -8px; }
+}
+/* Toast while a sheet is open: top of the screen, under the status bar, comes down from the top edge. */
+.toast.toast--top { top: calc(env(safe-area-inset-top) + 12px); bottom: auto; transform: translate(-50%, -8px); }
+.toast.toast--top.visible { transform: translate(-50%, 0); }
+/* Hide addresses: a filled address field is blurred until you tap into it. */
+.field input.address-blur:not(:focus) { color: transparent; -webkit-text-fill-color: transparent; text-shadow: 0 0 9px var(--text); }

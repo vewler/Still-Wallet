@@ -6,6 +6,7 @@ import type { HDKey } from '@scure/bip32'
 import { base58Decode, bitcoinCashAddress, bitcoinCashKey, cashDecode, hash160, zcashAddress, zcashKey } from './keys'
 import { formatAmount, parseAmount, type Network } from './networks'
 import type { Quote } from './rpc'
+import { shortOf } from './fees'
 
 /** Bitcoin Cash and transparent Zcash: legacy P2PKH coins whose signatures commit to input amounts,
  *  so no previous transactions are needed (BIP-143 with FORKID for BCH, ZIP-244 for Zcash). */
@@ -171,7 +172,7 @@ export function forkRecipient(network: Network, recipient: string) {
   try { params.recipient(recipient) } catch { throw new Error(`Enter a valid ${params.name} mainnet address.`) }
 }
 
-export async function quoteFork(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteFork(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch, own = false): Promise<Quote> {
   const params = forks[network.chain as keyof typeof forks]
   if (!params) throw new Error('Unsupported network.')
   const { name, symbol } = params
@@ -179,7 +180,7 @@ export async function quoteFork(network: Network, endpoint: string, from: string
   try { toScript = params.recipient(recipient) } catch { throw new Error(`Enter a valid ${name} mainnet address.`) }
   const to = recipient.trim()
   const ownScript = params.recipient(from)
-  if (hex.encode(toScript) === hex.encode(ownScript)) throw new Error('Enter an address other than your own.')
+  if (hex.encode(toScript) === hex.encode(ownScript) && !own) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, 8)
   if (value < params.dust || value > 10n ** 17n) throw new Error(`Enter at least ${formatAmount(params.dust, 8)} ${symbol}.`)
   const [unspent, height] = await Promise.all([
@@ -198,6 +199,8 @@ export async function quoteFork(network: Network, endpoint: string, from: string
     return true
   }).sort((a, b) => b.value - a.value).slice(0, 24)
   if (!candidates.length) throw new Error(`There is no confirmed ${symbol} to spend from this address.`)
+  // Room for Max: every input here into one output, no change.
+  const room = { balance: candidates.reduce((sum, utxo) => sum + BigInt(utxo.value), 0n), need: params.fee(candidates.length, 1) }
   const inputs: Input[] = []
   let total = 0n
   let fee = 0n
@@ -211,14 +214,14 @@ export async function quoteFork(network: Network, endpoint: string, from: string
   if (total < value + fee) {
     // Without change the fee can be lower.
     fee = params.fee(inputs.length, 1)
-    if (total < value + fee) throw new Error(`Insufficient confirmed ${symbol} in the available inputs to cover this amount and fee.`)
+    if (total < value + fee) throw shortOf(`Insufficient confirmed ${symbol} in the available inputs to cover this amount and fee.`, room)
   }
   change = total - value - fee
   if (change < params.dust) { fee += change; change = 0n }
   const outputs: Output[] = [{ script: toScript, value }, ...(change ? [{ script: ownScript, value: change }] : [])]
   const expires = Date.now() + 45_000
   return {
-    to, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires,
+    to, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires, room,
     async sign(session) {
       const key = await params.key(session.mnemonic, session.account)
       let signed: { raw: string; id: string }

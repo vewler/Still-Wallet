@@ -1,5 +1,6 @@
 import { base58 } from '@scure/base'
 import { getAddress, type Hex } from 'viem'
+import { duringPrompt } from '../prompts'
 
 /**
  * Ledger devices, spoken to directly over USB (WebHID). Every command is a small binary message (an APDU) that goes
@@ -69,6 +70,8 @@ function ok(reply: { data: Uint8Array; status: number }, app: LedgerApp) {
 /** Name and version of what's open on the device. "BOLOS" is the home screen. */
 export async function openApp(send: Send) {
   const reply = await send(0xb0, 0x01, 0, 0)
+  // A locked screen answers 5515 (6982 or 6b0c on some firmware): the PIN is the problem, not the app.
+  if ([0x5515, 0x6b0c, 0x6982].includes(reply.status)) throw new Error(messages.locked)
   if (reply.status !== done || reply.data[0] !== 1) return { name: '', version: '' }
   const nameLength = reply.data[1]
   const name = ascii(reply.data.subarray(2, 2 + nameLength))
@@ -238,7 +241,7 @@ async function connect<T>(task: (send: Send) => Promise<T>): Promise<T> {
   }
   let device = mine(await usb.getDevices())
   if (!device) {
-    try { device = mine(await usb.requestDevice({ filters: [{ vendorId: vendor }] })) } catch { /* Closed without a pick, or no tap to show it on. */ }
+    try { device = mine(await duringPrompt(() => usb.requestDevice({ filters: [{ vendorId: vendor }] }))) } catch { /* Closed without a pick, or no tap to show it on. */ }
   }
   if (!device) throw new Error(messages.none)
   if (!device.opened) {

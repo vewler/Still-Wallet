@@ -19,14 +19,14 @@ function setDim(opacity: number | null, speed = '0s') {
 // Pin the page while a sheet is open. iOS Safari ignores overflow: hidden and scrolls when the keyboard opens, so fix the body and restore the scroll after.
 let pageLocks = 0
 let pageScroll = 0
+let stopKeyboard: (() => void) | undefined
 function lockPage() {
   if (pageLocks++ > 0) return
   pageScroll = window.scrollY
   // Desktop honors overflow: hidden. Pinning there slid the page under the sticky header.
   if (document.documentElement.dataset.layout === 'desktop') document.documentElement.style.overflow = 'hidden'
   else Object.assign(document.body.style, { position: 'fixed', top: `-${pageScroll}px`, left: '0', right: '0' })
-  // Safari paints the strip under the keyboard from theme-color, match the sheet gray.
-  themeColor()?.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--surface').trim() || '#101013')
+  stopKeyboard = followKeyboard()
 }
 function unlockPage() {
   if (--pageLocks > 0) return
@@ -35,8 +35,58 @@ function unlockPage() {
     window.scrollTo(0, pageScroll)
   }
   document.documentElement.style.overflow = ''
-  themeColor()?.setAttribute('content', pageTheme)
+  stopKeyboard?.()
+  stopKeyboard = undefined
 }
+
+// A text field in a sheet has the keyboard up.
+const typing = () => !!document.activeElement?.closest('dialog[open]') && !!document.activeElement.matches('input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"]), textarea, [contenteditable]')
+/**
+ * Phones, while a sheet is open: the keyboard.
+ * - The sheet sits on top of the keyboard (--keyboard) and never gets taller than what is left (--viewport), so its main button can be reached with the keyboard up.
+ * - Safari paints the strip under the keyboard from theme-color and the root background, those turn to the sheet gray only while a field is being typed in.
+ *   Switching them on open made the lock screen and the sides of a phone on its side flash lighter, and the status bar change color, every time a sheet opened or closed.
+ */
+function followKeyboard() {
+  const root = document.documentElement
+  const viewport = window.visualViewport
+  let frame = 0
+  const update = () => {
+    frame = 0
+    const on = typing()
+    root.classList.toggle('sheet-typing', on)
+    themeColor()?.setAttribute('content', on ? getComputedStyle(root).getPropertyValue('--surface').trim() || '#101013' : pageTheme)
+    if (!viewport || root.dataset.layout !== 'phone') return
+    // What the keyboard covers of the layout viewport. Small differences are the browser bars, not a keyboard.
+    const covered = Math.round(window.innerHeight - viewport.height - viewport.offsetTop)
+    if (on && covered > 80) {
+      root.style.setProperty('--keyboard', `${covered}px`)
+      root.style.setProperty('--viewport', `${Math.round(viewport.height)}px`)
+    } else {
+      root.style.removeProperty('--keyboard')
+      root.style.removeProperty('--viewport')
+    }
+  }
+  const later = () => { if (!frame) frame = requestAnimationFrame(update) }
+  // Focus moves right after a tap, the keyboard size comes in over the next frames.
+  const focus = () => { update(); later() }
+  document.addEventListener('focusin', focus)
+  document.addEventListener('focusout', later)
+  viewport?.addEventListener('resize', later)
+  viewport?.addEventListener('scroll', later)
+  return () => {
+    cancelAnimationFrame(frame)
+    document.removeEventListener('focusin', focus)
+    document.removeEventListener('focusout', later)
+    viewport?.removeEventListener('resize', later)
+    viewport?.removeEventListener('scroll', later)
+    root.classList.remove('sheet-typing')
+    root.style.removeProperty('--keyboard')
+    root.style.removeProperty('--viewport')
+    themeColor()?.setAttribute('content', pageTheme)
+  }
+}
+
 /** The page under an open sheet changed (unlock lands on Home): it starts at the top once the sheet is gone, not where the old page was scrolled to. */
 export function resetPageScroll() {
   pageScroll = 0
@@ -56,6 +106,107 @@ function afterClose(dialog: HTMLElement, close: () => void) {
   window.setTimeout(finish, 1000)
 }
 
+/**
+ * Toasts and other notes live in the top layer as manual popovers, so they can show above an open sheet (a z-index can't go over a modal dialog).
+ * The last element put into the top layer is drawn on top, so a note is put back in when it shows and when a sheet opens over it.
+ */
+const notes = new Set<HTMLElement>()
+const canPop = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype
+export function keepOnTop(element: HTMLElement | null) {
+  if (!element || !canPop) return () => {}
+  element.setAttribute('popover', 'manual')
+  notes.add(element)
+  raise(element)
+  return () => { notes.delete(element); if (element.matches(':popover-open')) element.hidePopover() }
+}
+function raise(element: HTMLElement) {
+  if (!canPop || !element.isConnected) return
+  try {
+    if (element.matches(':popover-open')) element.hidePopover()
+    element.showPopover()
+    // Read the style once, so a fade that starts right after starts from where it is (hidden), not from nothing.
+    void getComputedStyle(element).opacity
+  } catch { /* Not in the document anymore. */ }
+}
+/** Put a note on top of every open sheet. */
+export function raiseNote(element: HTMLElement | null) { if (element && notes.has(element)) raise(element) }
+function raiseNotes() { notes.forEach(raise) }
+
+/**
+ * Back (iPhone edge swipe, the browser's back button) closes the top sheet with its normal animation and stays on the page.
+ * Each time a sheet opens on a touch device the app adds one history entry with the same address; back takes it off and closes the sheet.
+ * A sheet that closes any other way takes its entry back off quietly. Mouse computers keep the plain behaviour.
+ */
+const SHEET = 'still-sheet'
+let sheets = 0
+let entry = false
+let skipPops = 0
+let pushAfterSkip = false
+let backTimer = 0
+const onEntry = () => (history.state as { sheet?: string } | null)?.sheet === SHEET
+const touch = () => document.documentElement.dataset.touch !== undefined
+function pushEntry() { history.pushState({ sheet: SHEET }, ''); entry = true }
+function sheetOpened() {
+  if (sheets++ > 0 || !touch()) return
+  // Closed and opened again before the old entry was taken off: keep using it.
+  if (backTimer) { clearTimeout(backTimer); backTimer = 0; if (entry && onEntry()) { flushWaiting(); return } }
+  if (skipPops) { pushAfterSkip = true; return }
+  if (!onEntry()) pushEntry()
+  else entry = true
+}
+function sheetClosed() {
+  if (--sheets > 0) return
+  if (!entry) return
+  backTimer = window.setTimeout(() => {
+    backTimer = 0
+    if (sheets) { flushWaiting(); return }
+    const mine = entry && onEntry()
+    entry = false
+    if (!mine) { flushWaiting(); return }
+    skipPops++
+    history.back()
+  }, 0)
+}
+// Page changes asked for while a closed sheet's entry is still being taken off. They wait for that back to land,
+// else the late back undid them (About opened from Settings stayed on the /settings address).
+const waiting: (() => void)[] = []
+function flushWaiting() { waiting.splice(0).forEach((run) => run()) }
+/** Runs `change` now, or right after a closed sheet's back entry is gone if that is still on its way. */
+export function afterSheetBack(change: () => void) {
+  if (!backTimer && !skipPops) { change(); return }
+  waiting.push(change)
+  // Never held for long, in case the back never lands.
+  window.setTimeout(flushWaiting, 600)
+}
+/** The page address was changed while a sheet's entry is on top: that entry is the page's now, leave it there. */
+export function sheetEntryTaken() { entry = false }
+/** For a link inside an open sheet: replace the sheet's entry instead of adding one on top of it. */
+export function onSheetEntry() { return entry && onEntry() }
+/** First thing on every popstate. True when the back belonged to a sheet: the page must stay as it is. */
+export function sheetBack() {
+  if (skipPops) {
+    skipPops--
+    if (pushAfterSkip) { pushAfterSkip = false; if (sheets) pushEntry() }
+    if (!skipPops) flushWaiting()
+    return true
+  }
+  if (!sheets || !entry) return false
+  entry = false
+  const open = openSheets()
+  const top = open[open.length - 1]
+  if (!top) return true
+  // A busy sheet (sending, saving) can't close: put the entry back, nothing changes.
+  if (top.getAttribute('closedby') === 'none') { pushEntry(); return true }
+  top.dispatchEvent(new Event('cancel', { cancelable: true }))
+  // Something is still open after that back: a dropdown in the sheet took the back and only the list closed,
+  // or a second sheet (a Connected apps request, the settings note) closed over this one. It keeps a back entry of its own.
+  if (openSheets().length) pushEntry()
+  return true
+}
+const openSheets = () => [...document.querySelectorAll<HTMLDialogElement>('dialog[open]')].filter((dialog) => !dialog.classList.contains('dialog--closing') && !dialog.classList.contains('dialog--leaving') && !dialog.closest('.sheet-under'))
+/** Back came while the last sheet is already closing (a second quick back): the page may change, the sheet finishes its own close. */
+export function sheetsClosing() { return sheets > 0 && !openSheets().length }
+
 /** Close the top sheet with the same animation as its X. For Cancel/Done buttons inside a sheet. */
 export function closeAnimated(close: () => void) {
   const sheets = document.querySelectorAll<HTMLDialogElement>('dialog[open]')
@@ -70,8 +221,10 @@ const themeColor = () => document.querySelector<HTMLMetaElement>('meta[name="the
 const pageTheme = themeColor()?.content ?? '#09090b'
 
 /** Modal sheet. When the title/step changes the content slides and the sheet resizes to fit. */
-export function Dialog({ title, close, busy = false, step, back = false, lead, className, morph, titleFade = false, anchorBottom = false, exitFade = false, children }: {
+export function Dialog({ title, close, busy = false, step, back = false, lead, className, morph, titleFade = false, anchorBottom = false, exitFade = false, fade, children }: {
   title: string; close: () => void; busy?: boolean; step?: string; back?: boolean; className?: string
+  /** Content that changes inside one step (the button stays where it is): when this changes, the old content and title fade out over the new. */
+  fade?: string
   /** Step change into or out of this step: the old step fades out under the new one rising in, and the title crossfades. */
   exitFade?: boolean
   /** New title just fades in (no rise). */
@@ -102,20 +255,18 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     // Every step change that doesn't morph: the old step fades out on top while the new one rises in, so the sheet is never blank for a frame.
     const fading = !morphing
     const old = fading ? measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)') : undefined
-    let ghost: HTMLElement | undefined
-    if (old) {
-      ghost = old.cloneNode(true) as HTMLElement
-      ghost.className = 'dialog-pane dialog-pane--ghost'
-      ghost.setAttribute('aria-hidden', 'true')
-      ghost.inert = true
-      const box = measure.current!.getBoundingClientRect()
-      const rect = old.getBoundingClientRect()
-      Object.assign(ghost.style, { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
-    }
+    const ghost = old ? ghostOf(old) : undefined
     // The old title stays a moment to fade out under the new one.
     swap.current = { key: paneKey, morph: morphing, rects, ghost, title: (morphing || fading) && shownTitle.current !== title ? shownTitle.current : undefined,
       leadIn: !!lead && !shownLead.current, leadOut: !lead ? shownLead.current : undefined }
   }
+  // Same step, other content (unlock <-> forgot password in the landing sheet): no pane change, but the old content still fades out on top.
+  const shownFade = useRef(fade)
+  if (fade !== shownFade.current && swap.current.key === paneKey && !swap.current.morph) {
+    const old = measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)')
+    swap.current = { ...swap.current, ghost: old ? ghostOf(old, anchorBottom) : undefined, title: shownTitle.current !== title ? shownTitle.current : undefined }
+  }
+  shownFade.current = fade
   shownTitle.current = title
   shownLead.current = lead
   lastExitFade.current = exitFade
@@ -127,7 +278,18 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: stepTime(ref.current!) * .55, easing: 'ease-out', fill: 'forwards' })
     animation.onfinish = () => ghost.remove()
     return () => { animation.cancel(); ghost.remove() }
-  }, [paneKey])
+  }, [paneKey, fade])
+  /** A copy of the old step, laid over the new one where the old one was (from the bottom when the sheet keeps its bottom still). */
+  function ghostOf(old: HTMLElement, fromBottom = false) {
+    const ghost = old.cloneNode(true) as HTMLElement
+    ghost.className = 'dialog-pane dialog-pane--ghost'
+    ghost.setAttribute('aria-hidden', 'true')
+    ghost.inert = true
+    const box = measure.current!.getBoundingClientRect()
+    const rect = old.getBoundingClientRect()
+    Object.assign(ghost.style, fromBottom ? { bottom: `${box.bottom - rect.bottom}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` } : { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
+    return ghost
+  }
   useLayoutEffect(() => {
     const rects = swap.current.rects
     if (!rects) return
@@ -171,11 +333,39 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     // showModal() focuses the X and shows a focus ring, focus the sheet instead.
     if (document.activeElement?.closest('.dialog-head')) dialog.focus({ preventScroll: true })
     lockPage()
+    sheetOpened()
+    raiseNotes()
     // A heavy first render (QR code, long lists) can use up most of the open animation before the first frame is shown, so the sheet seemed to just appear.
     // Hold the box and the dim at their start until a frame has been painted, then let them run.
     const opening = dialog.getAnimations({ subtree: true }).filter((animation) => !(animation instanceof CSSTransition) && (animation.effect as KeyframeEffect | null)?.target === dialog)
     opening.forEach((animation) => animation.pause())
-    let hold = requestAnimationFrame(() => { hold = requestAnimationFrame(() => opening.forEach((animation) => { if (animation.playState === 'paused') animation.play() })) })
+    const play = () => opening.forEach((animation) => { if (animation.playState === 'paused') animation.play() })
+    let hold = 0
+    if (document.documentElement.dataset.layout === 'phone') {
+      // Phones (WebKit): the sheet's rows only get drawn once it slides into view, and that frame can take 50ms+.
+      // The open kept running meanwhile, so the first frame shown was already halfway up and the sheet seemed to just appear.
+      // So the first frame after the hold moves at most one 60Hz frame's worth: a slow frame holds the open back instead of skipping ahead.
+      // After that, up to two frames' worth, so a phone that draws 30 frames a second (iPhone in Low Power Mode) still opens in the usual time.
+      let last = 0
+      let shown = 0
+      const step = (now: number) => {
+        if (last) {
+          let done = true
+          const most = shown++ < 1 ? 1000 / 60 : 1000 / 30
+          for (const animation of opening) {
+            if (animation.playState !== 'paused') continue
+            const end = Number(animation.effect?.getComputedTiming().endTime ?? 0)
+            const next = Math.min(Number(animation.currentTime ?? 0) + Math.min(now - last, most), end)
+            if (next >= end) animation.finish()
+            else { animation.currentTime = next; done = false }
+          }
+          if (done) return
+        }
+        last = now
+        hold = requestAnimationFrame(step)
+      }
+      hold = requestAnimationFrame(() => { hold = requestAnimationFrame(step) })
+    } else hold = requestAnimationFrame(() => { hold = requestAnimationFrame(play) })
     // The inside rides with the box: entry animations in the content finish at once, only the box and the dim animate open.
     const opened = performance.now()
     let frame = 0
@@ -201,7 +391,7 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       }
     }
     dialog.addEventListener('close', closed)
-    return () => { dialog.removeEventListener('close', closed); cancelAnimationFrame(frame); cancelAnimationFrame(hold); dialog.close(); unlockPage() }
+    return () => { dialog.removeEventListener('close', closed); cancelAnimationFrame(frame); cancelAnimationFrame(hold); dialog.close(); unlockPage(); sheetClosed() }
   }, [])
 
   // Phones: leave the keyboard to the browser. Scrolling to the field ourselves made the sheet overshoot.

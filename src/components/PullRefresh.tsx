@@ -51,10 +51,12 @@ export function PullRefresh({ enabled, refreshing, refresh, settled }: { enabled
       const dx = event.touches[0].clientX - start.x
       if (!pulling) {
         // A tap wiggles a few px. Wait until the finger really travels before it counts as a pull.
-        if (Math.hypot(dx, dy) < slop) { if (dy > 0) event.preventDefault(); return }
+        if (Math.hypot(dx, dy) < slop) { if (dy > 0 && event.cancelable) event.preventDefault(); return }
         // Only a downward drag from the top counts.
         if (dy <= 0 || Math.abs(dx) > dy) { start = null; return }
         pulling = true
+        // This move too: one let through and Chrome started its own scroll (and stretch) next to the pull.
+        if (event.cancelable) event.preventDefault()
         // Pulling again while it spins picks up from the open gap, so nothing jumps.
         const from = latest.current.loading ? unstretch(hold) : 0
         start = { x: event.touches[0].clientX, y: event.touches[0].clientY - from }
@@ -62,7 +64,7 @@ export function PullRefresh({ enabled, refreshing, refresh, settled }: { enabled
         velocity = 0
         return
       }
-      event.preventDefault()
+      if (event.cancelable) event.preventDefault()
       distance = Math.max(0, dy)
       const y = event.touches[0].clientY
       const elapsed = event.timeStamp - last.time

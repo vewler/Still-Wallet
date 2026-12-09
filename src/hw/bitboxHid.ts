@@ -1,4 +1,5 @@
 import { problems } from './driver'
+import { duringPrompt } from '../prompts'
 
 /**
  * The USB side of the BitBox02 library (it asks for these four by name). WebHID only. The library's own version takes
@@ -50,7 +51,7 @@ export async function getWebHIDDevice(vendorId: number, productId: number, close
   const mine = (list: HidDevice[]) => list.find((device) => device.vendorId === vendorId && device.productId === productId)
   let device = mine(await usb.getDevices())
   if (!device) {
-    try { device = mine(await usb.requestDevice({ filters: [{ vendorId, productId }] })) } catch { /* Closed without a pick, or no tap to show it on. */ }
+    try { device = mine(await duringPrompt(() => usb.requestDevice({ filters: [{ vendorId, productId }] }))) } catch { /* Closed without a pick, or no tap to show it on. */ }
   }
   if (!device) { failure.message = 'No BitBox02 was found. Plug it in, unlock it and try again.'; return null }
   if (!device.opened) {

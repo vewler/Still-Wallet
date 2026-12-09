@@ -1,5 +1,22 @@
 import type { Network } from '../networks'
 
+/* A device request open right now (waiting for the user to read and press its button): auto-lock waits for it. */
+let devicesOpen = 0
+const deviceDone = new Set<() => void>()
+export const deviceOpen = () => devicesOpen > 0
+/** Runs once no device request is open anymore. Returns a stop. */
+export function afterDevice(listener: () => void) {
+  deviceDone.add(listener)
+  return () => { deviceDone.delete(listener) }
+}
+export async function holdDevice<T>(task: () => Promise<T>): Promise<T> {
+  devicesOpen++
+  try { return await task() } finally {
+    devicesOpen--
+    if (!devicesOpen) for (const listener of [...deviceDone]) { deviceDone.delete(listener); listener() }
+  }
+}
+
 /**
  * What Still keeps about a hardware wallet: only public things, read from the device once when it's added.
  * The keys stay on the device, which shows and signs every transaction itself.

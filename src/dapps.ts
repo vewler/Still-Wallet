@@ -163,10 +163,10 @@ export function describeCall(call: EvmCall, chainId: number) {
       return { kind: 'approve' as const, label: 'Token permission', spender: address(word(1)), amount: amount(word(2), asset, MAX_UINT160), token: asset?.symbol, raw: !asset, selector }
     }
     if (selector === '0xa9059cbb') return { kind: 'transfer' as const, label: 'Token transfer', to: address(word(0)), amount: amount(word(1)), token: token?.symbol, raw, selector }
-    if (selector === '0x23b872dd') return { kind: 'transfer' as const, label: 'Token transfer', to: address(word(1)), amount: amount(word(2)), token: token?.symbol, raw, selector }
-    if (selector === '0x42842e0e' || selector === '0xb88d4fde') return { kind: 'transfer' as const, label: 'Item transfer', to: address(word(1)), amount: `#${number(word(2))}`, token: undefined, raw: false, selector }
-    if (selector === '0xf242432a') return { kind: 'transfer' as const, label: 'Item transfer', to: address(word(1)), amount: `${number(word(3))} × #${number(word(2))}`, token: undefined, raw: false, selector }
-    if (selector === '0x2eb2c2d6') return { kind: 'transfer' as const, label: 'Item transfer', to: address(word(1)), amount: 'Several items', token: undefined, raw: false, selector }
+    if (selector === '0x23b872dd') return { kind: 'transfer' as const, label: 'Token transfer', from: address(word(0)), to: address(word(1)), amount: amount(word(2)), token: token?.symbol, raw, selector }
+    if (selector === '0x42842e0e' || selector === '0xb88d4fde') return { kind: 'transfer' as const, label: 'Item transfer', from: address(word(0)), to: address(word(1)), amount: `#${number(word(2))}`, token: undefined, raw: false, selector }
+    if (selector === '0xf242432a') return { kind: 'transfer' as const, label: 'Item transfer', from: address(word(0)), to: address(word(1)), amount: `${number(word(3))} × #${number(word(2))}`, token: undefined, raw: false, selector }
+    if (selector === '0x2eb2c2d6') return { kind: 'transfer' as const, label: 'Item transfer', from: address(word(0)), to: address(word(1)), amount: 'Several items', token: undefined, raw: false, selector }
   } catch { /* Unknown layout. */ }
   // Something other than a plain transfer or approval on a token contract: worth a second look.
   return { kind: 'call' as const, label: 'Contract call', selector, data, onToken: Boolean(token) }
@@ -383,6 +383,13 @@ export async function signSolana(session: Session, method: string, params: Param
   if (method === 'solana_signAllTransactions') return { transactions: (await Promise.all(list.map((entry) => signOne(session, entry)))).map((entry) => entry.transaction) }
   const signed = await signOne(session, list[0])
   if (method === 'solana_signTransaction') return signed
-  const sent = await solanaRpc<string>(endpoint, 'sendTransaction', [signed.transaction, { encoding: 'base64', preflightCommitment: 'confirmed' }], signal)
+  signal.throwIfAborted()
+  // The time limit starts once it's signed: reading it on a hardware wallet's screen can take a while.
+  // The send's own check (preflight) refuses it if the app's blockhash ran out in the meantime.
+  const sent = await solanaRpc<string>(endpoint, 'sendTransaction', [signed.transaction, { encoding: 'base64', preflightCommitment: 'confirmed' }], AbortSignal.any([signal, AbortSignal.timeout(30_000)]))
+    .catch((problem: unknown) => {
+      if (problem instanceof Error && /blockhash not found|block height exceeded/i.test(problem.message)) throw new Error('This request ran out of time before it was confirmed. Nothing was sent. Try again in the app.')
+      throw problem
+    })
   return { signature: sent }
 }

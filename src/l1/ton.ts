@@ -4,6 +4,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { base64, concat, fromBase64, notOwn, rest, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 
@@ -225,10 +226,10 @@ export async function tonBalance(endpoint: string, owner: string, fetcher: Fetch
   return BigInt((await walletInfo(endpoint, owner, fetcher)).balance ?? 0)
 }
 
-export async function quoteTon(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteTon(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const target = parseTon(recipient)
   const to = formatTon(target, target.bounceable)
-  notOwn(hex.encode(parseTon(from).hash), hex.encode(target.hash))
+  if (!own) notOwn(hex.encode(parseTon(from).hash), hex.encode(target.hash))
   if (utf8(memo).length > 120) throw new Error('Keep the comment under 120 bytes.')
   const value = parseAmount(amount, 9)
   const info = await walletInfo(endpoint, from, fetcher)
@@ -243,11 +244,12 @@ export async function quoteTon(network: Network, endpoint: string, from: string,
   const estimate = deploy ? undefined : await rest<{ ok?: boolean; result?: { source_fees?: Record<string, number> } }>(endpoint, '/v2/estimateFee', fetcher, JSON.stringify({ address: from, body: base64(toBoc(draft.body)), ignore_chksig: true }))
   const fees = estimate?.result?.source_fees
   const fee = fees ? BigInt(Object.values(fees).reduce((sum, part) => sum + (Number(part) || 0), 0)) * 12n / 10n : 15_000_000n
-  if (balance < value + fee) throw new Error('Insufficient TON to cover the amount and network fee.')
+  const room = { balance, need: fee }
+  if (balance < value + fee) throw shortOf('Insufficient TON to cover the amount and network fee.', room)
   const expires = Date.now() + 60_000
   const validUntil = Math.floor(Date.now() / 1000) + 180
   return {
-    to, value: formatAmount(value, 9), fee: formatAmount(fee, 9), network, expires,
+    to, value: formatAmount(value, 9), fee: formatAmount(fee, 9), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'ton')

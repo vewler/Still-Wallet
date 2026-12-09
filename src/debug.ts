@@ -3,6 +3,7 @@ import { tokenById } from './tokens'
 import { clearDebugData, openDebugData, saveDebugData, type ActivityItem } from './storage'
 import type { Prices, Quote } from './rpc'
 import { t } from './i18n'
+import { sendAll } from './fees'
 
 /** Debug mode: made up balances and transfers for trying the app. Nothing here signs, broadcasts or touches the vault.
  *  Saved encrypted with the wallet key and only read after unlock, so it can't be turned on or changed from outside the wallet.
@@ -175,20 +176,22 @@ function enough(network: Network, sell: string, amount: bigint, cost: bigint) {
   }
 }
 
-export function debugSend(network: Network, addresses: Addresses, to: string, text: string, asset?: string, tag?: string): Quote {
+/** `sendAll` sends all of the fake coin but its fee, `own` allows this wallet's address (only to work out Max). */
+export function debugSend(network: Network, addresses: Addresses, to: string, text: string, asset?: string, tag?: string, own = false): Quote {
   const sell = asset ?? network.id
   const recipient = to.trim()
   // The shapes a real send would refuse are refused here too.
   const shape = network.chainId !== undefined ? /^0x[\da-fA-F]{40}$/ : addressShapes[network.chain]
   if (recipient.length < 20 || /\s/.test(recipient) || (shape && !shape.test(recipient))) throw new Error(t('Enter a valid {network} address.', { network: network.name }))
-  if (recipient.toLowerCase() === addressFor(network, addresses).toLowerCase()) throw new Error('Enter an address other than your own.')
-  const amount = units(text, decimalsOf(sell))
-  if (!amount) throw new Error('Enter an amount greater than zero.')
+  if (recipient.toLowerCase() === addressFor(network, addresses).toLowerCase() && !own) throw new Error('Enter an address other than your own.')
   const cost = fee(network)
+  const amount = text === sendAll && !asset ? debugAmount(sell) - cost : units(text, decimalsOf(sell))
+  if (amount <= 0n) throw new Error(text === sendAll ? t('Insufficient {symbol} to cover the amount and network fee.', { symbol: network.symbol }) : 'Enter an amount greater than zero.')
   enough(network, sell, amount, cost)
   const quote: Quote = {
     to: recipient, value: formatAmount(amount, decimalsOf(sell)), fee: formatAmount(cost, network.decimals), asset,
     destinationTag: network.chain === 'xrp' && tag ? Number(tag) : undefined, network, expires: Date.now() + 60_000, sign: refuse,
+    room: asset ? undefined : { balance: debugAmount(sell), need: cost },
   }
   made.set(quote, { sell, amount, fee: cost })
   return quote
@@ -213,11 +216,14 @@ export function debugSwap(addresses: Addresses, sell: string, buy: string, text:
   // Like the real thing: Uniswap for same-network swaps on Ethereum and Base, NEAR Intents for the rest.
   const router = network.id === target.id ? uniswapRouters[network.id] : undefined
   const cross = network.id !== target.id
+  // Swaps with Monero go through Exolix.
+  const monero = network.chain === 'monero' || target.chain === 'monero'
   const symbol = tokenById(buy)?.symbol ?? target.symbol
   const quote: Quote = {
     to: router ?? addressFor(network, addresses), value: formatAmount(amount, decimalsOf(sell)), fee: formatAmount(cost, network.decimals), asset: tokenById(sell) ? sell : undefined,
-    kind: 'swap', buy, network, expires: Date.now() + 60_000, sign: refuse, via: router ? undefined : 'NEAR Intents deposit', eta: router ? undefined : 120,
-    receive: { amount: formatAmount(receive, decimals), minimum: formatAmount(minimum, decimals), symbol, network: cross ? target.name : undefined, slippage: bps, auto: !slippage, unchecked: !(sellPrice && buyPrice) },
+    kind: 'swap', buy, network, expires: Date.now() + 60_000, sign: refuse, room: tokenById(sell) ? undefined : { balance: debugAmount(sell), need: cost }, via: router ? undefined : monero ? 'Exolix deposit' : 'NEAR Intents deposit', eta: router ? undefined : monero ? undefined : 120,
+    receive: monero ? { amount: formatAmount(receive, decimals), minimum: formatAmount(receive, decimals), symbol, network: target.name, exchange: 'Exolix', floating: false, unchecked: !(sellPrice && buyPrice) }
+      : { amount: formatAmount(receive, decimals), minimum: formatAmount(minimum, decimals), symbol, network: cross ? target.name : undefined, slippage: bps, auto: !slippage, unchecked: !(sellPrice && buyPrice) },
   }
   made.set(quote, { sell, buy, amount, fee: cost, receive })
   return quote

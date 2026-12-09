@@ -9,6 +9,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { concat, notOwn, rest, sameWallet, type Fetcher } from './common'
 
 /** Cardano Icarus (CIP-3) BIP32-Ed25519 keys, CIP-1852 paths, like Eternl, Lace and Yoroi. */
@@ -140,10 +141,10 @@ export async function cardanoBalance(endpoint: string, owner: string, fetcher: F
   return BigInt((await addressInfo(endpoint, owner, fetcher)).balance ?? '0')
 }
 
-export async function quoteCardano(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteCardano(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher, toSelf = false): Promise<Quote> {
   const target = cardanoDecode(recipient)
   const to = recipient.trim()
-  notOwn(from, to)
+  if (!toSelf) notOwn(from, to)
   const value = parseAmount(amount, 6)
   if (value < minimumOutput) throw new Error('Cardano needs at least 1 ADA per transfer.')
   const [info, tip, params] = await Promise.all([
@@ -162,6 +163,15 @@ export async function quoteCardano(network: Network, endpoint: string, from: str
   const own = cardanoDecode(from)
   const ttl = slot + 7200
   const dummy: [Uint8Array, Uint8Array] = [new Uint8Array(32), new Uint8Array(64)]
+  // Room for Max: the plain ADA coins (up to 100) into one output, no change. The fee is never set under the first guess below.
+  const sweepInputs = utxos.slice(0, 100)
+  const everything = sweepInputs.reduce((sum, utxo) => sum + utxo.value, 0n)
+  let sweepFee = 200_000n
+  for (let round = 0; round < 3 && everything > sweepFee; round++) {
+    const needed = a * BigInt(cardanoTransaction(cardanoBody(sweepInputs, [[target, everything - sweepFee]], sweepFee, ttl), [dummy]).length) + b
+    sweepFee = needed > 200_000n ? needed : 200_000n
+  }
+  const room = { balance: everything, need: sweepFee }
   let fee = 200_000n
   let inputs: Input[] = []
   let outputs: [Uint8Array, bigint][] = []
@@ -174,7 +184,7 @@ export async function quoteCardano(network: Network, endpoint: string, from: str
       inputs.push(utxo)
       total += utxo.value
     }
-    if (total < value + fee) throw new Error(info.utxo_set?.some((utxo) => utxo.asset_list?.length) ? 'Insufficient ADA to cover the amount and network fee. Some of your ADA sits with tokens and can’t be sent on its own.' : 'Insufficient ADA to cover the amount and network fee.')
+    if (total < value + fee) throw shortOf(info.utxo_set?.some((utxo) => utxo.asset_list?.length) ? 'Insufficient ADA to cover the amount and network fee. Some of your ADA sits with tokens and can’t be sent on its own.' : 'Insufficient ADA to cover the amount and network fee.', room)
     const change = total - value - fee
     // Change too small for its own output goes to the fee.
     const paid = change >= minimumOutput ? fee : total - value
@@ -189,7 +199,7 @@ export async function quoteCardano(network: Network, endpoint: string, from: str
   const hash = blake2b(bodyBytes, { dkLen: 32 })
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires,
+    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const { payment, stake } = cardanoKeys(session.mnemonic, session.account)

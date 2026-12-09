@@ -2,7 +2,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha3_256 } from '@noble/hashes/sha3.js'
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import { formatAmount, parseAmount, type Network } from './networks'
-import { checkFee } from './fees'
+import { checkFee, shortOf } from './fees'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 import { aptosAddress, aptosKey } from './vault'
@@ -92,10 +92,10 @@ export function aptosRecipient(recipient: string) {
   if (!addressPattern.test(recipient.trim().toLowerCase())) throw new Error('Enter a valid Aptos address (0x and 64 characters).')
 }
 
-export async function quoteAptos(network: Network, endpoint: string, from: string, publicKeyHex: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
+export async function quoteAptos(network: Network, endpoint: string, from: string, publicKeyHex: string, recipient: string, amount: string, fetcher: typeof fetch, own = false): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   if (!addressPattern.test(to)) throw new Error('Enter a valid Aptos address (0x and 64 characters).')
-  if (to === from) throw new Error('Enter an address other than your own.')
+  if (to === from && !own) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, network.decimals)
   if (value >= 2n ** 64n) throw new Error('Enter a smaller amount.')
   await checkAptos(endpoint, fetcher)
@@ -130,11 +130,12 @@ export async function quoteAptos(network: Network, endpoint: string, from: strin
   const maxGas = used * 3n / 2n + 50n
   // The price and the gas used come from the node, this is the most the transfer can be charged.
   checkFee(network, maxGas * gasPrice)
-  if (balance < value + maxGas * gasPrice) throw new Error('Insufficient APT to cover the amount and network fee.')
+  const spare = { balance, need: maxGas * gasPrice }
+  if (balance < value + spare.need) throw shortOf('Insufficient APT to cover the amount and network fee.', spare)
   const raw = encodeTransfer({ sender, sequence, to: target, amount: value, maxGas, gasPrice, expiration })
   const expires = Date.now() + 45_000
   return {
-    to, value: formatAmount(value, network.decimals), fee: formatAmount(used * gasPrice, network.decimals), network, expires,
+    to, value: formatAmount(value, network.decimals), fee: formatAmount(used * gasPrice, network.decimals), network, expires, room: spare,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const secret = await aptosKey(session.mnemonic, session.account)

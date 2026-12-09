@@ -215,3 +215,144 @@ export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId
     },
   } satisfies Quote
 }
+
+/** Swaps with Monero: NEAR Intents can't route XMR, so these go through Exolix, which asks for no ID unless its checks flag the coins.
+ *  Same shape as a swap between networks: send the coins to a one-time deposit address, the swapped coins land in this wallet. */
+export const moneroSwapNetwork: NetworkId = 'monero-main'
+const moneroTokens = new Set(['USDT', 'USDC'])
+
+/** A positive amount Exolix sent as a number or as plain decimal text. */
+function swapNumber(value: unknown) {
+  const number = typeof value === 'number' ? value : typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN
+  return Number.isFinite(number) && number > 0 && number <= 1e15 ? number : undefined
+}
+
+/** The same as a plain decimal, cut to the coin's decimals. An amount too small to show isn't one. */
+function swapAmount(value: unknown, decimals: number) {
+  const number = swapNumber(value)
+  if (number === undefined) return undefined
+  const text = number.toFixed(Math.min(decimals, 12)).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
+  return Number(text) > 0 ? text : undefined
+}
+
+type Transfer = (network: Network, to: string, amount: string, asset?: string, tag?: string) => Promise<Quote>
+
+/** Exolix's code for each coin and the network it lists it under. Which chain an EVM name means is checked below by Exolix's explorer for it.
+ *  Stellar waits: a memo of digits goes out as a number memo, and Exolix may match text. */
+const exolixNatives: Partial<Record<NetworkId, [coin: string, network: string]>> = {
+  'monero-main': ['XMR', 'XMR'], 'bitcoin-main': ['BTC', 'BTC'], 'litecoin-main': ['LTC', 'LTC'], 'dogecoin-main': ['DOGE', 'DOGE'],
+  'bitcoincash-main': ['BCH', 'BCH'], 'zcash-main': ['ZEC', 'ZEC'], 'dash-main': ['DASH', 'DASH'], 'xrp-main': ['XRP', 'XRP'],
+  'solana-main': ['SOL', 'SOL'], 'tron-main': ['TRX', 'TRX'], 'cardano-main': ['ADA', 'ADA'], 'sui-main': ['SUI', 'SUI'],
+  'ethereum-main': ['ETH', 'ETH'], 'arbitrum-main': ['ETH', 'ARBITRUM'], 'optimism-main': ['ETH', 'OPTIMISM'], 'base-main': ['ETH', 'BASE'],
+  'scroll-main': ['ETH', 'SCROLL'], 'bnb-main': ['BNB', 'BSC'], 'polygon-main': ['POL', 'MATIC'], 'avalanche-main': ['AVAX', 'AVAXC'],
+}
+const exolixTokenNetworks: Partial<Record<NetworkId, string>> = {
+  'ethereum-main': 'ETH', 'bnb-main': 'BSC', 'tron-main': 'TRX', 'solana-main': 'SOL', 'arbitrum-main': 'ARBITRUM', 'optimism-main': 'OPTIMISM',
+  'base-main': 'BASE', 'polygon-main': 'MATIC', 'avalanche-main': 'AVAXC',
+}
+// The explorer Exolix links for each EVM network. A name that pointed at another chain would show another explorer.
+const exolixExplorers: Record<string, string> = {
+  ETH: 'etherscan.io', BSC: 'bscscan.com', ARBITRUM: 'arbiscan.io', OPTIMISM: 'optimistic.etherscan.io', BASE: 'basescan.org', SCROLL: 'scrollscan.com', MATIC: 'polygonscan.com', AVAXC: 'subnets.avax.network',
+}
+type ExolixNetwork = { network?: unknown; memoNeeded?: unknown; contract?: unknown; precision?: unknown; blockExplorer?: unknown }
+const exolixLists = new Map<string, Promise<ExolixNetwork[]>>()
+
+async function exolixCoin(asset: string, signal: AbortSignal) {
+  const network = assetNetwork(asset)
+  const token = tokenById(asset)
+  const symbol = token?.symbol ?? network?.symbol ?? asset
+  const wanted = token ? moneroTokens.has(token.symbol) && exolixTokenNetworks[token.network as NetworkId] ? [token.symbol, exolixTokenNetworks[token.network as NetworkId]!] as const : undefined : exolixNatives[asset as NetworkId]
+  if (!wanted || !network) throw new Error(`${symbol} can't be swapped with Monero. Try a main coin, USDT or USDC.`)
+  const [coin, name] = wanted
+  if (!exolixLists.has(coin)) exolixLists.set(coin, swapApi<ExolixNetwork[]>(`xmr/exolix/networks?${new URLSearchParams({ coin })}`, AbortSignal.timeout(25_000)).catch((error) => { exolixLists.delete(coin); throw error }))
+  const list = await exolixLists.get(coin)!
+  signal.throwIfAborted()
+  const entry = Array.isArray(list) ? list.find((item) => item?.network === name) : undefined
+  // An empty list (or one without this network) isn't kept: the next try asks again.
+  if (!entry) exolixLists.delete(coin)
+  // Exolix names the contract it takes on each network. It has to be the coin Still holds, not a bridged or wrapped copy.
+  const contract = typeof entry?.contract === 'string' ? entry.contract : ''
+  const evm = network.chainId !== undefined
+  const same = token ? evm ? contract.toLowerCase() === token.contract.toLowerCase() : contract === token.contract
+    : !evm || /^0x(?:e{40}|0{40}|0{36}1010)$/i.test(contract)
+  const explorer = (() => { try { return new URL(String(entry?.blockExplorer)).hostname } catch { return '' } })()
+  if (!entry || !same || (evm && explorer !== exolixExplorers[name])) throw new Error(`${symbol} on ${network.name} can't be swapped with Monero right now.`)
+  // Exolix keeps this many decimals of an amount. More than that and the swap is for a different amount than the one sent.
+  const precision = typeof entry.precision === 'number' && Number.isInteger(entry.precision) && entry.precision >= 0 ? Math.min(entry.precision, 8) : 8
+  return { coin, network: name, memo: entry.memoNeeded === true, precision }
+}
+
+type ExolixRate = { fromAmount?: unknown; toAmount?: unknown; minAmount?: unknown; maxAmount?: unknown; message?: unknown }
+type ExolixTrade = { id?: unknown; amount?: unknown; amountTo?: unknown; coinFrom?: { coinCode?: unknown; network?: unknown }; coinTo?: { coinCode?: unknown; network?: unknown }; rateType?: unknown; status?: unknown
+  depositAddress?: unknown; depositExtraId?: unknown; withdrawalAddress?: unknown; withdrawalExtraId?: unknown; refundAddress?: unknown; refundExtraId?: unknown }
+
+/** Any coin to Monero or Monero to any coin through Exolix, at a fixed rate: what the review shows is what arrives, or the coins come back.
+ *  `transfer` builds the normal send to the deposit address. */
+export async function quoteMoneroSwap(addresses: Addresses, sellId: string, buyId: string, amount: string, signal: AbortSignal, transfer: Transfer, prices: Prices = {}) {
+  if (sellId === buyId) throw new Error('Pick two different coins.')
+  if (sellId !== moneroSwapNetwork && buyId !== moneroSwapNetwork) throw new Error('Pick Monero on one side.')
+  const sellNetwork = assetNetwork(sellId)
+  const buyNetwork = assetNetwork(buyId)
+  if (!sellNetwork || !buyNetwork) throw new Error('Pick coins on a supported network.')
+  const sell = tokenById(sellId)
+  const buy = tokenById(buyId)
+  const sellDecimals = sell?.decimals ?? sellNetwork.decimals
+  const buyDecimals = buy?.decimals ?? buyNetwork.decimals
+  const input = formatAmount(parseAmount(amount, sellDecimals), sellDecimals)
+  const [from, to] = await Promise.all([exolixCoin(sellId, signal), exolixCoin(buyId, signal)])
+  const sellSymbol = sell?.symbol ?? sellNetwork.symbol
+  // Cut to the decimals Exolix keeps, so the swap is for exactly what's sent. What's cut off stays in the wallet.
+  const [whole, fraction = ''] = input.split('.')
+  const sent = `${whole}.${fraction.slice(0, Math.min(from.precision, sellDecimals))}`.replace(/\.?0*$/, '') || '0'
+  if (Number(sent) <= 0) throw new Error(`Swap at least ${swapAmount(10 ** -from.precision, sellDecimals)} ${sellSymbol} with Monero.`)
+  const pair = { coinFrom: from.coin, networkFrom: from.network, coinTo: to.coin, networkTo: to.network, amount: sent, rateType: 'fixed' }
+  const wrong = () => new Error('The swap service’s answer doesn’t match what was asked. Nothing was sent. Try again.')
+  const sameAmount = (value: unknown) => swapNumber(value) === Number(sent)
+  const rate = await swapApi<ExolixRate>(`xmr/exolix/rate?${new URLSearchParams(pair)}`, signal)
+  if (!rate || typeof rate !== 'object') throw wrong()
+  const minimum = swapNumber(rate.minAmount)
+  const maximum = swapNumber(rate.maxAmount)
+  if (minimum !== undefined && Number(sent) < minimum) throw new Error(`Swap at least ${swapAmount(minimum, sellDecimals) ?? minimum} ${sellSymbol} with Monero.`)
+  if (maximum !== undefined && Number(sent) > maximum) throw new Error(`Swap at most ${swapAmount(maximum, sellDecimals) ?? maximum} ${sellSymbol} with Monero.`)
+  if (swapAmount(rate.toAmount, buyDecimals) === undefined) throw new Error(`${sellSymbol} on ${sellNetwork.name} can't be swapped with Monero right now.`)
+  if (!sameAmount(rate.fromAmount)) throw wrong()
+  const recipient = addressFor(buyNetwork, addresses)
+  const refund = addressFor(sellNetwork, addresses)
+  const trade = await swapApi<ExolixTrade>(`xmr/exolix/trade?${new URLSearchParams({ ...pair, withdrawalAddress: recipient, refundAddress: refund })}`, signal)
+  if (!trade || typeof trade !== 'object') throw wrong()
+  // It has to swap these coins on these networks, this amount, at the fixed rate, pay this wallet, refund this wallet, and still wait for the coins.
+  const plain = (value: unknown) => String(value).toLowerCase().replace(/^[a-z]+:(?=[a-z0-9]+$)/, '')
+  const empty = (value: unknown) => value === undefined || value === null || value === ''
+  if (trade.coinFrom?.coinCode !== from.coin || trade.coinFrom.network !== from.network || trade.coinTo?.coinCode !== to.coin || trade.coinTo.network !== to.network) throw wrong()
+  if (!sameAmount(trade.amount) || trade.rateType !== 'fixed' || trade.status !== 'wait') throw wrong()
+  if (typeof trade.withdrawalAddress !== 'string' || plain(trade.withdrawalAddress) !== plain(recipient) || !empty(trade.withdrawalExtraId)) throw wrong()
+  if (typeof trade.refundAddress !== 'string' || plain(trade.refundAddress) !== plain(refund) || !empty(trade.refundExtraId)) throw wrong()
+  if (typeof trade.id !== 'string' || !/^[A-Za-z\d]{5,40}$/.test(trade.id)) throw wrong()
+  const receive = swapAmount(trade.amountTo, buyDecimals)
+  if (receive === undefined) throw wrong()
+  const depositAddress = trade.depositAddress
+  if (typeof depositAddress !== 'string' || !/^[\w:.-]{20,200}$/.test(depositAddress)) throw new Error('The swap service did not return a deposit address. Try again.')
+  if (Object.values(addresses).some((own) => typeof own === 'string' && plain(own) === plain(depositAddress))) throw wrong()
+  // The memo (XRP destination tag, Stellar memo) decides whose deposit it is. Exolix says when a coin needs one: without it the coins are lost.
+  const given = trade.depositExtraId
+  const memoText = typeof given === 'number' && Number.isSafeInteger(given) && given >= 0 ? String(given) : empty(given) ? '' : given
+  if (typeof memoText !== 'string' || (!/^[\w-]{0,100}$/.test(memoText.trim()))) throw wrong()
+  const memo = memoText.trim() || undefined
+  // XRP and Stellar deposits at an exchange are told apart by the tag alone. None, and nothing is sent, whatever the list says.
+  if ((from.memo || sellNetwork.chain === 'xrp' || sellNetwork.chain === 'stellar') && !memo) throw wrong()
+  if (memo && sellNetwork.chain !== 'xrp' && !sellNetwork.memo) throw new Error('This swap needs a memo Still can’t send yet.')
+  const base = await transfer(sellNetwork, depositAddress, sent, sell?.id, memo)
+  const market = marketGap(Number(sent), prices[sell?.priceId ?? sellNetwork.priceId], Number(receive), prices[buy?.priceId ?? buyNetwork.priceId])
+  const tooGood = market !== undefined && market <= -tooGoodGap
+  return {
+    ...base, kind: 'swap' as const, buy: buyId, via: 'Exolix deposit', deposit: { memo, trade: trade.id },
+    receive: { amount: receive, minimum: receive, symbol: buy?.symbol ?? buyNetwork.symbol, network: buyNetwork.name, exchange: 'Exolix', floating: false, market: tooGood ? undefined : market, unchecked: market === undefined || tooGood },
+  } satisfies Quote
+}
+
+/** Where a swap with Monero stands after the deposit, from Exolix. */
+export async function moneroSwapProgress(trade: string, signal: AbortSignal): Promise<'pending' | 'done' | 'refunded' | 'failed'> {
+  const { status } = await swapApi<{ status?: string }>(`xmr/exolix/status?${new URLSearchParams({ id: trade })}`, signal)
+  // overdue: no coins came within the fixed rate's hour. refund means the refund is on its way, still pending.
+  return status === 'success' ? 'done' : status === 'refunded' ? 'refunded' : status === 'overdue' ? 'failed' : 'pending'
+}

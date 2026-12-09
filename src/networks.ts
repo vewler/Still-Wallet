@@ -86,7 +86,7 @@ export const networks: Record<NetworkId, Network> = {
   'sei-main': { id: 'sei-main', chain: 'sei', name: 'Sei', label: 'Mainnet', symbol: 'SEI', priceId: 'sei-network', decimals: 18, rpc: 'https://evm-rpc.sei-apis.com', chainId: 1329, explorer: 'https://seitrace.com', explorerQuery: '?chain=pacific-1' },
 }
 
-/** Networks swaps work on (NEAR Intents). Monero and HyperEVM aren't supported there. */
+/** Networks swaps work on (NEAR Intents). Monero isn't there and goes through Exolix (see swap.ts); HyperEVM can't swap. */
 export const crossNetworks: NetworkId[] = ['bitcoin-main', 'ethereum-main', 'solana-main', 'bnb-main', 'xrp-main', 'base-main', 'dogecoin-main', 'tron-main', 'litecoin-main', 'bitcoincash-main', 'zcash-main', 'avalanche-main', 'polygon-main', 'arbitrum-main', 'optimism-main', 'scroll-main', 'sui-main', 'aptos-main', 'cardano-main', 'dash-main', 'stellar-main']
 
 /** CoinGecko asset platforms, used to price imported tokens by contract. */

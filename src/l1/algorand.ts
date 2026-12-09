@@ -4,6 +4,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { concat, fromBase64, notOwn, rest, sameWallet, utf8, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 
@@ -72,10 +73,10 @@ export async function algorandBalance(endpoint: string, owner: string, fetcher: 
   return BigInt(account?.amount ?? 0)
 }
 
-export async function quoteAlgorand(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteAlgorand(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher, own = false): Promise<Quote> {
   const receiver = algorandDecode(recipient)
   const to = recipient.trim()
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   const value = parseAmount(amount, 6)
   const note = utf8(memo.trim())
   if (note.length > 1000) throw new Error('Keep the note under 1000 bytes.')
@@ -92,10 +93,11 @@ export async function quoteAlgorand(network: Network, endpoint: string, from: st
   tx.fee = fee
   const balance = BigInt(account?.amount ?? 0)
   const locked = BigInt(account?.['min-balance'] ?? minimumBalance)
-  if (balance - value - fee < locked) throw new Error(`Insufficient ALGO. ${formatAmount(locked, 6)} ALGO stays locked as the minimum balance.`)
+  const room = { balance, need: fee + locked }
+  if (balance - value - fee < locked) throw shortOf(`Insufficient ALGO. ${formatAmount(locked, 6)} ALGO stays locked as the minimum balance.`, room)
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires,
+    to, value: formatAmount(value, 6), fee: formatAmount(fee, 6), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'algorand')

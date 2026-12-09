@@ -42,17 +42,21 @@ type LandingProps = {
 }
 
 const does = [
-  'Send, receive and swap on {count} networks, all mainnet.',
-  'Many wallets, each with its own name and emoji.',
+  'Send and receive on {count} networks, all mainnet.',
+  'Swaps coins across networks, Monero included.',
+  'Test-runs a transaction before you sign it and flags risky token approvals, on Ethereum and other EVM networks.',
+  'Signs with a Ledger, BitBox02 or Trezor plugged into your computer.',
   'Locks itself when you leave, from instant to 30 minutes.',
   'Your own RPC for any network.',
   'Connects to apps through WalletConnect.',
-  'Installs like an app and keeps working offline.',
 ]
 
 const doesnt = [
   'No account, no email, no sign up.',
   'No analytics, ads or trackers.',
+  'No IP address passed on to node providers. Tor mode hides it from the Still server too.',
+  'No fee of its own on sends or swaps. You only pay the network and the swap service.',
+  'No scripts or fonts loaded from other sites.',
   'No buy with card, because that needs KYC.',
   'No independent audit yet, we’re working on getting one. Start small for now.',
 ]

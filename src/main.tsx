@@ -33,6 +33,15 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.
   if (viewport && !viewport.content.includes('maximum-scale')) viewport.content += ', maximum-scale=1'
 }
 
+// Touch: a long press on a link, picture or button opened the browser's own menu (Open in new tab, Download image, a link preview). In an app that looks broken.
+// Fields and addresses keep theirs, for paste and copy. A mouse right click is left alone.
+document.addEventListener('contextmenu', (event) => {
+  const type = (event as PointerEvent).pointerType
+  if (type === 'mouse' || (!type && document.documentElement.dataset.touch === undefined)) return
+  if ((event.target as Element | null)?.closest?.('input, textarea, [contenteditable], .mono')) return
+  event.preventDefault()
+})
+
 // Swap native "Please fill out this field" bubbles for our inline error.
 document.addEventListener('invalid', (event) => {
   const field = event.target as HTMLInputElement
@@ -40,13 +49,26 @@ document.addEventListener('invalid', (event) => {
   const box = field.closest('.field') as HTMLElement | null
   if (!box) return
   const message = field.validity.valueMissing ? t('This field is required.') : field.validity.tooShort ? t('Enter at least {count} characters.', { count: field.minLength }) : field.validationMessage
-  // Same field failing again: keep the message, just shake it again.
-  box.removeAttribute('data-error')
-  void box.offsetWidth
-  box.setAttribute('data-error', message)
+  // Same message again: it stays fully visible and only shakes again (two shake copies, swapping restarts it).
+  // A new message fades in like the first one.
+  if (box.getAttribute('data-error') === message) {
+    const again = box.classList.contains('field--shake-a') ? 'field--shake-b' : 'field--shake-a'
+    box.classList.remove('field--shake-a', 'field--shake-b')
+    box.classList.add(again)
+  } else {
+    box.classList.remove('field--shake-a', 'field--shake-b')
+    box.removeAttribute('data-error')
+    void box.offsetWidth
+    box.setAttribute('data-error', message)
+  }
   if (!field.form?.querySelector('.field[data-error] :is(input, textarea):focus')) field.focus()
 }, true)
-document.addEventListener('input', (event) => { (event.target as HTMLElement).closest?.('.field[data-error]')?.removeAttribute('data-error') }, true)
+document.addEventListener('input', (event) => {
+  const box = (event.target as HTMLElement).closest?.('.field[data-error]')
+  if (!box) return
+  box.removeAttribute('data-error')
+  box.classList.remove('field--shake-a', 'field--shake-b')
+}, true)
 
 // Touch: the keyboard only opens on a real tap. Programmatic focus (autofocus, jump to error) is dropped.
 const touchScreen = matchMedia('(pointer: coarse)')
@@ -65,6 +87,11 @@ document.addEventListener('focusin', (event) => {
   const tabbed = performance.now() - lastTab < 100
   if (!tapped && !fromField && !tabbed) field.blur()
 }, true)
+
+// Focus rings only after a real key (not Cmd/Ctrl/Alt shortcuts or a lone modifier), gone again on the next mouse or touch press.
+const modifiers = new Set(['Shift', 'Meta', 'Control', 'Alt', 'AltGraph', 'CapsLock', 'Fn'])
+document.addEventListener('keydown', (event) => { if (!event.metaKey && !event.ctrlKey && !event.altKey && !modifiers.has(event.key)) document.documentElement.dataset.keys = '' }, true)
+document.addEventListener('pointerdown', () => { delete document.documentElement.dataset.keys }, true)
 
 // Action tiles and the manage button replay their icon animation on every tap.
 // Only a real tap: a press that moves 10px or more (scroll, pull to refresh, drag) never plays it.

@@ -7,6 +7,7 @@ import { Coin } from './Icons'
 import { Picker } from './Picker'
 import { Dialog, ErrorSlot, Glide, Notice, Slot } from './Dialog'
 import { shortAddress } from './Contacts'
+import { useAddressesHidden } from './Address'
 import { isDebugItem } from '../debug'
 import { tokenById } from '../tokens'
 import { arrangeAssets, popularAssets, type AssetLayout } from '../assets'
@@ -21,6 +22,7 @@ export function Heading({ title, action }: { title: string; action?: ReactNode }
 export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, pulled = false, refresh }: {
   mode: 'none' | 'locked' | 'wallet'; items: ActivityItem[]; hidden: boolean; canRefresh: boolean; refreshing: boolean; pulled?: boolean; refresh: () => void
 }) {
+  const hideAddresses = useAddressesHidden()
   const labels = { confirmed: 'Confirmed', submitted: 'Pending', failed: 'Failed', unknown: 'Unverified', expired: 'Expired' }
   const when = (created: number) => new Date(created).toLocaleString(dateLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   return <div className="page">
@@ -32,19 +34,19 @@ export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, pull
       const amount = `${hidden ? '••••' : item.value} ${symbol}`
       const empty = /^0(\.0*)?$/.test(item.value)
       // Says what happened in plain words: "Sent 0.01 BTC to bc1q…".
-      const title = item.kind === 'receive' ? item.from ? t('Received {amount} from {address}', { amount, address: shortAddress(item.from).replace('…', '…\u2060') }) : t('Received {amount}', { amount })
+      const title = item.kind === 'receive' ? item.from && !hideAddresses ? t('Received {amount} from {address}', { amount, address: shortAddress(item.from).replace('…', '…\u2060') }) : t('Received {amount}', { amount })
         : item.kind === 'dapp' ? item.app || t('App transaction')
         : item.kind === 'approval' ? t('Token permission')
         : item.kind === 'swap' ? t('Swapped {amount} for {symbol}', { amount, symbol: item.receive?.symbol ?? t('token') })
         // The joiner after the dots keeps a narrow screen from wrapping the line in the middle of the address.
-        : t('Sent {amount} to {address}', { amount, address: shortAddress(item.to).replace('…', '…\u2060') })
+        : hideAddresses ? t('Sent {amount}', { amount }) : t('Sent {amount} to {address}', { amount, address: shortAddress(item.to).replace('…', '…\u2060') })
       // A swap between networks isn't done when its deposit confirms: it shows Swapping until the coins arrive, or Refunded if they came back.
       const swapState = item.kind === 'swap' && item.status === 'confirmed' ? item.swap?.state : undefined
       const status = swapState === 'pending' ? 'submitted' : swapState === 'refunded' || swapState === 'failed' ? 'failed' : item.status
       const statusLabel = swapState === 'pending' ? 'Swapping' : swapState === 'refunded' ? 'Refunded' : labels[status]
       const row = <>
         <Coin chain={network.chain} />
-        <span className="token-name"><strong>{title}</strong><small>{item.kind === 'dapp' ? !empty && `${amount} · ` : (token || item.kind === 'approval') && `${network.name} · `}{when(item.created)} · <span key={statusLabel} className={`tx-status tx-status--${status}`}>{t(statusLabel)}</span></small></span>
+        <span className="token-name"><strong>{title}</strong><small>{item.kind === 'dapp' ? !empty && `${amount} · ` : (token || item.kind === 'approval') && `${network.name} · `}{when(item.created)} · <span key={statusLabel} className={`tx-status tx-status--${status}`}>{t(statusLabel)}</span>{item.swap?.trade && <> · {t('{service} ID {id}', { id: item.swap.trade, service: 'Exolix' })}</>}</small></span>
       </>
       // Debug mode transfers never happened: same row, it just doesn't open the explorer.
       return <a href={explorerUrl(network, 'tx', item.hash)} target="_blank" rel="noreferrer" className="token" key={item.network + item.hash} onClick={(event) => { if (isDebugItem(item)) event.preventDefault() }}>{row}</a>
@@ -173,7 +175,7 @@ export function RpcDialog({ network, current, offline, close, save, test }: {
   }
 
   return <Dialog title={`${network.name} RPC`} close={close}>
-    <form className="form" onSubmit={submit}>
+    <form className="form form--flow" onSubmit={submit}>
       <p className="dialog-intro">{t('Set a browser-accessible {api} for {network}. Leave it blank to use the Still gateway.', { api: network.chain === 'stacks' ? 'Stacks API (Hiro-compatible)' : network.chain === 'filecoin' ? t('Lotus JSON-RPC endpoint') : network.chain === 'tezos' ? t('Tezos node RPC') : network.chain === 'ton' ? 'toncenter-style API (/api)' : network.chain === 'hypercore' ? 'Hyperliquid API' : network.chain === 'cardano' ? 'Koios API' : network.chain === 'stellar' ? 'Horizon API' : network.chain === 'multiversx' ? 'MultiversX gateway API' : network.chain === 'algorand' ? 'Algorand node (algod) API' : ['cosmos', 'celestia', 'kava', 'axelar', 'injective'].includes(network.chain) ? 'Cosmos REST (LCD) API' : network.chain === 'bitcoin' || network.chain === 'litecoin' || network.chain === 'dogecoin' ? 'Esplora API' : network.chain === 'tron' ? 'Tron HTTP API (java-tron /wallet)' : network.chain === 'monero' ? t('Monero daemon (monerod) RPC') : network.chain === 'sui' ? t('Sui GraphQL endpoint') : network.chain === 'aptos' ? 'Aptos REST API (/v1)' : t('JSON-RPC endpoint'), network: `${network.name} ${network.label}` })}</p>
       <label className="field">{t('Custom RPC URL')}<input value={endpoint} placeholder={network.rpc} maxLength={2048} inputMode="url" autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false} onChange={(event) => { request.current?.abort(); setTesting(false); setEndpoint(event.target.value); setResult('') }} /></label>
       <Slot open={offline}><Notice>{t('Network requests are paused in Settings.')}</Notice></Slot>

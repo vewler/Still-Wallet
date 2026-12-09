@@ -2,7 +2,7 @@ import { generateMnemonic, validateMnemonic, mnemonicToSeed } from '@scure/bip39
 import { wordlist } from '@scure/bip39/wordlists/english.js'
 import { mnemonicToAccount } from 'viem/accounts'
 import { createKeyPairSignerFromPrivateKeyBytes } from '@solana/kit'
-import { VAULT_KEY, activeAccount } from './storage'
+import { VAULT_KEY, activeAccount, forgetBitboxPairing, walletIds } from './storage'
 import { noAddresses, type Addresses } from './networks'
 import { bitcoinAddress, bitcoinCashAddress, dashAddress, kaspaAddress, zcashAddress, dogecoinAddress, litecoinAddress, publicKeys, tronAddress, xrpAddress } from './keys'
 import { passwordRules } from './passwords'
@@ -400,6 +400,10 @@ export async function addHardware(session: Session, hardware: Hardware, slot: nu
   if (!validHardware(hardware)) throw new Error('The device sent an answer Still can’t use. Nothing was signed.')
   if (!Number.isInteger(slot) || slot < firstHardwareSlot || slot >= firstHardwareSlot + 100) throw new Error('You can add up to 100 wallets.')
   const saved = await readHardware(session.vault, session.root)
+  // An entry with no place on the Wallets list was left behind (a lock or a closed tab between the two saves, or a failed remove).
+  // It shows nowhere and can't be deleted, so it doesn't count: the new one takes over.
+  const listed = new Set(walletIds(session.vault).map((entry) => entry.account))
+  for (const key of Object.keys(saved)) if (!listed.has(Number(key))) delete saved[Number(key)]
   const same = (entry: Hardware) => (!!hardware.ethereum && entry.ethereum === hardware.ethereum) || (!!hardware.solana && entry.solana === hardware.solana) ||
     (!!hardware.bitcoin && entry.bitcoin?.xpub === hardware.bitcoin.xpub)
   if (Object.values(saved).some(same)) throw new Error('This account of the device is already in Still Wallet.')
@@ -412,6 +416,8 @@ export async function removeHardware(session: Session, slot: number) {
   if (!(slot in saved)) return
   delete saved[slot]
   await saveSealed(hardwareStore, session.vault, session.root, saved)
+  // The last BitBox02 is gone: its pairing keys go too.
+  if (!Object.values(saved).some((entry) => entry.kind === 'bitbox')) forgetBitboxPairing()
 }
 
 /** Drop a deleted wallet's own phrase from this device. */

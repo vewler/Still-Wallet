@@ -1,6 +1,6 @@
 import workerUrl from 'monero-ts/dist/monero.worker.js?url'
 import { formatAmount, parseAmount, type Network } from './networks'
-import { checkFee } from './fees'
+import { checkFee, sendAll } from './fees'
 import { validMoneroAddress } from './monero'
 import type { Quote } from './rpc'
 import { moneroWallet, type Session } from './vault'
@@ -146,15 +146,33 @@ export function moneroBalance(session: Session, endpoint: string) {
   })
 }
 
-type TxSet = { txs?: { hash?: string; fee?: string | number; metadata?: string }[] }
+type TxSet = { txs?: { hash?: string; fee?: string | number; metadata?: string; outgoingTransfer?: { amount?: string | number } }[] }
 
-export async function quoteMonero(network: Network, endpoint: string, session: Session, recipient: string, amount: string, signal: AbortSignal): Promise<Quote> {
+/** `sendAll` sends all unlocked XMR in one transaction (a sweep), `own` allows this wallet's address for working out Max, never signed. */
+export async function quoteMonero(network: Network, endpoint: string, session: Session, recipient: string, amount: string, signal: AbortSignal, own = false): Promise<Quote> {
   const to = recipient.trim()
   if (!validMoneroAddress(to)) throw new Error('Enter a valid Monero mainnet address.')
-  if (to === session.addresses.monero) throw new Error('Enter an address other than your own.')
-  const value = parseAmount(amount, network.decimals)
+  if (to === session.addresses.monero && !own) throw new Error('Enter an address other than your own.')
+  const everything = amount === sendAll
+  let value = everything ? 0n : parseAmount(amount, network.decimals)
   const tx = await withWallet(session, endpoint, async (id) => {
     await sync(session, id)
+    if (everything) {
+      let sets: TxSet[]
+      try { sets = await call<TxSet[]>(id, 'sweepUnlocked', { accountIndex: 0, address: to, relay: false }) }
+      catch (problem) {
+        if (BigInt(await call<string>(id, 'getUnlockedBalance', 0, undefined)) === 0n) {
+          throw new Error(BigInt(await call<string>(id, 'getBalance', 0, undefined)) > 0n ? 'Some of your XMR is still locked. New funds unlock after 10 blocks, about 20 minutes.' : 'Insufficient XMR to cover this transfer.')
+        }
+        throw new Error(problem instanceof Error && /not enough|insufficient/i.test(problem.message) ? 'Insufficient unlocked XMR to cover the amount and network fee.' : 'The Monero node could not prepare this transfer. Try again.')
+      }
+      const txs = Array.isArray(sets) ? sets.flatMap((set) => set?.txs ?? []) : []
+      if (txs.length !== 1) throw new Error('Your XMR is spread over too many small payments to send in one go. Send a smaller amount.')
+      const sent = String(txs[0].outgoingTransfer?.amount ?? '')
+      if (!/^\d{1,30}$/.test(sent) || BigInt(sent) <= 0n) throw new Error('The Monero wallet returned an incomplete transaction.')
+      value = BigInt(sent)
+      return txs[0]
+    }
     const unlocked = BigInt(await call<string>(id, 'getUnlockedBalance', 0, undefined))
     if (unlocked < value) throw new Error(BigInt(await call<string>(id, 'getBalance', 0, undefined)) >= value
       ? 'Some of your XMR is still locked. New funds unlock after 10 blocks, about 20 minutes.'

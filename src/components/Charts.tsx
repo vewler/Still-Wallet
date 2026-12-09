@@ -165,9 +165,9 @@ export function ChartsPage({ preferences }: { preferences: Preferences }) {
   </div>
 }
 
-const money = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), ...(value < .001 ? { maximumSignificantDigits: 4 } : { maximumFractionDigits: value < 1 ? 6 : 2 }) }).format(value)
+const money = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), currencyDisplay: 'narrowSymbol', ...(value < .001 ? { maximumSignificantDigits: 4 } : { maximumFractionDigits: value < 1 ? 6 : 2 }) }).format(value)
 // Short price for tight cards so the coin name gets the room: $59.7K, $1.68K, $42.1
-const shortMoney = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), notation: 'compact', maximumSignificantDigits: 3 }).format(value)
+const shortMoney = (value: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), currencyDisplay: 'narrowSymbol', notation: 'compact', maximumSignificantDigits: 3 }).format(value)
 const changeOf = (history: History) => (history.last - history.first) / history.first * 100
 
 /** History for one coin/range: cache first, refresh if stale. */

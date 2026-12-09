@@ -4,6 +4,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { formatAmount, parseAmount, type Network } from '../networks'
 import type { ActivityItem } from '../storage'
 import type { Quote } from '../rpc'
+import { shortOf } from '../fees'
 import { concat, notOwn, sameWallet, type Fetcher } from './common'
 import { l1PrivateKey } from './keys'
 import { cbor } from './cardano'
@@ -88,10 +89,10 @@ export async function filecoinBalance(endpoint: string, owner: string, fetcher: 
   return BigInt(reply.result)
 }
 
-export async function quoteFilecoin(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
+export async function quoteFilecoin(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher, own = false): Promise<Quote> {
   filecoinBytes(recipient)
   const to = recipient.trim().toLowerCase()
-  notOwn(from, to)
+  if (!own) notOwn(from, to)
   const value = parseAmount(amount, 18)
   const [balance, nonce] = await Promise.all([filecoinBalance(endpoint, from, fetcher), lotus<number>(endpoint, 'MpoolGetNonce', [from], fetcher)])
   if (typeof nonce.result !== 'number') throw new Error('Insufficient FIL. Receive some FIL first to activate this address.')
@@ -101,10 +102,11 @@ export async function quoteFilecoin(network: Network, endpoint: string, from: st
   if (!gas?.GasLimit || !gas.GasFeeCap || !gas.GasPremium) throw new Error(estimate.error?.message?.includes('not found') ? 'Insufficient FIL. Receive some FIL first to activate this address.' : 'Filecoin network fees are currently unavailable.')
   const message: Message = { ...draft, gasLimit: gas.GasLimit, gasFeeCap: BigInt(gas.GasFeeCap), gasPremium: BigInt(gas.GasPremium) }
   const fee = BigInt(message.gasLimit) * message.gasFeeCap
-  if (balance < value + fee) throw new Error('Insufficient FIL to cover the amount and network fee.')
+  const room = { balance, need: fee }
+  if (balance < value + fee) throw shortOf('Insufficient FIL to cover the amount and network fee.', room)
   const expires = Date.now() + 60_000
   return {
-    to, value: formatAmount(value, 18), fee: formatAmount(fee, 18), network, expires,
+    to, value: formatAmount(value, 18), fee: formatAmount(fee, 18), network, expires, room,
     async sign(session) {
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
       const key = await l1PrivateKey(session.mnemonic, session.account, 'filecoin')
