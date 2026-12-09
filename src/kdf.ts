@@ -38,3 +38,8 @@ export async function argon2Key(password: Uint8Array<ArrayBuffer>, salt: Uint8Ar
     password.fill(0)
   }
 }
+
+/** Loads the copy of Argon2id that runs on the page, so it's there when the worker file can't be fetched any more. */
+export async function warm() {
+  await import('@noble/hashes/argon2.js')
+}

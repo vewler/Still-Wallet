@@ -6,6 +6,7 @@ import { networks } from '../networks'
 import { Coin, TokenIcon } from './Icons'
 import { Dialog } from './Dialog'
 import { t } from '../i18n'
+import { useListFade } from '../listFade'
 
 function AssetIcon({ asset }: { asset: Asset }) {
   return asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} />
@@ -79,7 +80,7 @@ function useFlip(root: RefObject<HTMLElement | null>, paused = false, search = '
         continue
       }
       if (!before) {
-        if (last.current.size) row.animate([{ transform: 'translateY(-12px) scale(.97)' }, { transform: 'none' }], { duration: 300, easing: 'cubic-bezier(.3,1.2,.5,1)' })
+        if (last.current.size) row.animate([{ opacity: 0, transform: 'translateY(-12px) scale(.97)' }, { opacity: 1, transform: 'none' }], { duration: 300, easing: 'cubic-bezier(.3,1.2,.5,1)' })
       } else if (Math.abs(before.top - rect.top) > 0.5) {
         // A removed coin fades into place in the other list, no sliding past the label.
         if (!seen.current.has(row) && row.matches('button')) {
@@ -154,6 +155,8 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
   const imported = (asset: Asset) => asset.token?.user === 'custom'
   const importedFirst = (a: Asset, b: Asset) => Number(imported(b)) - Number(imported(a))
   const foundHidden = shortList ? hidden.filter(popular).sort((a, b) => importedFirst(a, b) || rank(a) - rank(b)) : hidden.filter(matches).sort(importedFirst)
+  // Rows that leave (search, remove) fade out where they were. Order doesn't matter, so dragging doesn't copy rows.
+  useListFade(body, `${needle ? 1 : 0}|${foundShown.map((asset) => asset.id).sort().join(',')}|${foundHidden.map((asset) => asset.id).sort().join(',')}`, '.manage-row, .manage-none', false)
   const slot = (current: Drag) => Math.max(0, Math.min(order.length - 1, current.from + Math.round(current.dy / current.step)))
   const target = drag ? slot(drag) : -1
 

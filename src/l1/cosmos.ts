@@ -25,7 +25,7 @@ export function cosmosAddress(chain: CosmosChain, publicKey: Uint8Array) {
   return bech32.encode(cosmosChains[chain].prefix, bech32.toWords(bytes))
 }
 
-function check(chain: CosmosChain, address: string) {
+export function cosmosRecipient(chain: CosmosChain, address: string) {
   try {
     const { prefix, words } = bech32.decode(address.trim() as `${string}1${string}`)
     if (prefix === cosmosChains[chain].prefix && bech32.fromWords(words).length === 20) return address.trim()
@@ -68,7 +68,7 @@ export async function cosmosBalance(chain: CosmosChain, endpoint: string, owner:
 }
 
 export async function quoteCosmos(chain: CosmosChain, network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
-  const to = check(chain, recipient)
+  const to = cosmosRecipient(chain, recipient)
   notOwn(from, to)
   if (utf8(memo).length > 256) throw new Error('Keep the memo under 256 bytes.')
   const value = parseAmount(amount, network.decimals)

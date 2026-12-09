@@ -31,6 +31,12 @@ export async function hypercoreBalance(endpoint: string, owner: string, fetcher:
   return (await spot(endpoint, owner, fetcher)).total
 }
 
+/** The address check of a Hyperliquid send, by itself. */
+export function hypercoreRecipient(recipient: string) {
+  const text = recipient.trim()
+  if (!isAddress(text, { strict: false }) || (text !== text.toLowerCase() && text !== getAddress(text))) throw new Error('Enter a valid Ethereum-format address with the correct checksum.')
+}
+
 export async function quoteHypercore(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
   const text = recipient.trim()
   if (!isAddress(text, { strict: false }) || (text !== text.toLowerCase() && text !== getAddress(text))) throw new Error('Enter a valid Ethereum-format address with the correct checksum.')

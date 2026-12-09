@@ -5,25 +5,26 @@ import { currencies, customSlippageRange, validCustomSlippage, type ActivityItem
 import { RefreshIcon } from './Spinner'
 import { Coin } from './Icons'
 import { Picker } from './Picker'
-import { Dialog, ErrorSlot, Notice, Slot } from './Dialog'
+import { Dialog, ErrorSlot, Glide, Notice, Slot } from './Dialog'
 import { shortAddress } from './Contacts'
 import { isDebugItem } from '../debug'
 import { tokenById } from '../tokens'
 import { arrangeAssets, popularAssets, type AssetLayout } from '../assets'
 import { dateLocale, deviceLanguage, languageChoice, languages, setLanguage, t, type Language } from '../i18n'
 import { subscribeTor, torStatus } from '../tor'
+import { useListFade } from '../listFade'
 
 export function Heading({ title, action }: { title: string; action?: ReactNode }) {
   return <div className="page-title"><h1>{t(title)}</h1>{action}</div>
 }
 
-export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, refresh }: {
-  mode: 'none' | 'locked' | 'wallet'; items: ActivityItem[]; hidden: boolean; canRefresh: boolean; refreshing: boolean; refresh: () => void
+export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, pulled = false, refresh }: {
+  mode: 'none' | 'locked' | 'wallet'; items: ActivityItem[]; hidden: boolean; canRefresh: boolean; refreshing: boolean; pulled?: boolean; refresh: () => void
 }) {
   const labels = { confirmed: 'Confirmed', submitted: 'Pending', failed: 'Failed', unknown: 'Unverified', expired: 'Expired' }
   const when = (created: number) => new Date(created).toLocaleString(dateLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   return <div className="page">
-    <Heading title="Activity" action={mode === 'wallet' && <button className="round-button" aria-label={t('Check transaction status')} disabled={!canRefresh || refreshing} onClick={refresh}><RefreshIcon size={18} spinning={refreshing} /></button>} />
+    <Heading title="Activity" action={mode === 'wallet' && <button className={pulled ? 'round-button refresh-button--pulled' : 'round-button'} aria-label={t('Check transaction status')} disabled={!canRefresh || refreshing || pulled} onClick={refresh}><RefreshIcon size={18} spinning={refreshing && !pulled} /></button>} />
     {mode === 'wallet' && items.length > 0 && <div className="token-list activity-list">{items.map((item) => {
       const network = networks[item.network]
       const token = tokenById(item.asset ?? '')
@@ -31,11 +32,12 @@ export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, refr
       const amount = `${hidden ? '••••' : item.value} ${symbol}`
       const empty = /^0(\.0*)?$/.test(item.value)
       // Says what happened in plain words: "Sent 0.01 BTC to bc1q…".
-      const title = item.kind === 'receive' ? t('Received {amount}', { amount })
+      const title = item.kind === 'receive' ? item.from ? t('Received {amount} from {address}', { amount, address: shortAddress(item.from).replace('…', '…\u2060') }) : t('Received {amount}', { amount })
         : item.kind === 'dapp' ? item.app || t('App transaction')
         : item.kind === 'approval' ? t('Token permission')
         : item.kind === 'swap' ? t('Swapped {amount} for {symbol}', { amount, symbol: item.receive?.symbol ?? t('token') })
-        : t('Sent {amount} to {address}', { amount, address: shortAddress(item.to) })
+        // The joiner after the dots keeps a narrow screen from wrapping the line in the middle of the address.
+        : t('Sent {amount} to {address}', { amount, address: shortAddress(item.to).replace('…', '…\u2060') })
       // A swap between networks isn't done when its deposit confirms: it shows Swapping until the coins arrive, or Refunded if they came back.
       const swapState = item.kind === 'swap' && item.status === 'confirmed' ? item.swap?.state : undefined
       const status = swapState === 'pending' ? 'submitted' : swapState === 'refunded' || swapState === 'failed' ? 'failed' : item.status
@@ -72,6 +74,7 @@ export function NetworksPage({ preferences, layout, edit }: {
     : relevant.map((id) => list.find((network) => network.id === id)).filter((network): network is Network => !!network)
   const [health, setHealth] = useState<Partial<Record<string, Health>>>({})
   const [round, setRound] = useState(0)
+  const page = useRef<HTMLDivElement>(null)
 
   // Ping the providers of the networks on screen, on open, on refresh and as search shows more.
   const pinging = useRef<{ controller: AbortController; checked: Set<string> }>(null)
@@ -100,7 +103,9 @@ export function NetworksPage({ preferences, layout, edit }: {
   }, [shownKey, preferences.offline, preferences.rpc, round])
 
   const checking = Object.values(health).some((entry) => entry?.state === 'checking')
-  return <div className="page">
+  // Rows and labels fade in and out while searching instead of snapping.
+  useListFade(page, `${needle ? 1 : 0}|${shownKey}`, '.group > .row, :scope > .group-label, :scope > .manage-none, :scope > .manage-more')
+  return <div className="page" ref={page}>
     <a className="back-link" href="#settings"><ChevronLeft size={18} />{t('Settings')}</a>
     <Heading title="Networks" action={!preferences.offline && <button className="round-button" aria-label={t('Check all networks again')} disabled={checking} onClick={() => setRound((value) => value + 1)}><RefreshIcon size={18} spinning={checking} /></button>} />
     <label className="field manage-search">
@@ -179,8 +184,9 @@ export function RpcDialog({ network, current, offline, close, save, test }: {
   </Dialog>
 }
 
-function Setting({ title, detail, children }: { title: string; detail?: string; children: ReactNode }) {
-  return <div className="row"><span className="row-text"><strong>{t(title)}</strong>{detail && <small>{t(detail)}</small>}</span>{children}</div>
+function Setting({ title, detail, live, children }: { title: string; detail?: string; live?: boolean; children: ReactNode }) {
+  // live: the text changes while you look (Tor connecting), so it fades and the row grows smoothly instead of jumping.
+  return <div className="row"><span className="row-text"><strong>{t(title)}</strong>{detail && (live ? <Glide><small key={detail} className="text-fade">{t(detail)}</small></Glide> : <small>{t(detail)}</small>)}</span>{children}</div>
 }
 
 /** A row that opens something. The value, when there is one, sits on the right. */
@@ -189,7 +195,7 @@ function Link({ title, value, detail, danger, external, href, open }: { title: s
   return href ? <a className="row" href={href}>{body}</a> : <button className="row" onClick={open}>{body}</button>
 }
 
-export function SettingsPage({ languageFailed, contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, passkey, togglePasskey, changePassword, apps, appCount = 0, toggleTor, debug, openDebug }: {
+export function SettingsPage({ languageFailed, contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, changePassword, apps, appCount = 0, toggleTor, debug, openDebug }: {
   /** Debug mode: fake balances and transfers. */
   debug: boolean; openDebug: () => void
   /** The picked language's file didn't load. */
@@ -204,8 +210,6 @@ export function SettingsPage({ languageFailed, contacts, openContacts, importTok
   contacts: number; openContacts: () => void
   /** Show the recovery phrase, after the password. */
   phrase: () => void
-  /** Undefined hides the row (desktop, or no wallet open). */
-  passkey?: boolean; togglePasskey: () => void
   changePassword: () => void
   toggleTor: () => void
   /** Confirm before leaving for the ow2 About page or Discord. */
@@ -225,12 +229,9 @@ export function SettingsPage({ languageFailed, contacts, openContacts, importTok
       <Setting title="Pause network requests" detail="Receive addresses stay available">
         <button className="toggle" type="button" role="switch" aria-label={t('Pause network requests')} aria-checked={preferences.offline} onClick={() => update({ offline: !preferences.offline })}><span /></button>
       </Setting>
-      <Setting title="Route through Tor" detail={tor === 'connecting' ? 'Connecting to Tor…' : tor === 'on' ? 'Every request goes through Tor' : tor === 'failed' ? 'Can’t reach Tor, requests wait until it connects' : 'Hide your IP from every server'}>
+      <Setting title="Route through Tor" live detail={tor === 'connecting' ? 'Connecting to Tor…' : tor === 'on' ? 'Every request goes through Tor' : tor === 'failed' ? 'Can’t reach Tor, requests wait until it connects' : 'Hide your IP from every server'}>
         <button className="toggle" type="button" role="switch" aria-label={t('Route through Tor')} aria-checked={tor !== 'off'} onClick={toggleTor}><span /></button>
       </Setting>
-      {passkey !== undefined && <Setting title="Face ID unlock" detail="Unlock with a passkey, your password still works">
-        <button className="toggle" type="button" role="switch" aria-label={t('Face ID unlock')} aria-checked={passkey} onClick={togglePasskey}><span /></button>
-      </Setting>}
       <Setting title="Account protection" detail="Erase this wallet after 5 wrong passwords">
         <button className="toggle" type="button" role="switch" aria-label={t('Account protection')} aria-checked={preferences.protect} onClick={protect}><span /></button>
       </Setting>

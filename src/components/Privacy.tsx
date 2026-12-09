@@ -1,18 +1,33 @@
-import { Fragment, useState, type Ref } from 'react'
+import { Fragment, useEffect, useState, type Ref } from 'react'
 import { homeHref } from '../extension'
 import { ArrowLeft, ChevronDown } from 'lucide-react'
 import { Slot } from './Dialog'
 import { Brand } from './Icons'
 import { credits, dataSources, supporters, team } from '../credits'
 import './landing.css'
+
+/** Header line and shadow once the page is scrolled, same as the homepage header. */
+function useScrolledHeader() {
+  const [scrolled, setScrolled] = useState(() => scrollY > 8)
+  useEffect(() => {
+    let frame = 0
+    const update = () => { frame = 0; setScrolled(scrollY > 8) }
+    const onScroll = () => { if (!frame) frame = requestAnimationFrame(update) }
+    update()
+    addEventListener('scroll', onScroll, { passive: true })
+    return () => { cancelAnimationFrame(frame); removeEventListener('scroll', onScroll) }
+  }, [])
+  return scrolled ? 'landing-header is-scrolled' : 'landing-header'
+}
 import { t, tx, useLanguage } from '../i18n'
 
 const updated = 'December 8, 2026'
 
 /** Privacy policy. Keep in sync with what the app does. */
 export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
+  const header = useScrolledHeader()
   return <div className="landing">
-    <header className="landing-header">
+    <header className={header}>
       <div className="landing-container landing-header-inner">
         <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
@@ -26,12 +41,12 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
       <p>Still Wallet (“Still”) is a self-custody crypto wallet made by ow2 and developed by vewler. You can use Still without an account. Your recovery phrase and wallet password stay on your device.</p>
 
       <h2>What we collect</h2>
-      <p>Still has no sign-up, analytics, ads, trackers or crash reporting. The Still RPC gateway forwards network requests and does not save wallet data. Your hosting provider may retain standard access logs.</p>
+      <p>Still has no sign-up, analytics, ads, trackers or crash reporting. The Still host passes your network requests on to chain providers. It doesn’t write your IP address, your wallet addresses or your requests to any log or database, and its request logging is switched off. To stop abuse it counts requests per IP address for one minute. It counts them under a scrambled ID that changes every day, not under the address itself. A few answers stay in memory for up to ten minutes so the same thing isn’t asked twice. Cloudflare, which hosts Still, handles every connection and may keep its own network logs.</p>
 
       <h2>What stays on your device</h2>
       <p>Still saves the following in your browser’s local storage, on your device only:</p>
       <ul>
-        <li>Your recovery phrase, encrypted with your password (AES-256-GCM, key derived with Argon2id using 64 MB of memory). It is never sent anywhere. If you turn on Face ID or fingerprint unlock, a second copy is saved, encrypted with a key that only your device’s passkey can produce.</li>
+        <li>Your recovery phrase, encrypted with your password (AES-256-GCM, key derived with Argon2id using 64 MB of memory). It is never sent anywhere.</li>
         <li>Your Home coins and their order, imported and found tokens, the address book, and a history of transactions submitted from Still so Activity can show their status. These are encrypted with a key from your recovery phrase.</li>
         <li>Wallet names and emojis, your settings (such as language, hidden balances, currency, auto-lock, account protection, Tor and custom RPC addresses), the coins on your Charts tab, the last prices of listed coins, and a count of wrong password attempts if account protection is on. These aren’t encrypted, so anyone with access to this device can read them, but they don’t show what your wallets hold.</li>
       </ul>
@@ -40,7 +55,7 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
       <h2>Services Still connects to</h2>
       <p>Still uses chain providers and market data services. Their privacy policies apply.</p>
       <ul>
-        <li><strong>Network servers.</strong> The Still host forwards requests to the configured providers. It can see your IP address and request contents. Providers can see the wallet addresses, swap quotes, and signed transactions in those requests. If you set a custom RPC under <strong>Networks</strong>, it receives requests and your IP address directly. You can pause requests in <strong>Settings</strong>.</li>
+        <li><strong>Network servers.</strong> By default your requests go to the Still host, which passes them on to the chain providers. While it does that it can see your IP address and what the request asks for, like any server you connect to. It doesn’t log or store either, and it doesn’t pass your IP address on. Providers get the wallet addresses, swap quotes and signed transactions in those requests, arriving from a Cloudflare server near you. To keep your IP address from the Still host as well, turn on <strong>Route through Tor</strong> in <strong>Settings</strong>. If you set a custom RPC under <strong>Networks</strong>, requests for that network skip the Still host and go straight to your RPC, which then sees your IP address. You can pause requests in <strong>Settings</strong>.</li>
         <li><strong>Helius.</strong> The Still host forwards Solana requests to Helius. Those requests can contain your Solana address and signed transactions, but not your IP address.</li>
         <li><strong>NEAR Intents.</strong> Only if you swap between coins or networks. The Still host forwards the quote request, which contains the coins, the amount and your wallet addresses for receiving and refunds, but not your IP address. Swaps on the same network on Ethereum and Base use Uniswap contracts through the network servers.</li>
         <li><strong>Block explorers.</strong> To find tokens your wallet already holds, the Still host asks public explorers (Blockscout, Routescan and TronGrid) about your address. They don’t get your IP address.</li>
@@ -88,9 +103,10 @@ const terms: [heading: string, body: string][] = [
 
 /** Terms of service (footer link). */
 export function TermsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
+  const header = useScrolledHeader()
   const language = useLanguage()
   return <div className="landing">
-    <header className="landing-header">
+    <header className={header}>
       <div className="landing-container landing-header-inner">
         <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
@@ -116,8 +132,9 @@ export function TermsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: 
 
 /** Credits page (footer link). */
 export function CreditsPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
+  const header = useScrolledHeader()
   return <div className="landing">
-    <header className="landing-header">
+    <header className={header}>
       <div className="landing-container landing-header-inner">
         <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>
@@ -163,14 +180,16 @@ const faq: [question: string, answer: string][] = [
   ['Can I use my own RPC?', 'Yes. Open Networks in Settings and add a custom RPC URL for any network. Leave it blank to use the Still gateway.'],
   ['What does account protection do?', 'When it’s on, five wrong passwords in a row erase the wallet from this device. Only turn it on if your recovery phrase is backed up.'],
   ['Does Still track me?', 'No. There are no analytics, ads or trackers. The Privacy Policy lists what gets stored and what gets sent.'],
+  ['Can Still see my IP address?', 'Balance checks and sends go through the Still server, so it sees your IP address while it passes them on, like any website you open. It doesn’t log or store it, and the chain providers never get it. To hide it from the Still server too, turn on Route through Tor in Settings. With your own RPC under Networks, requests for that network skip the Still server and your RPC sees your IP address instead.'],
   ['Is Still open source?', 'Yes, under the MIT License.'],
 ]
 
 /** FAQ, answers animate open/closed. */
 export function FaqPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
+  const header = useScrolledHeader()
   const [open, setOpen] = useState<number>()
   return <div className="landing">
-    <header className="landing-header">
+    <header className={header}>
       <div className="landing-container landing-header-inner">
         <a className="landing-brand" href={homeHref} aria-label={t('Still home')}><Brand /></a>
         <a className="button secondary landing-button" href={back}><ArrowLeft size={16} /> {t('Back')}</a>

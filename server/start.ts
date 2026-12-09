@@ -36,7 +36,7 @@ const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, 
   response.setHeader('Content-Security-Policy', "frame-ancestors 'none'")
   response.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   response.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
-  response.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()')
+  response.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=(), payment=(), usb=(self), interest-cohort=()')
   // Only meaningful behind HTTPS (the usual deployment); browsers ignore it on plain HTTP.
   response.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   if (!knownHost(request.headers.host)) {

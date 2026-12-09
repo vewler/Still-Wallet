@@ -3,7 +3,7 @@ import { wordlist } from '@scure/bip39/wordlists/english.js'
 import { mnemonicToAccount } from 'viem/accounts'
 import { createKeyPairSignerFromPrivateKeyBytes } from '@solana/kit'
 import { VAULT_KEY, activeAccount } from './storage'
-import type { Addresses } from './networks'
+import { noAddresses, type Addresses } from './networks'
 import { bitcoinAddress, bitcoinCashAddress, dashAddress, kaspaAddress, zcashAddress, dogecoinAddress, litecoinAddress, publicKeys, tronAddress, xrpAddress } from './keys'
 import { passwordRules } from './passwords'
 import { moneroKeys } from './monero'
@@ -12,6 +12,7 @@ import { blake2b } from '@noble/hashes/blake2.js'
 import { sha3_256 } from '@noble/hashes/sha3.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { l1Addresses } from './l1/index'
+import { firstHardwareSlot, validHardware, type Hardware } from './hw/hardware'
 
 const iterations = 600_000
 const version = 1
@@ -42,10 +43,12 @@ export type Session = {
   vault: string
   /** Derivation index. 0 for a wallet with its own phrase. */
   account: number
-  /** Place on the Wallets list: 0-99 are accounts of the vault phrase, 100+ wallets with their own phrase. */
+  /** Place on the Wallets list: 0-99 are accounts of the vault phrase, 100-199 wallets with their own phrase, 200+ hardware wallets. */
   slot: number
-  /** This wallet's phrase, the one that signs. */
+  /** This wallet's phrase, the one that signs. Empty for a hardware wallet, whose device signs. */
   mnemonic: string
+  /** Set for a hardware wallet: what was read from the device when it was added. */
+  hardware?: Hardware
   /** The vault phrase. Unlocks everything else. */
   root: string
   addresses: Addresses
@@ -90,6 +93,7 @@ async function deriveKey(password: string, salt: Uint8Array<ArrayBuffer>, kdf?: 
   if (kdf) {
     // The worker (or the fallback) wipes the password bytes.
     const raw = await (await import('./kdf')).argon2Key(bytes, salt, kdf.m, kdf.t)
+    if (!(raw instanceof Uint8Array) || raw.length !== 32) throw new Error('The password could not be checked.')
     try { return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']) } finally { raw.fill(0) }
   }
   try {
@@ -104,6 +108,96 @@ async function deriveKey(password: string, salt: Uint8Array<ArrayBuffer>, kdf?: 
   } finally {
     bytes.fill(0)
   }
+}
+
+/** The only failure that counts as a wrong try for account protection. Everything else below gets its own message and is never counted. */
+export const wrongPassword = 'Incorrect password'
+/** The saved wallet is in a shape this build doesn't know (a tab left open over an update, a damaged file). */
+const cantRead = 'Still can’t read the saved wallet. Reload the page and try again.'
+/** The code that turns the password into the key didn't load or didn't run (a tab left open over an update, no connection, no memory). */
+const cantCheck = 'Part of Still didn’t load. Reload the page and try again.'
+
+const hex = (bytes: Uint8Array) => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+const selfTest = { password: 'still self test', salt: 'still/kdf/check!', argon2id: 'abdd06c40c37fd86a869f60310200033f86f5a7305c9ce0e2b8496eeabf06b97', pbkdf2: '94a4c4a3e697d87f43848de3963505528111b3fd63e36c88ca898049dffeb3f7' }
+const sound = new Map<string, Promise<boolean>>()
+
+/**
+ * Does this browser turn a password into the right key at all? A small run with a known answer, through the same code a real unlock uses.
+ * Asked before a failed unlock is called a wrong password: if the key code is broken here, every password would look wrong,
+ * and with account protection on that would erase the wallet. A pass is remembered for this visit, a fail is asked again.
+ */
+function kdfWorks(kdf?: Kdf) {
+  const name = kdf ? kdf.name : 'pbkdf2'
+  const known = sound.get(name)
+  if (known) return known
+  const run = (async () => {
+    const password = encoder.encode(selfTest.password)
+    const salt = encoder.encode(selfTest.salt)
+    if (kdf) return hex(await (await import('./kdf')).argon2Key(password, salt, 64, 2)) === selfTest.argon2id
+    try {
+      const material = await crypto.subtle.importKey('raw', password, 'PBKDF2', false, ['deriveBits'])
+      return hex(new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 1000, hash: 'SHA-256' }, material, 256))) === selfTest.pbkdf2
+    } finally { password.fill(0) }
+  })().catch(() => false)
+  sound.set(name, run)
+  void run.then((works) => { if (!works) sound.delete(name) })
+  return run
+}
+
+/** A part of the app failed to load: the page checks whether a new version replaced this one and offers a reload (App.tsx). */
+function loadFailed() {
+  try { dispatchEvent(new Event('vite:preloadError')) } catch { /* Not in a page. */ }
+}
+
+/**
+ * Opens saved vault text with a password. Throws `wrongPassword` only when the vault was read, the key code ran and proved itself,
+ * and the vault still didn't open. A vault this build can't read or key code that can't run is a different error.
+ */
+async function openSaved(raw: string, password: string): Promise<{ vault: StoredVault; phrase: string }> {
+  let vault: StoredVault
+  let salt: Uint8Array<ArrayBuffer>
+  let iv: Uint8Array<ArrayBuffer>
+  let data: Uint8Array<ArrayBuffer>
+  try {
+    vault = JSON.parse(raw) as StoredVault
+    if (!vault || vault.version !== version || !/^[\da-f-]{36}$/i.test(vault.id) || !validKdf(vault.kdf)) throw new Error('Unsupported vault.')
+    salt = decode(vault.salt)
+    iv = decode(vault.iv)
+    data = decode(vault.data)
+    // 16 bytes is the seal alone, with nothing inside.
+    if (salt.length !== 16 || iv.length !== 12 || data.length <= 16 || data.length > 512) throw new Error('Invalid vault.')
+  } catch {
+    throw new Error(cantRead)
+  }
+  let key: CryptoKey
+  try { key = await deriveKey(password, salt, vault.kdf) } catch {
+    loadFailed()
+    throw new Error(cantCheck)
+  }
+  let plaintext: Uint8Array<ArrayBuffer>
+  try {
+    plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: associatedData(vault.id, vault.kdf) }, key, data))
+  } catch (problem) {
+    // "OperationError" is how AES-GCM says the key doesn't fit. Anything else isn't about the password.
+    if ((problem as { name?: unknown } | null)?.name !== 'OperationError' || !(await kdfWorks(vault.kdf))) throw new Error(cantCheck)
+    throw new Error(wrongPassword)
+  }
+  let phrase = ''
+  try { phrase = new TextDecoder().decode(plaintext) } catch { /* Not text. */ } finally { plaintext.fill(0) }
+  // It opened, so the password is right. What's inside isn't a phrase this build knows.
+  if (!validPhrase(phrase)) throw new Error(cantRead)
+  return { vault, phrase }
+}
+
+/**
+ * Loads the key code for the saved vault ahead of the first unlock, so a tab that sits on the lock screen while Still is updated
+ * still has it. Also the copy that runs on the page when the worker file is gone.
+ */
+export function prepareUnlock() {
+  try {
+    const vault = JSON.parse(localStorage.getItem(VAULT_KEY) ?? 'null') as StoredVault | null
+    if (vault?.kdf) void import('./kdf').then((kdf) => kdf.warm()).catch(() => undefined)
+  } catch { /* Nothing saved or not readable: unlock says so. */ }
 }
 
 async function signHmac(key: Uint8Array<ArrayBuffer>, message: Uint8Array<ArrayBuffer>) {
@@ -203,45 +297,73 @@ export async function sessionFor(vault: string, mnemonic: string, account = 0, r
   return { id: slot ? `${vault}:${slot}` : vault, vault, account, slot, mnemonic, root, addresses, activityKey }
 }
 
-/* Wallets added with their own phrase. Encrypted with a key from the vault phrase, so password changes, resets and Face ID cover them too. */
+/* Wallets added with their own phrase. Encrypted with a key from the vault phrase, so password changes and resets cover them too. */
 const PHRASES_KEY = 'still.phrases.v1'
 export const firstOwnPhraseSlot = 100
 
-async function phrasesKey(root: string, vault: string) {
+/** Hardware wallets, sealed the same way. Nothing secret is in there, but a copied browser profile shouldn't list your addresses either. */
+const HARDWARE_KEY = 'still.hardware.v1'
+type Sealed = { key: string; info: string }
+const phrasesStore: Sealed = { key: PHRASES_KEY, info: 'still/phrases/1' }
+const hardwareStore: Sealed = { key: HARDWARE_KEY, info: 'still/hardware/1' }
+
+async function sealedKey(store: Sealed, root: string, vault: string) {
   const bytes = encoder.encode(root)
   try {
     const material = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey'])
-    return await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: encoder.encode(vault), info: encoder.encode('still/phrases/1') },
+    return await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: encoder.encode(vault), info: encoder.encode(store.info) },
       material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
   } finally {
     bytes.fill(0)
   }
 }
 
-const phrasesData = (vault: string) => encoder.encode(`still/phrases/1/${vault}`)
+const sealedData = (store: Sealed, vault: string) => encoder.encode(`${store.info}/${vault}`)
 
-async function readPhrases(vault: string, root: string): Promise<Record<number, string>> {
+async function readSealed<T>(store: Sealed, vault: string, root: string): Promise<Record<number, T>> {
   let stored: { vault?: string; iv?: string; data?: string } | null = null
-  try { stored = JSON.parse(localStorage.getItem(PHRASES_KEY) ?? 'null') } catch { /* Treated as none. */ }
+  try { stored = JSON.parse(localStorage.getItem(store.key) ?? 'null') } catch { /* Treated as none. */ }
   if (!stored || stored.vault !== vault || !stored.iv || !stored.data) return {}
-  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(stored.iv), additionalData: phrasesData(vault) }, await phrasesKey(root, vault), decode(stored.data)))
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(stored.iv), additionalData: sealedData(store, vault) }, await sealedKey(store, root, vault), decode(stored.data)))
   try { return JSON.parse(new TextDecoder().decode(plain)) } finally { plain.fill(0) }
 }
 
-async function savePhrases(vault: string, root: string, phrases: Record<number, string>) {
+async function saveSealed(store: Sealed, vault: string, root: string, value: Record<number, unknown>) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const plain = encoder.encode(JSON.stringify(phrases))
+  const plain = encoder.encode(JSON.stringify(value))
   try {
-    const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: phrasesData(vault) }, await phrasesKey(root, vault), plain))
-    localStorage.setItem(PHRASES_KEY, JSON.stringify({ vault, iv: encode(iv), data: encode(data) }))
+    const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: sealedData(store, vault) }, await sealedKey(store, root, vault), plain))
+    localStorage.setItem(store.key, JSON.stringify({ vault, iv: encode(iv), data: encode(data) }))
   } finally {
     plain.fill(0)
   }
 }
 
+const readPhrases = (vault: string, root: string) => readSealed<string>(phrasesStore, vault, root)
+const savePhrases = (vault: string, root: string, phrases: Record<number, string>) => saveSealed(phrasesStore, vault, root, phrases)
+
+async function readHardware(vault: string, root: string) {
+  const saved = await readSealed<unknown>(hardwareStore, vault, root)
+  return Object.fromEntries(Object.entries(saved).filter(([, entry]) => validHardware(entry))) as Record<number, Hardware>
+}
+
+/** A hardware wallet's session: its addresses, no phrase. Signing asks the device (src/hw/signer.ts). */
+async function hardwareSession(vault: string, root: string, slot: number): Promise<Session | undefined> {
+  const hardware = (await readHardware(vault, root).catch(() => ({} as Record<number, Hardware>)))[slot]
+  if (!hardware) return undefined
+  const addresses = { ...noAddresses(), bitcoin: hardware.bitcoin?.address ?? '', ethereum: hardware.ethereum ?? '', solana: hardware.solana ?? '' }
+  return { id: `${vault}:${slot}`, vault, account: hardware.account, slot, mnemonic: '', root, addresses, activityKey: await deriveActivityKey(root, vault), hardware }
+}
+
 /** Session for a place on the Wallets list. On unlock a missing phrase falls back to the first wallet instead of locking you out. */
 async function walletSession(vault: string, root: string, slot: number, fallback = false): Promise<Session> {
   if (slot < firstOwnPhraseSlot) return sessionFor(vault, root, slot, root, slot)
+  if (slot >= firstHardwareSlot) {
+    const session = await hardwareSession(vault, root, slot)
+    if (session) return session
+    if (fallback) return sessionFor(vault, root, 0)
+    throw new Error('Still could not open this wallet.')
+  }
   const phrase = await readPhrases(vault, root).then((phrases) => phrases[slot], () => undefined)
   if (phrase && validPhrase(phrase)) return sessionFor(vault, phrase, 0, root, slot)
   if (fallback) return sessionFor(vault, root, 0)
@@ -272,6 +394,26 @@ export async function addOwnPhrase(session: Session, phrase: string, slot: numbe
   await savePhrases(session.vault, session.root, { ...phrases, [slot]: mnemonic })
 }
 
+/** Save a hardware wallet in a free slot. */
+export async function addHardware(session: Session, hardware: Hardware, slot: number) {
+  assertSecure()
+  if (!validHardware(hardware)) throw new Error('The device sent an answer Still can’t use. Nothing was signed.')
+  if (!Number.isInteger(slot) || slot < firstHardwareSlot || slot >= firstHardwareSlot + 100) throw new Error('You can add up to 100 wallets.')
+  const saved = await readHardware(session.vault, session.root)
+  const same = (entry: Hardware) => (!!hardware.ethereum && entry.ethereum === hardware.ethereum) || (!!hardware.solana && entry.solana === hardware.solana) ||
+    (!!hardware.bitcoin && entry.bitcoin?.xpub === hardware.bitcoin.xpub)
+  if (Object.values(saved).some(same)) throw new Error('This account of the device is already in Still Wallet.')
+  await saveSealed(hardwareStore, session.vault, session.root, { ...saved, [slot]: hardware })
+}
+
+/** Drop a deleted hardware wallet's addresses from this device. */
+export async function removeHardware(session: Session, slot: number) {
+  const saved = await readHardware(session.vault, session.root)
+  if (!(slot in saved)) return
+  delete saved[slot]
+  await saveSealed(hardwareStore, session.vault, session.root, saved)
+}
+
 /** Drop a deleted wallet's own phrase from this device. */
 export async function removeOwnPhrase(session: Session, slot: number) {
   const phrases = await readPhrases(session.vault, session.root)
@@ -297,19 +439,34 @@ async function phraseCheck(mnemonic: string, id: string, kind: 1 | 2 = 1) {
 
 const sameText = (a: string, b: string) => a.length === b.length && [...a].every((character, index) => character === b[index])
 
+/** Vaults made in this visit whose settings haven't been sealed yet. */
+const born = new Set<string>()
+
 /**
  * Has this vault's sealed settings copy (storage.ts) been made yet?
  * 'sealed': yes, so a missing copy means it was removed from outside the app.
- * 'first': not yet, this is the first open of a new wallet or of one saved before the sealed copy existed.
+ * 'new': the wallet was made in this visit and nothing is sealed yet.
+ * 'first': not yet, this is the first open of a wallet saved before the sealed copy existed.
  * 'unknown': the vault has no readable check, which only very old vaults and changed files have.
  * The answer is the kind of check saved in the vault. Only the phrase can make either kind, so nobody without it can turn 'sealed' back into 'first'.
+ * Someone who copied the vault while it still said 'first' can put that old vault back, so a first run is handled as untested
+ * (useWallet.checkSettings), and it ends on the date below, when a wallet that's in use has long been opened. New wallets never say 'first' at all.
  */
-export async function settingsMarker(id: string, root: string): Promise<'sealed' | 'first' | 'unknown'> {
+export async function settingsMarker(id: string, root: string): Promise<'sealed' | 'new' | 'first' | 'unknown'> {
   let check: unknown
   try { const vault = JSON.parse(localStorage.getItem(VAULT_KEY) ?? 'null') as StoredVault | null; if (vault?.id === id) check = vault.check } catch { /* Unknown. */ }
   if (typeof check !== 'string' || !check) return 'unknown'
-  if (sameText(check, await phraseCheck(root, id, 2))) return 'sealed'
-  return sameText(check, await phraseCheck(root, id, 1)) ? 'first' : 'unknown'
+  if (sameText(check, await phraseCheck(root, id, 2))) return born.has(id) ? 'new' : 'sealed'
+  if (!sameText(check, await phraseCheck(root, id, 1))) return 'unknown'
+  return Date.now() < rewrapEveryone ? 'first' : 'sealed'
+}
+
+/** Until the date above a wallet from before settings were sealed in full may still turn up for its first open. */
+export const firstRunsOpen = () => Date.now() < rewrapEveryone
+
+/** The new wallet's settings are sealed and saved: from here on a missing copy means someone removed it. */
+export function settingsSealed(id: string) {
+  born.delete(id)
 }
 
 /** Call once the sealed settings copy is saved. */
@@ -444,7 +601,8 @@ export async function createVault(phrase: string, password: string) {
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const kdf = await newKdf()
-  const [key, session, check] = await Promise.all([deriveKey(password, salt, kdf), sessionFor(id, mnemonic), phraseCheck(mnemonic, id)])
+  // The check says 'sealed' from the start (see settingsMarker), this visit remembers that the first sealing is still to come.
+  const [key, session, check] = await Promise.all([deriveKey(password, salt, kdf), sessionFor(id, mnemonic), phraseCheck(mnemonic, id, 2)])
   const plaintext = encoder.encode(mnemonic)
   let data: ArrayBuffer
   try {
@@ -459,6 +617,7 @@ export async function createVault(phrase: string, password: string) {
   }
   if (navigator.locks) await navigator.locks.request(VAULT_KEY, save)
   else save()
+  born.add(id)
   keepStorage()
   return session
 }
@@ -467,24 +626,8 @@ export async function unlockVault(password: string) {
   assertSecure()
   const raw = localStorage.getItem(VAULT_KEY)
   if (!raw) throw new Error('No wallet is saved in this browser.')
-  let id = ''
-  let phrase = ''
-  let vault: StoredVault
-  try {
-    vault = JSON.parse(raw) as StoredVault
-    if (vault.version !== version || !/^[\da-f-]{36}$/i.test(vault.id) || !validKdf(vault.kdf)) throw new Error('Unsupported vault.')
-    const salt = decode(vault.salt)
-    const iv = decode(vault.iv)
-    const data = decode(vault.data)
-    if (salt.length !== 16 || iv.length !== 12 || data.length > 512) throw new Error('Invalid vault.')
-    const key = await deriveKey(password, salt, vault.kdf)
-    const plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: associatedData(vault.id, vault.kdf) }, key, data))
-    try { phrase = new TextDecoder().decode(plaintext) } finally { plaintext.fill(0) }
-    if (!validPhrase(phrase)) throw new Error('Invalid vault.')
-    id = vault.id
-  } catch {
-    throw new Error('Incorrect password')
-  }
+  const { vault, phrase } = await openSaved(raw, password)
+  const id = vault.id
   const session = await walletSession(id, phrase, activeAccount(id), true)
   // Still's own background saves (stronger copy, settings marker) rewrite the vault of the same wallet, that's fine. Another wallet in its place isn't.
   const now = localStorage.getItem(VAULT_KEY)
@@ -495,7 +638,7 @@ export async function unlockVault(password: string) {
   return session
 }
 
-/** Re-encrypt the saved phrase with a new password. The old vault stays in place until the new one is built and checked, then one write swaps it. Same id, so names, activity and Face ID unlock keep working. */
+/** Re-encrypt the saved phrase with a new password. The old vault stays in place until the new one is built and checked, then one write swaps it. Same id, so names and activity keep working. */
 export async function changePassword(vaultId: string, current: string, next: string) {
   assertSecure()
   const missing = passwordRules.filter((rule) => !rule.test(next))
@@ -503,18 +646,9 @@ export async function changePassword(vaultId: string, current: string, next: str
   if (next.length > 256) throw new Error('Use a password of at most 256 characters.')
   const raw = localStorage.getItem(VAULT_KEY)
   if (!raw) throw new Error('No wallet is saved in this browser.')
-  let vault: StoredVault
-  let plaintext: Uint8Array<ArrayBuffer> | undefined
-  try {
-    vault = JSON.parse(raw) as StoredVault
-    if (vault.version !== version || vault.id !== vaultId || !validKdf(vault.kdf)) throw new Error('Invalid vault.')
-    const key = await deriveKey(current, decode(vault.salt), vault.kdf)
-    plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(vault.iv), additionalData: associatedData(vault.id, vault.kdf) }, key, decode(vault.data)))
-    if (!validPhrase(new TextDecoder().decode(plaintext))) throw new Error('Invalid vault.')
-  } catch {
-    plaintext?.fill(0)
-    throw new Error('Incorrect password')
-  }
+  const { vault, phrase } = await openSaved(raw, current)
+  if (vault.id !== vaultId) throw new Error('The saved wallet changed. Try again.')
+  const plaintext = encoder.encode(phrase)
   try {
     const salt = crypto.getRandomValues(new Uint8Array(16))
     const iv = crypto.getRandomValues(new Uint8Array(12))
@@ -523,7 +657,7 @@ export async function changePassword(vaultId: string, current: string, next: str
     const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: associatedData(vault.id, kdf) }, key, plaintext))
     // Prove the new copy opens before touching the saved one.
     const check = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: associatedData(vault.id, kdf) }, key, data))
-    const same = check.length === plaintext.length && check.every((byte, index) => byte === plaintext![index])
+    const same = check.length === plaintext.length && check.every((byte, index) => byte === plaintext[index])
     check.fill(0)
     if (!same) throw new Error('The password could not be changed. Nothing was changed.')
     const updated: StoredVault = { version, id: vault.id, salt: encode(salt), iv: encode(iv), data: encode(data), kdf, check: vault.check }
@@ -547,12 +681,4 @@ export async function removeVault(walletId: string) {
   if (navigator.locks) await navigator.locks.request(VAULT_KEY, remove)
   else remove()
   void import('./storage').then((storage) => storage.forgetSealedSettings(walletId)).catch(() => undefined)
-}
-
-/** Open the saved vault with a phrase from passkey unlock. */
-export async function passkeySession(id: string, phrase: string) {
-  const raw = localStorage.getItem(VAULT_KEY)
-  if (!raw || JSON.parse(raw).id !== id || !validPhrase(phrase)) throw new Error('Face ID didn’t work. Use your password.')
-  keepStorage()
-  return walletSession(id, phrase, activeAccount(id), true)
 }

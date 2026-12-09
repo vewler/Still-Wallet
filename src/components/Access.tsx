@@ -9,6 +9,9 @@ import { t } from '../i18n'
 // Crypto code is lazy loaded (prewarmed after first paint) to keep it out of the main bundle.
 const vault = () => import('../vault')
 
+/** Which of the 12 words the backup check asks for, 0 to 11. */
+const randomWord = () => Math.floor(crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32 * 12)
+
 type AccessStep = 'choose' | 'create' | 'verify' | 'import' | 'password' | 'unlock' | 'forgot' | 'recover' | 'reset' | 'erase' | 'done'
 const order: AccessStep[] = ['choose', 'create', 'import', 'verify', 'password', 'unlock', 'forgot', 'recover', 'reset', 'erase', 'done']
 
@@ -20,12 +23,13 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
   const [step, setStep] = useState<AccessStep>(locked ? 'unlock' : 'choose')
   const [phrase, setPhrase] = useState('')
   const [answer, setAnswer] = useState('')
-  const [wordIndex] = useState(() => Math.floor(crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32 * 12))
+  const [wordIndex, setWordIndex] = useState(randomWord)
+  const asked = useRef([wordIndex])
   const [password, setPassword] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [error, setError] = useState('')
   const [tries, setTries] = useState(0)
-  const [failures, setFailures] = useState(failedUnlocks)
+  const [failures, setFailures] = useState(() => Math.min(failedUnlocks(), maxUnlockAttempts - 1))
   const [busy, setBusy] = useState(false)
   const [unlocked, setUnlocked] = useState(false)
   const [origin, setOrigin] = useState<'verify' | 'import'>('verify')
@@ -58,6 +62,20 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
     setSwapIn(false)
     fadeTitle.current = false
     setStep(next)
+  }
+
+  // Back from the backup check, or back to it: it asks for another word, so looking up the one it asked for doesn't help.
+  const stepBack = (next: AccessStep) => {
+    if (step === 'verify' || next === 'verify') {
+      // One that wasn't asked for yet. Once all twelve were, any but the last one.
+      if (asked.current.length >= 12) asked.current = [wordIndex]
+      let other = randomWord()
+      while (asked.current.includes(other)) other = randomWord()
+      asked.current.push(other)
+      setWordIndex(other)
+      setAnswer('')
+    }
+    changeStep(next)
   }
 
   // Errors stay until replaced, so a repeat shakes instead of reopening.
@@ -136,7 +154,7 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
       if (step !== 'unlock' || !protect || !(problem instanceof Error && problem.message === 'Incorrect password')) return
       const count = failedUnlocks() + 1
       try { saveFailedUnlocks(count) } catch { /* Still enforce within this session. */ }
-      setFailures(count)
+      setFailures(Math.min(count, maxUnlockAttempts - 1))
       if (count >= maxUnlockAttempts) await erase()
     } finally {
       setBusy(false)
@@ -244,7 +262,7 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
         </span>}
       </button>
       {step === 'unlock' && <button type="button" className="button text-button wide swap-below" disabled={busy || unlocked} onClick={() => swapTo('forgot')}>{t('Forgot password?')}</button>}
-      {step !== 'unlock' && <button type="button" className={step === 'recover' ? 'button text-button wide swap-below' : 'button text-button wide'} disabled={busy} onClick={() => step === 'recover' ? swapTo('forgot') : step === 'reset' ? changeStep('recover') : changeStep(step === 'verify' ? 'create' : step === 'password' ? origin : 'choose')}><ArrowLeft size={16} /> {t('Back')}</button>}
+      {step !== 'unlock' && <button type="button" className={step === 'recover' ? 'button text-button wide swap-below' : 'button text-button wide'} disabled={busy} onClick={() => step === 'recover' ? swapTo('forgot') : step === 'reset' ? changeStep('recover') : stepBack(step === 'verify' ? 'create' : step === 'password' ? origin : 'choose')}><ArrowLeft size={16} /> {t('Back')}</button>}
     </form>}
   </Dialog>
 }

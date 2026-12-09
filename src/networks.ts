@@ -105,8 +105,22 @@ export const tokenExplorers: Partial<Record<NetworkId, string>> = {
   'tron-main': 'api.trongrid.io', 'bnb-main': 'tokens.pancakeswap.finance', 'avalanche-main': 'api.routescan.io/v2/network/mainnet/evm/43114', 'zksync-main': 'zksync.blockscout.com', 'ethereumclassic-main': 'etc.blockscout.com',
 }
 
-export function activeNetworks(environment: Environment) {
-  return chains.map((chain) => networks[`${chain}-${environment}`])
+/**
+ * A hardware wallet holds coins only on the networks its device was read for. While one is open, `holdOnly` has its test
+ * and every list of networks to hold, send or swap coins on leaves the others out. Pass `every` for lists that aren't about this wallet.
+ */
+let held: ((network: Network) => boolean) | undefined
+export function holdOnly(test?: (network: Network) => boolean) { held = test }
+export const holds = (id: NetworkId) => !held || (Object.hasOwn(networks, id) && held(networks[id]))
+
+export function activeNetworks(environment: Environment, every = false) {
+  const list = chains.map((chain) => networks[`${chain}-${environment}`])
+  return held && !every ? list.filter(held) : list
+}
+
+/** An address list with nothing in it yet. */
+export function noAddresses() {
+  return Object.fromEntries([...chains, 'aptosPublicKey'].map((key) => [key, ''])) as Addresses
 }
 
 export function addressFor(network: Network, addresses: Addresses) {

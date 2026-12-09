@@ -50,6 +50,12 @@ export function nearTransaction(signer: string, publicKey: Uint8Array, nonce: bi
   return concat(text(signer), [0], publicKey, u64(nonce), text(receiver), blockHash, u32(1), [3], u128(deposit))
 }
 
+/** The account check of a NEAR send, by itself. */
+export function nearRecipient(recipient: string) {
+  const to = recipient.trim().toLowerCase()
+  if (!accountPattern.test(to) || to.length < 2) throw new Error('Enter a valid NEAR account (name.near or a 64-character implicit account).')
+}
+
 export async function quoteNear(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   if (!accountPattern.test(to) || to.length < 2) throw new Error('Enter a valid NEAR account (name.near or a 64-character implicit account).')

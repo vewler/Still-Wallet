@@ -4,6 +4,7 @@ import { VitePWA } from 'vite-plugin-pwa'
 import basicSsl from '@vitejs/plugin-basic-ssl'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { createGateway } from './server/gateway.ts'
 
 // Local dev uses the same public vars as the worker (WalletConnect project id, RPC overrides).
@@ -29,6 +30,19 @@ const csp = [
 // `npm run build:extension` builds the browser extension from the same code (mode "extension", see scripts/build-extension.mjs).
 // It sets SOURCE_DATE_EPOCH to the commit time, so the same commit always gives the same files.
 const builtAt = process.env.SOURCE_DATE_EPOCH ? new Date(Number(process.env.SOURCE_DATE_EPOCH) * 1000) : new Date()
+
+// The BitBox02 library ships its own USB code, which also talks to a helper app on localhost. Still gives it its own
+// (src/hw/bitboxHid.ts): WebHID only, and it picks the BitBox02 among the devices this site may use.
+function bitboxUsb(): Plugin {
+  const own = fileURLToPath(new URL('./src/hw/bitboxHid.ts', import.meta.url))
+  return {
+    name: 'still-bitbox-usb',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (source === './webhid.js' && importer && /bitbox-api[\\/]bitbox_api_bg\.js/.test(importer)) return own
+    },
+  }
+}
 
 // Other languages are a file of their own, which the app only asks for once its main code runs.
 // This tiny script picks the language the same way src/i18n.tsx does and starts that download with the page,
@@ -85,6 +99,7 @@ export default defineConfig(({ mode }) => ({
   },
   plugins: [
     react(),
+    bitboxUsb(),
     // `npm run dev:phone` serves HTTPS on the LAN so a phone can test (crypto needs a secure origin).
     ...(mode === 'phone' || process.env.STILL_HTTPS ? [basicSsl()] : []),
     {

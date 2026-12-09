@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { activeNetworks, defaultEndpoint, networks, tokenExplorers, type Network, type NetworkId } from './networks'
+import { activeNetworks, defaultEndpoint, holdOnly, networks, tokenExplorers, type Network, type NetworkId } from './networks'
+import { firstHardwareSlot, hardwareHolds, hardwareNames, type Hardware } from './hw/hardware'
 import { contractKey, setUserTokens, tokenById, tokens, tokensFor, userTokenId, type UserToken } from './tokens'
 import { bigFeeValue } from './fees'
 import { allAssets, defaultLayout, type AssetLayout } from './assets'
-import { VAULT_KEY, SETTINGS_KEY, activitySaved, forgetActivity, forgetWalletData, openWalletData, loadActivity, readActivity, readAssetLayout, readHeld, readUserTokens, saveHeld, saveAssetLayout, saveUserTokens, savedVaultId, saveAccounts, forgetWallet, nextAccount, nextOwnPhraseSlot, saveWalletEmoji, saveWalletName, walletEmoji, walletIds, walletName, readPreferences, saveActivity, savePreferences, openGuard, sealGuard, sameSettings, walletDataSaved, forgetContacts, loadContacts, saveContacts, type ActivityItem, type Contact, type GuardedSettings, type Preferences } from './storage'
+import { VAULT_KEY, SETTINGS_KEY, activitySaved, forgetActivity, forgetWalletData, openWalletData, loadActivity, readActivity, readAssetLayout, readHeld, readUserTokens, saveHeld, saveAssetLayout, saveUserTokens, savedVaultId, saveAccounts, forgetWallet, nextAccount, nextOwnPhraseSlot, nextHardwareSlot, saveWalletEmoji, saveWalletName, walletEmoji, walletIds, walletName, readPreferences, refreshPreferences, saveActivity, savePreferences, openGuard, sealGuard, sameSettings, isGuardKey, walletDataSaved, forgetContacts, loadContacts, saveContacts, type ActivityItem, type Contact, type GuardedSettings, type Preferences } from './storage'
 import type { Session } from './vault'
 import { deriveSession, stopDeriving } from './derive'
 import type { Prices, Quote } from './rpc'
@@ -40,6 +41,10 @@ function hasVault() {
   try { return localStorage.getItem(VAULT_KEY) !== null } catch { return false }
 }
 
+const putBackNote = 'Settings were changed outside Still, so they were put back.'
+/** Set and removed at once: only the storage event it makes in the other tabs matters. */
+const PUT_BACK_KEY = 'still.note.v1'
+
 export function useWallet(close: () => void, notify: (message: string, warn?: boolean) => void) {
   const [preferences, setPreferences] = useState(readPreferences)
   const [saved, setSaved] = useState(hasVault)
@@ -75,6 +80,9 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   const debugOpened = useRef<string | undefined>(undefined)
   // Something about the saved settings needs a tap from the user, see checkSettings.
   const [settingsNotice, setSettingsNotice] = useState<{ kind: 'custom' | 'reset'; networks: string[] }>()
+  // Custom nodes found on a first run wait for the user's answer. Until then this tab makes no requests and seals nothing: what to go back to.
+  const held = useRef<{ settings: GuardedSettings; reset: boolean } | undefined>(undefined)
+  const following = useRef(0)
   // Debug mode swaps in made up balances and activity, each wallet its own. The real ones stay untouched underneath.
   const debug = useSyncExternalStore(subscribeDebug, debugState)
   const fakeMoney = debug && session ? debugWallet(session.id) : undefined
@@ -126,7 +134,15 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     debugSealed.current = false
     debugOpened.current = undefined
     setSettingsNotice(undefined)
+    following.current++
+    if (held.current) {
+      // The question was never answered: nothing was saved, so the next unlock asks again.
+      held.current = undefined
+      currentPreferences.current = readPreferences()
+      setPreferences(currentPreferences.current)
+    }
     target.current = undefined
+    holdOnly()
     sessions.current.clear()
     seen.current.clear()
     stopDeriving()
@@ -144,10 +160,15 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     close()
   }, [close, resetRequests])
 
+  useEffect(refreshPreferences, [])
+
   useEffect(() => {
     const syncVault = (event: StorageEvent) => {
       // Settings changed in another tab (pause requests, hide balances, a custom node): this tab follows, so it doesn't keep going on the old ones or write them back later.
-      if (event.key === SETTINGS_KEY) { followPreferences(); return }
+      // While unlocked a change only counts once the tab that made it has sealed it, see followSettings.
+      if (event.key === SETTINGS_KEY || (active.current && isGuardKey(event.key, active.current.vault))) { void followSettings(); return }
+      // Another tab put settings back after a change from outside: the note shows here too, whichever tab the user is looking at.
+      if (event.key === PUT_BACK_KEY) { if (event.newValue && active.current) notify(putBackNote); return }
       if (event.key !== VAULT_KEY && event.key !== null) return
       lock()
       setSaved(hasVault())
@@ -159,7 +180,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   useEffect(() => {
     if (!session) return
     if (preferences.autoLock === 0) {
-      // Instant: lock on hide or blur. A prompt the app opened itself (camera, Face ID) takes the focus too: wait for it, then lock if the window really is away.
+      // Instant: lock on hide or blur. A prompt the app opened itself (camera) takes the focus too: wait for it, then lock if the window really is away.
       const blur = () => { if (!prompting()) lock() }
       const visibility = () => { if (document.visibilityState === 'hidden' && !prompting()) lock() }
       const settled = afterPrompts(() => { if (document.visibilityState === 'hidden' || !document.hasFocus()) lock() })
@@ -195,6 +216,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   /** Load balances behind the lock screen, so the wallet opens with them already there. */
   async function preload(value: Session) {
     active.current = value
+    scope(value)
     setDebugWallet(value.id)
     resetRequests()
     setBalances({})
@@ -213,10 +235,17 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     if (session) seen.current.set(session.id, { balances, tokens: tokenBalances })
   }, [session, balances, tokenBalances])
 
+  /** A hardware wallet's lists only have the networks its device was read for. */
+  function scope(value: Session) {
+    const hardware = value.hardware
+    holdOnly(hardware ? (network) => hardwareHolds(hardware, network) : undefined)
+  }
+
   function start(value: Session) {
     const ready = preloaded.current === value
     preloaded.current = undefined
     active.current = value
+    scope(value)
     setDebugWallet(value.id)
     target.current = undefined
     setSwitching(undefined)
@@ -390,6 +419,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
 
   /** XMR scans separately (and only while shown), it can take much longer than the other balances. */
   function loadMonero(wallet: Session, signal?: AbortSignal) {
+    if (wallet.hardware) return
     const network = networks[monero]
     moneroUsed = true
     void import('./moneroWallet').then((xmr) => xmr.moneroBalance(wallet, currentPreferences.current.rpc[monero] ?? defaultEndpoint(network))).then(
@@ -406,8 +436,9 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   function openSlot(wallet: Session, slot: number) {
     const saved = sessions.current.get(slot)
     if (saved) return saved
-    const next = import('./vault').then((vault) => vault.walletSource(wallet, slot))
-      .then((source) => deriveSession({ vault: wallet.vault, root: wallet.root, slot, ...source }))
+    // A hardware wallet has no keys to make, only saved addresses to read.
+    const next = slot >= firstHardwareSlot ? import('./vault').then((vault) => vault.accountSession(wallet, slot))
+      : import('./vault').then((vault) => vault.walletSource(wallet, slot)).then((source) => deriveSession({ vault: wallet.vault, root: wallet.root, slot, ...source }))
     sessions.current.set(slot, next)
     next.catch(() => { if (sessions.current.get(slot) === next) sessions.current.delete(slot) })
     return next
@@ -461,6 +492,25 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     notify('Wallet added')
   }
 
+  /** Add a hardware wallet from what was read off the device. Throws a message for the sheet. */
+  async function addHardwareWallet(hardware: Hardware) {
+    const wallet = active.current
+    if (!wallet) throw new Error('The wallet is unavailable. Unlock and try again.')
+    const slot = nextHardwareSlot(wallet.vault)
+    if (slot === undefined) throw new Error('You can add up to 100 wallets.')
+    await (await import('./vault')).addHardware(wallet, hardware, slot)
+    if (active.current !== wallet) return
+    try { saveAccounts(wallet.vault, { order: [...walletIds(wallet.vault).map((entry) => entry.account), slot] }) } catch { throw new Error('This browser could not save the new wallet.') }
+    // Named after the device, so it's told apart from the wallets whose keys are in Still.
+    const taken = new Set(walletIds(wallet.vault).filter((entry) => entry.account !== slot).map((entry) => walletName(entry.id)))
+    const device = hardwareNames[hardware.kind]
+    let name = device
+    for (let count = 2; taken.has(name); count++) name = `${device} ${count}`
+    try { saveWalletName(`${wallet.vault}:${slot}`, name) } catch { /* Keeps the usual "Wallet N". */ }
+    loadWallets(wallet.vault)
+    notify('Wallet added')
+  }
+
   /** New wallet order on the Wallets sheet. */
   function orderWallets(order: number[]) {
     const wallet = active.current
@@ -490,7 +540,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     try { forgetWallet(entry.id) } catch { /* Leftovers are harmless, the wallet is gone from the list. */ }
     sessions.current.delete(account)
     seen.current.delete(entry.id)
-    if (account >= 100) await (await import('./vault')).removeOwnPhrase(wallet, account).catch(() => {})
+    if (account >= firstHardwareSlot) await (await import('./vault')).removeHardware(wallet, account).catch(() => {})
+    else if (account >= 100) await (await import('./vault')).removeOwnPhrase(wallet, account).catch(() => {})
     loadWallets(wallet.vault)
     notify('Wallet deleted')
     return true
@@ -540,34 +591,59 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     // What's saved, not what this tab remembers: another tab of Still may have changed and sealed settings meanwhile.
     const stored = readPreferences()
     const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false }
-    const [sealed, marker] = await Promise.all([
-      openGuard(value.vault, value.activityKey, saved).catch(() => undefined),
-      vault.settingsMarker(value.vault, value.root).catch(() => 'unknown' as const),
-    ])
+    const marker = await vault.settingsMarker(value.vault, value.root).catch(() => 'unknown' as const)
+    // A wallet from before settings were sealed in full: the plain ones are all there is to go by, once.
+    const legacy = marker === 'first' || (marker === 'unknown' && vault.firstRunsOpen())
+    const sealed = await openGuard(value.vault, value.activityKey, saved, legacy).catch(() => undefined)
     if (active.current !== value) return false
     let changed = false
+    // A first run has no sealed copy to compare with, so nothing vouches for what's set. Custom slippage and a long auto-lock
+    // go back to default (the user is told), custom nodes are asked about before any request goes out.
+    const firstRun = (settings: GuardedSettings) => legacy && (settings.slippage > 0 || settings.autoLock > 5)
+      ? { settings: { ...settings, slippage: 0, autoLock: Math.min(settings.autoLock, 5) }, reset: true } : { settings, reset: false }
+    const resetNote = 'Custom slippage and auto-lock were reset. Set them again in Settings.'
     if (sealed) {
-      debugSealed.current = sealed.debug
-      const tampered = !sameSettings(sealed, saved)
-      if (tampered || !sameSettings(sealed, guarded())) applySettings(sealed)
+      const { partial, ...copy } = sealed
+      // An older Still sealed fewer settings: the ones it left out are as untested as on a first run.
+      const first = partial ? firstRun(copy) : { settings: copy, reset: false }
+      debugSealed.current = copy.debug
+      const tampered = !sameSettings(copy, saved)
+      if (tampered || first.reset || !sameSettings(first.settings, guarded())) applySettings(first.settings)
       if (tampered) {
         changed = true
-        const network = JSON.stringify([sealed.rpc, sealed.offline, sealed.tor]) !== JSON.stringify([saved.rpc, saved.offline, saved.tor])
+        const network = JSON.stringify([copy.rpc, copy.offline, copy.tor]) !== JSON.stringify([saved.rpc, saved.offline, saved.tor])
         notify(network ? 'Network settings were changed outside Still, so they were put back.' : 'Settings were changed outside Still, so they were put back.')
-      }
+      } else if (first.reset) notify(resetNote)
       // Also seals the settings an older copy didn't hold yet.
       sealGuard(value.vault, guarded())
-    } else if (marker === 'first') {
-      // A new wallet, or one from before the sealed copy existed: what's set now gets sealed. Custom nodes need a look from the user.
+    } else if (marker === 'new' || marker === 'first') {
+      // A wallet made in this visit, or one from before the sealed copy existed.
       debugSealed.current = false
-      if (!sameSettings(saved, guarded())) applySettings(saved)
-      sealGuard(value.vault, guarded())
+      const first = firstRun(saved)
       const custom = Object.keys(saved.rpc) as NetworkId[]
-      if (custom.length) setSettingsNotice({ kind: 'custom', networks: custom.map((id) => networks[id].name) })
+      if (custom.length) {
+        // Until the user has answered, this tab is paused and knows no custom node. Nothing is saved or sealed: a closed tab asks again.
+        held.current = first
+        if (first.settings.tor !== torOn()) setTor(first.settings.tor)
+        const paused = { ...stored, rpc: {}, offline: true }
+        currentPreferences.current = paused
+        seen.current.clear()
+        resetRequests()
+        setBalances({})
+        setTokenBalances({})
+        setPreferences(paused)
+        changed = true
+        setSettingsNotice({ kind: 'custom', networks: custom.map((id) => networks[id].name) })
+      } else {
+        if (first.reset || !sameSettings(first.settings, guarded())) applySettings(first.settings)
+        sealGuard(value.vault, guarded())
+        if (first.reset) notify(resetNote)
+      }
     } else {
-      // The sealed copy is gone though this wallet had one, so the plain settings can't be trusted: back to the safe side.
+      // The sealed copy is gone though this wallet had one, so none of the plain settings can be trusted: back to the safe side.
+      // Tor stays on when it's on. When it's off nobody can say whether it was, so the dialog asks the user to look before requests go out again.
       debugSealed.current = false
-      const safe: GuardedSettings = { ...saved, rpc: {}, offline: true, slippage: 0, autoLock: saved.autoLock > 5 ? 5 : saved.autoLock, debug: false }
+      const safe: GuardedSettings = { rpc: {}, offline: true, tor: saved.tor, slippage: 0, autoLock: saved.autoLock > 5 ? 5 : saved.autoLock, protect: false, hide: false, hideAddresses: false, debug: false }
       applySettings(safe)
       sealGuard(value.vault, guarded())
       changed = true
@@ -579,14 +655,32 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       if (active.current?.vault !== value.vault) { closeDebug(); return changed }
       debugOpened.current = value.vault
     }
-    // From now on a missing sealed copy means someone removed it. Only once it's really saved.
-    if (marker !== 'sealed') void walletDataSaved().then(() => { if (active.current?.vault === value.vault) return vault.markSettingsSealed(value.vault, value.root) }).catch(() => {})
+    // From now on a missing sealed copy means someone removed it. Only once it's really saved, and not while it waits for an answer.
+    if (!held.current && marker !== 'sealed') void walletDataSaved().then(() => {
+      if (active.current?.vault !== value.vault) return
+      vault.settingsSealed(value.vault)
+      return vault.markSettingsSealed(value.vault, value.root)
+    }).catch(() => {})
     return changed
   }
 
-  /** The user's answer to the custom nodes question. */
+  /** The user's answer to the custom nodes question: only now the settings are saved, sealed and used. */
   function answerSettingsNotice(removeNodes: boolean) {
-    if (removeNodes && settingsNotice?.kind === 'custom') update({ rpc: {} })
+    const wallet = active.current
+    const pending = held.current
+    held.current = undefined
+    if (settingsNotice?.kind === 'custom' && pending && wallet) {
+      const { settings } = pending
+      if (update({ rpc: removeNodes ? {} : settings.rpc, offline: settings.offline, slippage: settings.slippage || undefined, autoLock: settings.autoLock })) {
+        if (pending.reset) notify('Custom slippage and auto-lock were reset. Set them again in Settings.')
+        void walletDataSaved().then(async () => {
+          if (active.current?.vault !== wallet.vault) return
+          const vault = await import('./vault')
+          vault.settingsSealed(wallet.vault)
+          return vault.markSettingsSealed(wallet.vault, wallet.root)
+        }).catch(() => {})
+      }
+    }
     setSettingsNotice(undefined)
   }
 
@@ -624,14 +718,13 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     return true
   }
 
-  /** Another tab saved the settings: take them over, the same way a change made here is applied. */
-  function followPreferences() {
+  /** Takes over settings another tab saved, the same way a change made here is applied. */
+  function followPreferences(next: Preferences, rerouted = false) {
     const previous = currentPreferences.current
-    const next = readPreferences()
-    if (JSON.stringify(previous) === JSON.stringify(next)) return
+    if (!rerouted && JSON.stringify(previous) === JSON.stringify(next)) return
     currentPreferences.current = next
     if (next.offline && !previous.offline && moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
-    if (next.offline !== previous.offline || JSON.stringify(next.rpc) !== JSON.stringify(previous.rpc)) {
+    if (rerouted || next.offline !== previous.offline || JSON.stringify(next.rpc) !== JSON.stringify(previous.rpc)) {
       seen.current.clear()
       resetRequests()
       setBalances({})
@@ -643,6 +736,44 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       setChanges({})
     }
     setPreferences(next)
+  }
+
+  /**
+   * The saved settings changed in another tab. Locked, this tab takes them as they are, like on page load: the check after the next unlock
+   * sorts out what's real. Unlocked, it only follows a change that the other tab also sealed with the wallet key, which a tab of Still does
+   * a moment after saving. Anything else was written from outside the app: it is not used, and the settings this tab has are put back.
+   */
+  async function followSettings() {
+    const wallet = active.current
+    if (!wallet) { followPreferences(readPreferences()); return }
+    if (held.current) return
+    const run = ++following.current
+    for (const wait of [0, 200, 600, 1500]) {
+      if (wait) await new Promise((done) => setTimeout(done, wait))
+      if (run !== following.current || active.current !== wallet || held.current) return
+      const stored = readPreferences()
+      const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false }
+      const sealed = await openGuard(wallet.vault, wallet.activityKey, saved, false, true).catch(() => undefined)
+      if (run !== following.current || active.current !== wallet || held.current) return
+      if (!sealed || !sameSettings(sealed, saved)) continue
+      // Sealed by a tab that has the wallet open: follow it, Tor and the debug switch included, so this tab seals the same next time.
+      debugSealed.current = sealed.debug
+      const rerouted = sealed.tor !== torOn()
+      if (rerouted) {
+        setTor(sealed.tor)
+        if (moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
+      }
+      followPreferences(stored, rerouted)
+      return
+    }
+    // The currency isn't a guarded setting, it follows either way.
+    const mine = { ...currentPreferences.current, currency: readPreferences().currency }
+    followPreferences(mine)
+    try { savePreferences(mine) } catch { /* This tab keeps going on its own settings. */ }
+    setTor(torOn())
+    sealGuard(wallet.vault, guarded())
+    notify(putBackNote)
+    try { localStorage.setItem(PUT_BACK_KEY, '1'); localStorage.removeItem(PUT_BACK_KEY) } catch { /* The other tabs go without the note. */ }
   }
 
   /** Tor turned on or off: drop what's in flight and load again over the new route. */
@@ -713,9 +844,9 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
         if (!quiet) notify(failed ? 'Some RPCs could not load balances.' : 'Balances refreshed')
         if (prefs.environment === 'main') void discover(wallet, request.signal)
       } else {
-        // Expired EVM sends get another look for a day: a node that lost one can find it again.
+        // Expired and failed EVM sends get another look for a day: a node that lost one, or called it failed too early, can find it again.
         const pending = readActivity(wallet.id).filter((item) => item.status === 'submitted' || item.status === 'unknown' ||
-          (item.status === 'expired' && networks[item.network].chainId !== undefined && Date.now() - item.created < 86_400_000)).slice(0, 30)
+          ((item.status === 'expired' || item.status === 'failed') && networks[item.network].chainId !== undefined && Date.now() - item.created < 86_400_000)).slice(0, 30)
         const result = await Promise.allSettled(pending.map((item) => {
           const network = networks[item.network]
           return rpc.checkTransaction(item, network, prefs.rpc[network.id] ?? defaultEndpoint(network), request.signal)
@@ -797,7 +928,11 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const known = checkPrices()
     const price = known[quote.network.priceId]
     const fee = Number(quote.fee)
-    if (!price || !Number.isFinite(fee) || fee <= 0) return quote
+    if (!Number.isFinite(fee) || fee <= 0) return quote
+    // The network's own coin is being sent: fee and amount are the same coin, so this one needs no price.
+    const own = !quote.asset && (quote.kind === undefined || quote.kind === 'swap') ? Number(quote.value) : 0
+    if (own > 0 && fee >= own) quote.highFee = true
+    if (!price) return quote
     if (fee * price >= bigFeeValue) quote.bigFee = true
     const sentPrice = known[tokenById(quote.asset ?? '')?.priceId ?? quote.network.priceId]
     const sent = quote.kind === undefined || quote.kind === 'swap' ? Number(quote.value) * (sentPrice ?? 0) : 0
@@ -816,7 +951,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   }
 
   function prepare(network: Network, to: string, amount: string, signal: AbortSignal, asset?: string, tag?: string) {
-    if (debugOn()) return fake((wallet) => debugSend(network, wallet.addresses, to, amount, asset, tag))
+    // Debug mode refuses the addresses a real send refuses, wrong checksums included.
+    if (debugOn()) return import('./recipient').then(({ checkRecipient }) => checkRecipient(network, to)).then(() => fake((wallet) => debugSend(network, wallet.addresses, to, amount, asset, tag)))
     if (network.chain === 'monero') moneroUsed = true
     return prepareQuote(network, signal, async (endpoint, wallet, request) => network.chain === 'monero'
       ? (await import('./moneroWallet')).quoteMonero(network, endpoint, wallet, to, amount, request)
@@ -911,6 +1047,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
         if (quote.kind === 'approval') throw new Error('Your token approval changed. Request a fresh swap quote.')
       }
       if (debugOn() || isDebugQuote(quote)) throw new Error('The wallet or network settings changed. Open a new transfer.')
+      if (wallet.hardware && !hardwareHolds(wallet.hardware, quote.network)) throw new Error('This wallet has no address on that network.')
       const signed = await quote.sign(wallet)
       signal.throwIfAborted()
       const item: ActivityItem = {
@@ -969,11 +1106,11 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   return {
     contacts, editContact,
     preferences, balances: shown.balances, tokenBalances: shown.tokenBalances, layout: shownLayout, arrange, userTokens, importToken, removeToken, items: shown.items, refreshing,
-    debug: !!debug, setDebug: toggleDebug, setDebugBalance, debugReceive, settingsNotice, answerSettingsNotice, session, wallets, prices, changes,
+    debug: !!debug, setDebug: toggleDebug, setDebugBalance, debugReceive: (asset: string, amount: string) => debugReceive(asset, amount, active.current?.addresses), settingsNotice, answerSettingsNotice, session, wallets, prices, changes,
     name: wallets.find((entry) => entry.id === switching)?.name ?? name,
     emoji: wallets.find((entry) => entry.id === (switching ?? session?.id))?.emoji,
     activeWallet: switching ?? session?.id, warmWallets,
     mode: session ? 'wallet' as const : saved ? 'locked' as const : 'none' as const,
-    lock, start, preload, update, reconnect, refresh, prepare, prepareSwap, prepareAnySwap, prepareDapp, withEndpoint, submit, removed, rename, setEmoji, switchWallet, addWallet, addPhraseWallet, orderWallets, deleteWallet,
+    lock, start, preload, update, reconnect, refresh, prepare, prepareSwap, prepareAnySwap, prepareDapp, withEndpoint, submit, removed, rename, setEmoji, switchWallet, addWallet, addPhraseWallet, addHardwareWallet, orderWallets, deleteWallet,
   }
 }

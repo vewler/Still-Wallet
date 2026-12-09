@@ -3,6 +3,7 @@ import { networks, tokenExplorers, utxoChains, type NetworkId } from '../src/net
 import { dogecoinRoute } from './dogecoin.ts'
 import { blockchairRoute, insightRoute, kaspaPath } from './utxoProviders.ts'
 import { Readable } from 'node:stream'
+import { createHmac, randomBytes } from 'node:crypto'
 import { createMarket } from './market.ts'
 import { createPicks, type PicksStore } from './picks.ts'
 import { extensionOrigins } from './extension.ts'
@@ -14,8 +15,26 @@ import { tonapiWallet, tonCached, tonMasterchainInfo, tonSave, tonWalletAddress 
 const evmMethods = new Set([
   'eth_chainId', 'eth_getBalance', 'eth_call', 'eth_estimateGas', 'eth_getBlockByNumber',
   'eth_maxPriorityFeePerGas', 'eth_gasPrice', 'eth_feeHistory', 'eth_getTransactionCount',
-  'eth_sendRawTransaction', 'eth_getTransactionReceipt',
+  'eth_sendRawTransaction', 'eth_getTransactionReceipt', 'eth_getTransactionByHash', 'eth_getCode', 'eth_simulateV1',
 ])
+// Test runs before signing. Where the main provider can't run eth_simulateV1, this one can (checked 2026-12-08).
+const simulators: Partial<Record<string, string>> = {
+  polygon: 'https://polygon.drpc.org',
+  hyperevm: 'https://hyperliquid.drpc.org',
+}
+const callKeys = new Set(['from', 'to', 'value', 'data', 'input', 'gas'])
+/** One block with a few plain calls, nothing that rewrites state or blocks: what the wallet sends, never a general purpose compute job. */
+function validSimulation(params: unknown) {
+  if (!Array.isArray(params) || params.length !== 2 || params[1] !== 'latest') return false
+  const [options] = params as [Record<string, unknown>]
+  if (!options || typeof options !== 'object' || Object.keys(options).some((key) => !['blockStateCalls', 'traceTransfers', 'validation'].includes(key))) return false
+  if (options.validation !== false || typeof options.traceTransfers !== 'boolean') return false
+  const blocks = options.blockStateCalls
+  if (!Array.isArray(blocks) || blocks.length !== 1 || !blocks[0] || typeof blocks[0] !== 'object' || Object.keys(blocks[0]).some((key) => key !== 'calls')) return false
+  const calls = (blocks[0] as { calls?: unknown }).calls
+  return Array.isArray(calls) && calls.length >= 1 && calls.length <= 4 && calls.every((call) => call && typeof call === 'object' && !Array.isArray(call)
+    && Object.entries(call).every(([key, value]) => callKeys.has(key) && typeof value === 'string' && /^0x[\da-f]*$/i.test(value)))
+}
 const solanaMethods = new Set([
   'getGenesisHash', 'getBalance', 'getMultipleAccounts', 'getAccountInfo', 'getTokenAccountBalance',
   'getLatestBlockhash', 'getFeeForMessage', 'getMinimumBalanceForRentExemption', 'getSignatureStatuses',
@@ -36,6 +55,11 @@ export function clientKey(ip: string) {
   const right = tail ? tail.split(':') : []
   const groups = address.includes('::') ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left
   return groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, '') || '0').join(':') + '::/64'
+}
+/** What the rate limits count requests by: a one-way scramble of the address, so no counter ever holds the address itself.
+ *  Without the key nobody can turn it back or tell which address it came from. */
+export function clientId(ip: string, key: string | Uint8Array) {
+  return createHmac('sha256', key).update(clientKey(ip)).digest('hex').slice(0, 32)
 }
 const xrpMethods = new Set(['server_info', 'account_info', 'fee', 'submit', 'tx'])
 const tronPaths = new Set([
@@ -94,6 +118,7 @@ function allowRpc(methods: Set<string>, body: string) {
   }
   if (payload.method === 'getTokenAccountsByOwner' && !['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'].includes(payload.params?.[1]?.programId)) throw new GatewayError(400)
   if (payload.method === 'eth_getBlockByNumber' && payload.params?.[1] !== false) throw new GatewayError(400)
+  if (payload.method === 'eth_simulateV1' && !validSimulation(payload.params)) throw new GatewayError(400)
   if (payload.method === 'getMultipleAccounts' && (!Array.isArray(payload.params?.[0]) || payload.params[0].length > 16)) {
     throw new GatewayError(400)
   }
@@ -121,9 +146,11 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
   const perMinute = Math.max(1, Number(env.STILL_RATE_LIMIT) || 1200)
   const trustProxy = env.STILL_TRUST_PROXY === '1'
   const clients = new Map<string, { count: number; reset: number }>()
+  // Made on the first request (Workers can't make random values at startup) and gone when this process ends.
+  let scramble: Uint8Array | undefined
   const clientOf = (request: IncomingMessage) => {
     const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim() : ''
-    return clientKey(forwarded || request.socket.remoteAddress || 'unknown')
+    return clientId(forwarded || request.socket.remoteAddress || 'unknown', scramble ??= randomBytes(32))
   }
   const overBudget = (client: string) => {
     const now = Date.now()
@@ -365,6 +392,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
       let body: string | Uint8Array<ArrayBuffer> | undefined
       let upstreamBody: string | Uint8Array<ArrayBuffer> | undefined
       let tonAddress: string | undefined
+      let simulating = false
       let contentType = isBitcoin ? 'text/plain' : isAptos ? 'application/x.aptos.signed_transaction+bcs' : 'application/json'
       if (isRest) {
         if (method === 'POST') {
@@ -421,6 +449,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
           const custom = customRpcChains.has(network.chain)
           if (custom && !allowCustomRpc(network.chain, body)) throw new GatewayError(400)
           const payload = custom ? JSON.parse(body) as { id?: unknown; method: string } : allowRpc(network.chain === 'xrp' ? xrpMethods : network.chain === 'solana' ? solanaMethods : evmMethods, body)
+          simulating = !custom && network.chainId !== undefined && payload.method === 'eth_simulateV1'
           // The genesis hash never changes, so answer it here and save a provider call.
           if (payload.method === 'getGenesisHash' && network.genesis) {
             return void response.end(JSON.stringify({ jsonrpc: '2.0', result: network.genesis, id: payload.id ?? null }))
@@ -439,7 +468,8 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
         return void response.end(reply.body)
       }
       // Busy public providers drop or rate limit some calls from shared Cloudflare IPs at random, so retry before the backup.
-      const attempts = [endpoint, endpoint, endpoint, ...spares]
+      const simulator = simulating ? simulators[network.chain] : undefined
+      const attempts = simulator ? [new URL(simulator)] : [endpoint, endpoint, endpoint, ...spares]
       let upstream: Response | undefined
       for (const [index, url] of attempts.entries()) {
         const last = index === attempts.length - 1

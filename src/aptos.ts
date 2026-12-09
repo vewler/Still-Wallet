@@ -87,6 +87,11 @@ export function transactionHash(signed: Uint8Array) {
 
 type Simulation = { success?: boolean; gas_used?: string; vm_status?: string }
 
+/** The address check of an Aptos send, by itself. */
+export function aptosRecipient(recipient: string) {
+  if (!addressPattern.test(recipient.trim().toLowerCase())) throw new Error('Enter a valid Aptos address (0x and 64 characters).')
+}
+
 export async function quoteAptos(network: Network, endpoint: string, from: string, publicKeyHex: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   if (!addressPattern.test(to)) throw new Error('Enter a valid Aptos address (0x and 64 characters).')

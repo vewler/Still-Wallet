@@ -47,6 +47,7 @@
     "@solana/rpc-spec-types": "^8.6.0",
     "@walletconnect/core": "^2.25.0",
     "@walletconnect/utils": "^2.25.0",
+    "bitbox-api": "0.13.0",
     "buffer": "6.0.3",
     "jsqr": "^1.4.0",
     "lucide-react": "^1.75.0",

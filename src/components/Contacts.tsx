@@ -8,6 +8,7 @@ import { EmojiPicker } from './EmojiPicker'
 import { Picker } from './Picker'
 import { priorityNetworks } from '../assets'
 import { t } from '../i18n'
+import { checkRecipient } from '../recipient'
 
 export type EditContact = (contact: Contact, remove?: boolean) => Promise<boolean>
 
@@ -90,6 +91,9 @@ export function Contacts({ contacts, edit, networks, close }: { contacts: Contac
     const problem = contactProblem(value, contacts, current?.id)
     if (problem) { setError(problem); return }
     setBusy(true)
+    // The same check a send runs (checksum and all), so a contact that saves is one Send takes.
+    const wrong = await checkRecipient(mainnets[value.network], value.address).then(() => '', (reason) => reason instanceof Error ? reason.message : t('That doesn’t look like a {network} address.', { network: mainnets[value.network].name }))
+    if (wrong) { setBusy(false); setError(wrong); return }
     const ok = await edit({ ...value, name: normalizeContactName(value.name), id: current?.id ?? newId() })
     setBusy(false)
     if (ok) setEditing(undefined)

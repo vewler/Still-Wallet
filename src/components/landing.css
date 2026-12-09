@@ -200,8 +200,8 @@
   .landing-footer-links a::after { content: ''; position: absolute; inset: -12px -10px; }
 }
 
-/* Touch devices get the phone layout, on PC it follows the window width */
-@media (max-width: 960px), (pointer: coarse) {
+/* Follows the window width. Phones on their side (touch, under 600px tall) keep the phone layout */
+@media (max-width: 960px), (pointer: coarse) and (max-height: 599px) {
   .landing-hero-inner, .security-inner { grid-template-columns: minmax(0, 1fr); }
   .landing-copy { padding-top: 0; text-align: center; }
   .landing-copy h1 { font-size: clamp(64px, 10.5vw, 100px); }
@@ -211,7 +211,7 @@
   .landing-about { grid-template-columns: minmax(0, 1fr); gap: 13px; }
 }
 
-@media (max-width: 640px), (pointer: coarse) {
+@media (max-width: 640px), (pointer: coarse) and (max-height: 599px) {
   .landing-header-inner { min-height: 62px; }
   .landing-brand img { width: 25px; height: 25px; }
   .landing-brand strong { font-size: 26px; }
@@ -227,6 +227,14 @@
   .landing-footer { flex-wrap: wrap; }
 }
 
+
+/* Stacked hero on a PC window: each float card sits centered in the gap between the window edge and the phone */
+@media (min-width: 641px) and (max-width: 960px) and (pointer: fine), (min-width: 641px) and (max-width: 960px) and (min-height: 600px) {
+  .float-card { width: max-content; }
+  /* ...but never closer than 8px to the window edge (narrow windows cut the "Vault locked" card off) */
+  .float-card--one { left: calc(50% - 25vw - 82.5px); translate: max(-50%, calc(90.5px - 25vw)) 0; }
+  .float-card--two { left: calc(50% + 25vw + 82.5px); right: auto; translate: min(-50%, calc(25vw - 90.5px - 100%)) 0; }
+}
 
 .float-card { transition: border-color .1s; }
 
@@ -249,6 +257,8 @@
   .market-stage .market-card::before { content: ''; position: absolute; z-index: 1; inset: -1px; border: 1px solid #4d4d52; opacity: 0; transition: opacity .1s; pointer-events: none; }
   .market-stage .market-card.is-hover { z-index: 2; }
   .market-stage .market-card.is-hover::before { opacity: 1; }
+  /* The card before it draws its own right edge, else its box stays open where the lifted card's left line was */
+  .market-stage .market-card:has(+ .market-card.is-hover) { box-shadow: inset -1px 0 0 var(--landing-line); }
 }
 /* FAQ: answer slides open, chevron rotates */
 .policy .faq-list { display: grid; gap: 0; margin: 20px 0 0; padding: 0; list-style: none; border: 1px solid var(--landing-line); border-radius: 18px; overflow: hidden; }
@@ -282,7 +292,9 @@
 .market-card--loading { min-height: 196px; background: linear-gradient(90deg, #ffffff05, #ffffff0d, #ffffff05); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
 .market-empty { color: #92929c; }
 .market-cta-wrap { margin-top: 24px; }
-@media (max-width: 640px), (pointer: coarse) { .market-bar { flex-wrap: wrap; } }
+@media (max-width: 640px), (pointer: coarse) and (max-height: 599px) { .market-bar { flex-wrap: wrap; } }
+/* Small phones: a bit tighter so the arrows stay right of the tabs, like on bigger phones. */
+@media (max-width: 400px) { .market-bar { gap: 8px; } .market-tabs button { padding: 0 12px; } .market-arrows { gap: 6px; } }
 /* Market cards fade in on reveal (lines draw left to right) and crossfade on tab switch */
 .market-stage.reveal { translate: none; opacity: 1; }
 .market-stage:not(.is-visible) .market-row { opacity: 0; }
@@ -290,6 +302,8 @@
 .market-stage:not(.is-visible) .sparkline { animation: none; }
 /* Fast start so the line is already moving while the row fades in */
 .market-stage.is-visible .market-card .sparkline { animation: chart-draw .72s cubic-bezier(.25, .55, .25, 1) backwards; }
+/* After a tab switch the lines just crossfade with the rest of the card */
+.market-stage.is-visible.is-switched .market-card .sparkline { animation: none; }
 /* PC: arrows lighten on hover like "Watch it in Still" */
 @media (hover: hover) and (pointer: fine) {
   .market-arrows button:hover { background: #ffffff14; }
@@ -352,3 +366,13 @@
 .not-found { display: grid; align-content: center; justify-items: start; gap: 18px; min-height: 60dvh; }
 .not-found p { margin: 0; }
 .error-code { margin-bottom: -6px; font-size: clamp(96px, 26vw, 168px); font-weight: 800; line-height: .9; letter-spacing: -.05em; font-variant-numeric: tabular-nums; color: var(--text); user-select: none; }
+/* Footer: a link never breaks inside itself. Links that don't fit beside "Still" go to the next line, and wrap as whole links on phones */
+.landing-footer { flex-wrap: wrap; }
+.landing-footer > span:first-child, .landing-footer-links a { white-space: nowrap; }
+.landing-footer-links { flex-wrap: wrap; row-gap: 8px; }
+/* FAQ questions light up under the mouse */
+@media (hover: hover) and (pointer: fine) {
+  .faq-list button:hover { background: #ffffff08; }
+}
+/* Extension popup without a wallet: only the header and the top of the page. */
+.landing--popup .landing-main > :not(.landing-hero), .landing--popup .landing-footer, .landing--popup .landing-nav-link { display: none; }

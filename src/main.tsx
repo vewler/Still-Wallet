@@ -9,15 +9,23 @@ import { VAULT_KEY } from './storage'
 // Before anything can make a request: with Tor on, every request goes through it.
 installTor()
 
-// Touch = phone layout. Mouse/trackpad = desktop at 590px+, phone below that (switches live on resize).
+// Phones = phone layout. Mouse/trackpad = desktop at 590px+, phone below that (switches live on resize).
+// Tablets (touch, 700px+ wide and 600px+ tall) get the desktop layout too, a stretched phone column looked empty there. data-touch keeps hover effects off on them.
 // ?view=phone or ?view=desktop forces one.
 const forced = new URLSearchParams(location.search).get('view')
 const pointer = matchMedia('(hover: hover) and (pointer: fine)')
 const wide = matchMedia('(min-width: 590px)')
-const applyLayout = () => { document.documentElement.dataset.layout = forced === 'phone' || forced === 'desktop' ? forced : pointer.matches && wide.matches ? 'desktop' : 'phone' }
+const tablet = matchMedia('(pointer: coarse) and (min-width: 700px) and (min-height: 600px)')
+const applyLayout = () => {
+  const root = document.documentElement
+  root.dataset.layout = forced === 'phone' || forced === 'desktop' ? forced : (pointer.matches && wide.matches) || tablet.matches ? 'desktop' : 'phone'
+  if (pointer.matches) delete root.dataset.touch
+  else root.dataset.touch = ''
+}
 applyLayout()
 pointer.addEventListener('change', applyLayout)
 wide.addEventListener('change', applyLayout)
+tablet.addEventListener('change', applyLayout)
 
 // iPhone/iPad zoom into fields under 16px on focus and stay zoomed. maximum-scale stops that, iOS still allows pinch zoom.
 if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) {

@@ -164,6 +164,13 @@ function api(endpoint: string, path: string, fetcher: typeof fetch, options?: Re
   return fetcher(url, options)
 }
 
+/** The address check of a Bitcoin Cash or Zcash send, by itself. */
+export function forkRecipient(network: Network, recipient: string) {
+  const params = forks[network.chain as keyof typeof forks]
+  if (!params) throw new Error('Unsupported network.')
+  try { params.recipient(recipient) } catch { throw new Error(`Enter a valid ${params.name} mainnet address.`) }
+}
+
 export async function quoteFork(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
   const params = forks[network.chain as keyof typeof forks]
   if (!params) throw new Error('Unsupported network.')

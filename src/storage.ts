@@ -81,7 +81,7 @@ export function readPreferences(): Preferences {
   const rpc = cleanRpc(value.rpc)
   return {
     currency: currencies.includes(value.currency as Currency) ? value.currency! : defaults.currency,
-    protect: value.protect === true,
+    protect: value.protect === true || (value.protect as unknown) === 1,
     hide: value.hide === true,
     hideAddresses: value.hideAddresses === true,
     offline: value.offline === true,
@@ -94,7 +94,16 @@ export function readPreferences(): Preferences {
 }
 
 export function savePreferences(value: Preferences) {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(value))
+  // Account protection is saved as 1, which a tab still running a Still from before 8 December 2026 reads as off. Such a tab can't open
+  // a vault locked with Argon2id: it would count the right password as a wrong one and erase the wallet at five.
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...value, protect: value.protect ? 1 : false }))
+}
+
+/** Settings an older Still saved with account protection on are written again in today's form, see savePreferences. Nothing else changes. */
+export function refreshPreferences() {
+  const value = read<{ protect?: unknown } | null>(SETTINGS_KEY, null)
+  if (!value || typeof value !== 'object' || value.protect !== true) return
+  try { savePreferences(readPreferences()) } catch { /* Stays as it was. */ }
 }
 
 // Activity is encrypted with a key from the recovery phrase, unreadable while locked.
@@ -239,8 +248,8 @@ function readAccounts(vault: string): Accounts {
   const value = read<Partial<Accounts> | null>(ACCOUNTS_KEY, null)
   if (!value || value.vault !== vault) return { vault, count: 1, active: 0, order: [0] }
   const count = Math.min(100, Math.max(1, Math.floor(Number(value.count)) || 1))
-  // Wallet order on the Wallets sheet. Deleted wallets are left out. 100-199 are wallets with their own phrase.
-  const saved = Array.isArray(value.order) ? value.order.filter((account): account is number => Number.isInteger(account) && account >= 0 && (account < count || (account >= 100 && account < 200))) : []
+  // Wallet order on the Wallets sheet. Deleted wallets are left out. 100-199 are wallets with their own phrase, 200-299 hardware wallets.
+  const saved = Array.isArray(value.order) ? value.order.filter((account): account is number => Number.isInteger(account) && account >= 0 && (account < count || (account >= 100 && account < 300))) : []
   const order = saved.length ? [...new Set(saved)] : Array.from({ length: count }, (_, account) => account)
   const active = Math.floor(Number(value.active)) || 0
   return { vault, count, active: order.includes(active) ? active : order[0], order }
@@ -270,6 +279,12 @@ export function nextAccount(vault: string) {
 export function nextOwnPhraseSlot(vault: string) {
   const { order } = readAccounts(vault)
   for (let slot = 100; slot < 200; slot++) if (!order.includes(slot)) return slot
+}
+
+/** Next free slot for a hardware wallet, or undefined at 100 of them. */
+export function nextHardwareSlot(vault: string) {
+  const { order } = readAccounts(vault)
+  for (let slot = 200; slot < 300; slot++) if (!order.includes(slot)) return slot
 }
 
 /** Drops a wallet's name, emoji, activity, Home layout and tokens from this device. */
@@ -317,9 +332,9 @@ const sealed = new Map<string, { key: CryptoKey; value: unknown }>()
 const sealedData = (name: string) => new TextEncoder().encode(`still/sealed/1/${name}`)
 let sealedWrites: Promise<void> = Promise.resolve()
 
-async function openSealed(name: string, key: CryptoKey) {
+async function openSealed(name: string, key: CryptoKey, fresh = false) {
   const cached = sealed.get(name)
-  if (cached && cached.key === key) return cached.value
+  if (!fresh && cached && cached.key === key) return cached.value
   // Only the encrypted form counts, like history: a plain one could have been put here from outside the app.
   const stored = read<{ iv?: unknown; data?: unknown } | null>(name, null)
   let value: unknown = null
@@ -385,20 +400,30 @@ export type GuardedSettings = NetworkSettings & {
 const settingsText = (value: Omit<GuardedSettings, 'debug'>) => JSON.stringify([Object.entries(value.rpc).sort(([a], [b]) => a < b ? -1 : 1), value.offline, value.tor, value.slippage, value.autoLock, value.protect, value.hide, value.hideAddresses])
 export const sameSettings = (a: Omit<GuardedSettings, 'debug'>, b: Omit<GuardedSettings, 'debug'>) => settingsText(a) === settingsText(b)
 
-/** After unlock: the sealed settings, with `current` filling in ones that weren't sealed yet. Undefined when nothing readable is sealed. */
-export async function openGuard(vault: string, key: CryptoKey, current: GuardedSettings): Promise<GuardedSettings | undefined> {
-  const value = await openSealed(GUARD_PREFIX + vault, key) as Partial<Record<keyof GuardedSettings, unknown>> | null
+/**
+ * After unlock: the sealed settings. Undefined when nothing readable is sealed.
+ * A copy sealed by an older Still doesn't hold every setting. With `fill`, `current` (the plain ones) fills those in, and `partial` says so.
+ * Without it they come back on the safe side: once a full copy was sealed, a shorter one can only be an old one put back from outside.
+ * `fresh` reads storage again instead of what this tab opened before, for a copy another tab of Still just sealed.
+ */
+export async function openGuard(vault: string, key: CryptoKey, current: GuardedSettings, fill = true, fresh = false): Promise<(GuardedSettings & { partial: boolean }) | undefined> {
+  const value = await openSealed(GUARD_PREFIX + vault, key, fresh) as Partial<Record<keyof GuardedSettings, unknown>> | null
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const missing = (name: keyof GuardedSettings) => value[name] === undefined
   return {
     rpc: cleanRpc(value.rpc), offline: value.offline === true, tor: value.tor === true,
-    slippage: value.slippage === undefined ? current.slippage : validCustomSlippage(value.slippage) ? value.slippage : 0,
-    autoLock: value.autoLock === undefined ? current.autoLock : [0, 1, 5, 15, 30].includes(value.autoLock as number) ? value.autoLock as number : defaults.autoLock,
-    protect: value.protect === undefined ? current.protect : value.protect === true,
-    hide: value.hide === undefined ? current.hide : value.hide === true,
-    hideAddresses: value.hideAddresses === undefined ? current.hideAddresses : value.hideAddresses === true,
+    slippage: missing('slippage') ? fill ? current.slippage : 0 : validCustomSlippage(value.slippage) ? value.slippage : 0,
+    autoLock: missing('autoLock') ? fill ? current.autoLock : Math.min(current.autoLock, defaults.autoLock) : [0, 1, 5, 15, 30].includes(value.autoLock as number) ? value.autoLock as number : defaults.autoLock,
+    protect: missing('protect') ? fill && current.protect : value.protect === true,
+    hide: missing('hide') ? fill && current.hide : value.hide === true,
+    hideAddresses: missing('hideAddresses') ? fill && current.hideAddresses : value.hideAddresses === true,
     debug: value.debug === true,
+    partial: (['slippage', 'autoLock', 'protect', 'hide', 'hideAddresses'] as const).some(missing),
   }
 }
+
+/** The sealed settings copy of this vault changed in storage: another tab of Still sealed its settings. */
+export const isGuardKey = (key: string | null, vault: string) => key === GUARD_PREFIX + vault
 
 /** Seal the settings as they are now. Only once openGuard ran for this unlock: changes made while locked are checked at the next unlock. */
 export function sealGuard(vault: string, value: GuardedSettings) {
@@ -495,7 +520,8 @@ function validContacts(value: unknown): Contact[] {
     if (typeof id !== 'string' || typeof name !== 'string' || typeof address !== 'string' || typeof network !== 'string' || !Object.hasOwn(networks, network)) return []
     const clean = normalizeContactName(name)
     if (!clean || !address.trim()) return []
-    return [{ id, name: clean, address: address.trim().slice(0, 100), network: network as NetworkId, ...(typeof emoji === 'string' && isWalletEmoji(emoji) ? { emoji } : {}) }]
+    // 160 like the address field: Cardano and Monero addresses run past 100 characters.
+    return [{ id, name: clean, address: address.trim().slice(0, 160), network: network as NetworkId, ...(typeof emoji === 'string' && isWalletEmoji(emoji) ? { emoji } : {}) }]
   }).slice(0, 500)
 }
 

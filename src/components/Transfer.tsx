@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, ExternalLink, QrCode, ShieldAlert, Shuffle } from 'lucide-react'
-import { addressFor, crossNetworks, explorerUrl, networks as mainnets, type Addresses, type Network, type NetworkId } from '../networks'
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, ExternalLink, LoaderCircle, QrCode, ShieldAlert, Shuffle } from 'lucide-react'
+import { addressFor, crossNetworks, explorerUrl, holds, networks as mainnets, type Addresses, type Network, type NetworkId } from '../networks'
 import type { Quote } from '../rpc'
 import { wideSlippage, type ActivityItem, type Contact } from '../storage'
 import { ContactAvatar, contactsFor, findContact, SaveContact, shortAddress, type EditContact } from './Contacts'
@@ -17,6 +17,8 @@ const prioritySymbols = new Set(priorityAssets.flatMap((id) => tokenById(id)?.sy
 import { copyText } from '../clipboard'
 import { RevealButton } from './Address'
 import { isDebugItem } from '../debug'
+import { popup } from '../extension'
+import { hardwareNames, hardwareReachable, type Hardware, type HardwareCoin } from '../hw/hardware'
 
 function NetworkField({ networks, selected, change }: { networks: Network[]; selected: Network; change: (network: Network) => void }) {
   return <div className="field"><span>{t('Network')}</span>
@@ -36,7 +38,15 @@ function AssetField({ network, label, value, change }: { network: Network; label
   </div>
 }
 
-export function Receive({ initial, initialAsset, networks, addresses, hideAddresses = false, close }: { initial?: Network; initialAsset?: string; networks: Network[]; addresses: Addresses; hideAddresses?: boolean; close: () => void }) {
+/** Which app on a hardware wallet shows the address for this network. None where it has no address there. */
+function shownCoin(network: Network, hardware?: Hardware): HardwareCoin | undefined {
+  if (!hardware) return undefined
+  if (network.chain === 'bitcoin') return hardware.bitcoin ? 'bitcoin' : undefined
+  if (network.chain === 'solana') return hardware.solana ? 'solana' : undefined
+  return network.chainId !== undefined && hardware.ethereum ? 'ethereum' : undefined
+}
+
+export function Receive({ initial, initialAsset, networks, addresses, hideAddresses = false, hardware, close }: { initial?: Network; initialAsset?: string; networks: Network[]; addresses: Addresses; hideAddresses?: boolean; hardware?: Hardware; close: () => void }) {
   const [selected, setSelected] = useState(initial ?? networks[0])
   const [asset, setAsset] = useState(initialAsset ?? selected.id)
   const [qr, setQr] = useState<{ address: string; image: string }>()
@@ -54,6 +64,28 @@ export function Receive({ initial, initialAsset, networks, addresses, hideAddres
       if (!next.delete(selected.id)) next.add(selected.id)
       return next
     })
+  }
+
+  // Hardware wallet: the device shows the same address on its own screen, to compare with this one. Not in the extension's small window, which closes when the browser's device list opens.
+  const coin = hardware && !popup && hardwareReachable(hardware.kind) ? shownCoin(selected, hardware) : undefined
+  const device = hardware && hardwareNames[hardware.kind]
+  const [shown, setShown] = useState<{ network: NetworkId; done: boolean }>()
+  const showing = shown?.network === selected.id ? shown : undefined
+  const [showError, setShowError] = useState<{ network: NetworkId; message: string; attempt: number }>()
+  async function showOnDevice() {
+    if (!hardware || !coin || (showing && !showing.done)) return
+    // Compared by eye, so it has to be on screen here too.
+    if (!visible) toggleShown()
+    const network = selected.id
+    setShowError(undefined)
+    setShown({ network, done: false })
+    try {
+      await (await import('../hw/signer')).showOnDevice(hardware, coin)
+      setShown((current) => current?.network === network ? { network, done: true } : current)
+    } catch (problem) {
+      setShown((current) => current?.network === network ? undefined : current)
+      setShowError((current) => ({ network, message: problem instanceof Error && problem.message.length < 180 ? problem.message : 'Still could not read the device. Try again.', attempt: (current?.attempt ?? 0) + 1 }))
+    }
   }
 
   useEffect(() => {
@@ -86,11 +118,17 @@ export function Receive({ initial, initialAsset, networks, addresses, hideAddres
         }
       }}><span key={String(!!result?.copied)} className="label-swap">{result?.copied ? <Check size={18} /> : <Copy size={18} />}{result?.copied ? t('Address copied') : t('Copy address')}</span></button>
       <ErrorSlot error={result && !result.copied ? t('Select and copy the address above.') : ''} />
+      {coin && device && <button type="button" className="button text-button wide" disabled={!!showing && !showing.done} onClick={() => void showOnDevice()}>
+        <span key={showing ? String(showing.done) : 'idle'} className="label-swap">{showing ? showing.done ? <><Check size={16} />{t('Same address on your {device}', { device })}</> : <><LoaderCircle size={16} className="spin" />{t('Compare it on your {device}…', { device })}</> : t('Show on {device}', { device })}</span>
+      </button>}
+      {coin && <ErrorSlot error={showError?.network === selected.id ? showError.message : ''} attempt={showError?.attempt} />}
     </div>
   </Dialog>
 }
 
-type TransactionActions = { close: () => void; submit: (review: Quote) => Promise<ActivityItem>; finished: () => void }
+type TransactionActions = { close: () => void; submit: (review: Quote) => Promise<ActivityItem>; finished: () => void
+  /** Set for a hardware wallet: the device that has to confirm, like "Ledger". */
+  device?: string }
 /** Send only: saved contacts to pick from, and save after sending. */
 type Book = { contacts: Contact[]; editContact: EditContact }
 
@@ -124,11 +162,13 @@ export function Send({ initial, initialAsset, networks, quote, contacts, editCon
   </TransactionDialog>
 }
 
-const swapAssets = crossNetworks.flatMap((id) => [id as string, ...tokens.filter((token) => token.network === id && !unswappable.has(token.id)).map((token) => token.id)])
+const everySwapAsset = crossNetworks.flatMap((id) => [id as string, ...tokens.filter((token) => token.network === id && !unswappable.has(token.id)).map((token) => token.id)])
+/** What the open wallet can swap. A hardware wallet only has the networks its device was read for. */
+export const swapAssets = () => everySwapAsset.filter((id) => holds((tokenById(id)?.network ?? id) as NetworkId))
 
 function SwapAssetField({ label, value, change }: { label: string; value: string; change: (asset: string) => void }) {
   return <div className="field"><span>{t(label)}</span>
-    <Picker label={t(label)} value={value} onChange={change} search={t('Search tokens')} empty={t('No tokens found')} priority={priorityAssets} more={t('Search to find more tokens')} options={swapAssets.map((id) => {
+    <Picker label={t(label)} value={value} onChange={change} search={t('Search tokens')} empty={t('No tokens found')} priority={priorityAssets} more={t('Search to find more tokens')} options={swapAssets().map((id) => {
       const token = tokenById(id)
       const network = mainnets[(token?.network ?? id) as NetworkId]
       return { value: id, label: token?.symbol ?? network.symbol, sub: token ? `${token.name} · ${network.name}` : network.name, icon: token ? <TokenIcon token={token} /> : <Coin chain={network.chain} /> }
@@ -176,10 +216,15 @@ export function Swap({ quote, from, customSlippage, ...actions }: TransactionAct
   /** From a coin sheet: preselect that coin if it can be swapped. */
   from?: { network: NetworkId; asset: string }
 }) {
-  const [sell, setSell] = useState<string>(from && swapAssets.includes(from.asset) ? from.asset : 'ethereum-main')
+  const [sell, setSell] = useState<string>(() => {
+    const list = swapAssets()
+    return from && list.includes(from.asset) ? from.asset : list.includes('ethereum-main') ? 'ethereum-main' : list[0]
+  })
   const [buy, setBuy] = useState(() => {
     const network = tokenById(sell)?.network ?? sell
-    return tokenById(sell)?.symbol === 'USDC' ? network : tokenById(`${network}:USDC`) ? `${network}:USDC` : 'ethereum-main:USDC'
+    const list = swapAssets()
+    const pick = tokenById(sell)?.symbol === 'USDC' ? network : tokenById(`${network}:USDC`) ? `${network}:USDC` : 'ethereum-main:USDC'
+    return list.includes(pick) ? pick : list.find((id) => id !== sell) ?? pick
   })
   const [amount, setAmount] = useState('')
   const [slippage, setSlippage] = useState(0)
@@ -200,7 +245,7 @@ export function Swap({ quote, from, customSlippage, ...actions }: TransactionAct
   </TransactionDialog>
 }
 
-function TransactionDialog({ title, close, prepare, submit, finished, contactName, after, children }: TransactionActions & {
+function TransactionDialog({ title, close, prepare, submit, finished, device, contactName, after, children }: TransactionActions & {
   title: 'Send' | 'Swap'; prepare: (signal: AbortSignal) => Promise<Quote>; children: ReactNode
   contactName?: (address: string) => string | undefined; after?: (item: ActivityItem) => ReactNode
 }) {
@@ -215,7 +260,7 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
   useEffect(() => setSure(false), [review])
   // So does a fee that's out of proportion, a floor far under the estimate (wide slippage, or a service that set it low), and a rate between networks that can't be checked.
   const lowFloor = !!review?.receive && ((review.receive.slippage ?? 0) >= wideSlippage || 1 - Number(review.receive.minimum) / Number(review.receive.amount) >= wideSlippage / 10_000 + .001)
-  const offMarket = (review?.receive?.market ?? 0) >= .1 || !!review?.highFee || !!review?.bigFee || lowFloor || (!!review?.via && !!review.receive?.unchecked)
+  const offMarket = (review?.receive?.market ?? 0) >= .1 || !!review?.highFee || !!review?.bigFee || lowFloor || (!!review?.via && !!review.receive?.unchecked) || !!review?.simulation?.failed
 
   async function reviewTransfer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -267,6 +312,8 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
   const approval = review?.kind === 'approval'
   const swapping = review?.kind === 'swap'
   const symbol = review && (tokenById(review.asset ?? '')?.symbol ?? review.network.symbol)
+  // Same-network swaps: what actually came back in the test run.
+  const tested = swapping && !review?.via && review?.simulation && !review.simulation.failed ? review.simulation.changes.find((change) => !change.out) : undefined
   return <Dialog title={review ? approval ? t('Review token permission') : swapping ? t('Review swap') : t('Review transaction') : t(title)} close={close} busy={busy} exitFade={false}>
     {review ? <div className="form">
       <dl className="review-list">
@@ -277,6 +324,7 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
         {review.receive && <>
           <div><dt>{t('Estimated receive')}</dt><dd>{review.receive.amount} {review.receive.symbol}{review.receive.network ? ` · ${review.receive.network}` : ''}</dd></div>
           <div><dt>{t('Minimum receive ({slippage} slippage)', { slippage: `${review.receive.auto ? t('Auto') + ' ' : ''}${(review.receive.slippage ?? 100) / 100}%` })}</dt><dd>{review.receive.minimum} {review.receive.symbol}</dd></div>
+          {tested && <div><dt>{t('Test run receive')}</dt><dd>{tested.text}</dd></div>}
         </>}
         <div><dt>{t('Network fee estimate')}</dt><dd>{review.fee} {review.network.symbol}</dd></div>
         {review.rent && <div><dt>{t('Recipient token account rent')}</dt><dd>{review.rent} SOL</dd></div>}
@@ -286,14 +334,15 @@ function TransactionDialog({ title, close, prepare, submit, finished, contactNam
       {(review.receive?.market ?? 0) >= .03 ? <Notice error>{t('This rate is about {percent}% worse than the market price. Check the amount and coins before you swap.', { percent: Math.round(review.receive!.market! * 100) })}</Notice>
         : review.receive?.unchecked && <Notice>{t('Still can’t check this rate against the market price.')}</Notice>}
       {lowFloor && <Notice error>{t('The minimum is {percent}% below the estimate. If the price moves or a bot steps in, the minimum is what you get.', { percent: Math.round((1 - Number(review.receive!.minimum) / Number(review.receive!.amount)) * 100) })}</Notice>}
+      {review.simulation?.failed && <Notice error>{t('A test run of this transaction failed. It will probably fail on chain too.')}</Notice>}
       {review.highFee ? <Notice error>{t('The network fee is as big as the amount or bigger. Check it before you send.')}</Notice>
         : review.bigFee && <Notice error>{t('The network fee is unusually high. Check it before you send.')}</Notice>}
       {(review.receive?.impact ?? 0) >= .03 && <Notice error>{t('Big price hit: you get about {percent}% less than the current price. Try a smaller amount.', { percent: Math.round(review.receive!.impact! * 100) })}</Notice>}
       <ErrorSlot error={error} />
-      <button className="button primary wide" onClick={() => void confirm()} disabled={busy}>{busy ? t('Submitting transaction…') : approval ? review.value === '0' ? t('Clear allowance') : t('Approve spending') : swapping ? offMarket && sure ? t('Tap again to swap') : t('Sign and swap') : offMarket && sure ? t('Tap again to send') : t('Sign and send')}</button>
+      <button className="button primary wide" onClick={() => void confirm()} disabled={busy}>{busy ? device ? t('Confirm on your {device}…', { device }) : t('Submitting transaction…') : approval ? review.value === '0' ? t('Clear allowance') : t('Approve spending') : swapping ? offMarket && sure ? t('Tap again to swap') : t('Sign and swap') : offMarket && sure ? t('Tap again to send') : t('Sign and send')}</button>
       <button className="button text-button wide" onClick={edit} disabled={busy}><ArrowLeft size={16} /> {title === 'Swap' ? t('Edit swap') : t('Edit transfer')}</button>
     </div> : <form className="form" onSubmit={reviewTransfer}>
-      <fieldset className="form" disabled={busy}>{children}</fieldset>
+      <fieldset className={title === 'Send' ? 'form form--flow' : 'form'} disabled={busy}>{children}</fieldset>
       <ErrorSlot error={error} />
       <button className="button primary wide" type="submit" disabled={busy}>{busy ? t('Getting quote…') : title === 'Swap' ? t('Review swap') : t('Review transaction')} <ArrowRight size={17} /></button>
     </form>}
@@ -304,7 +353,8 @@ export function AssetDetails({ network, token, amount, noWallet, close, send, re
   network: Network; token?: Token; amount?: string; noWallet: boolean; close: () => void; send: (id: NetworkId) => void; receive: (id: NetworkId) => void; swap: () => void
 }) {
   // Coins that can't be swapped (Monero, HyperEVM, TON and others) get a dimmed Swap tile, instead of a Swap sheet for some other coin.
-  const swappable = swapAssets.includes(token && !token.user ? token.id : network.id)
+  const list = swapAssets()
+  const swappable = list.length > 1 && list.includes(token && !token.user ? token.id : network.id)
   return <Dialog title={token ? t('{symbol} on {network}', { symbol: token.symbol, network: network.name }) : network.name} close={close} className="dialog--asset">
     <div className="asset-detail">
       {token ? <TokenIcon token={token} /> : <Coin chain={network.chain} />}

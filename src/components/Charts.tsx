@@ -308,14 +308,17 @@ function resample(points: number[]) {
     return points[low] + (points[high] - points[low]) * (at - low)
   })
 }
-const toUnit = (points: number[]) => {
-  const min = Math.min(...points), span = Math.max(...points) - min || 1
+/** `least`: the smallest move (share of the price) that fills the height, smaller moves stay flatter and centered. */
+const toUnit = (points: number[], least = 0) => {
+  let min = Math.min(...points), span = Math.max(...points) - min || 1
+  const floor = (min + span / 2) * least
+  if (span < floor) { min -= (floor - span) / 2; span = floor }
   return points.map((value) => (value - min) / span)
 }
 
 /** Line chart that morphs between ranges. */
-export function MorphLine({ points, up, label }: { points: number[]; up: boolean; label: string }) {
-  const target = toUnit(resample(points))
+export function MorphLine({ points, up, label, least = 0 }: { points: number[]; up: boolean; label: string; least?: number }) {
+  const target = toUnit(resample(points), least)
   const key = target.join(',')
   const current = useRef(target)
   const area = useRef<SVGPathElement>(null)
@@ -329,7 +332,7 @@ export function MorphLine({ points, up, label }: { points: number[]; up: boolean
     return tween(550, (t) => {
       current.current = start.map((value, index) => value + (target[index] - value) * t)
       // Re-stretch each frame to full height so the line does not shrink mid-morph.
-      const line = pathOf(toUnit(current.current))
+      const line = pathOf(least ? current.current : toUnit(current.current))
       stroke.current?.setAttribute('d', line)
       area.current?.setAttribute('d', `${line}L${width},${height}L0,${height}Z`)
     })
@@ -407,6 +410,8 @@ function useOhlc(asset: Asset, days: Days, currency: string) {
 function ChartView({ asset, days: startDays, currency, close }: { asset: Asset; days: Days; currency: string; close: () => void }) {
   const [days, setDays] = useState<Days>(startDays)
   const [kind, setKind] = useState<Kind>(lastKind)
+  // Set once the chart type was changed here, so the new chart doesn't draw in from the left.
+  const switched = useRef(false)
   const [fresh, retry] = useHistory(asset, days, currency)
   const ohlc = useOhlc(asset, days, currency)
   // Keep the previous range while loading so it morphs.
@@ -431,8 +436,9 @@ function ChartView({ asset, days: startDays, currency, close }: { asset: Asset; 
       <div className="chart-view-plot">
         {history === 'error' ? <p className="chart-empty">{t('Chart unavailable right now.')} <button type="button" className="text-link" onClick={retry}>{t('Try again')}</button></p>
           : !history ? <div className="chart-loading" aria-label={t('Loading chart')} />
-          : kind === 'line' ? <MorphLine points={history.points} up={up} label={t('{name} price over {range}', { name: asset.name, range: t(label) })} />
-          : <Candles candles={candles} label={t('{name} candles over {range}', { name: asset.name, range: t(label) })} />}
+          // Line <-> candles: the old chart fades out under the new one, no blank box and no wipe in from the left.
+          : <CrossFade id={kind} ms={250}><div className={switched.current ? 'chart-kind-pane chart-kind-pane--switched' : 'chart-kind-pane'}>{kind === 'line' ? <MorphLine points={history.points} up={up} label={t('{name} price over {range}', { name: asset.name, range: t(label) })} />
+            : <Candles candles={candles} label={t('{name} candles over {range}', { name: asset.name, range: t(label) })} />}</div></CrossFade>}
         {history && history !== 'error' ? <CrossFade id={days}><div className="chart-axis" aria-hidden="true">{axisLabels(days).map((text, index) => <span key={index}>{text}</span>)}</div></CrossFade>
           : <div className="chart-axis" aria-hidden="true" />}
       </div>
@@ -442,7 +448,7 @@ function ChartView({ asset, days: startDays, currency, close }: { asset: Asset; 
       </dl>
       <div className="chart-view-controls">
         <Toggle className="charts-range" label={t('Time range')} options={ranges} value={days} set={setDays} />
-        <Toggle className="chart-kind" label={t('Chart type')} options={kinds} value={kind} set={(value) => { lastKind = value; setKind(value) }} />
+        <Toggle className="chart-kind" label={t('Chart type')} options={kinds} value={kind} set={(value) => { if (value !== kind) switched.current = true; lastKind = value; setKind(value) }} />
       </div>
     </div>
   </Dialog>

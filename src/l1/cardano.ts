@@ -76,7 +76,7 @@ export function cardanoAddress(phrase: string, account: number) {
   } finally { for (const node of [payment, stake]) { node.kL.fill(0); node.kR.fill(0) } }
 }
 
-function decode(address: string) {
+export function cardanoDecode(address: string) {
   try {
     const { prefix, words } = bech32.decode(address.trim() as `${string}1${string}`, 200)
     const bytes = Uint8Array.from(bech32.fromWords(words))
@@ -141,7 +141,7 @@ export async function cardanoBalance(endpoint: string, owner: string, fetcher: F
 }
 
 export async function quoteCardano(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: Fetcher): Promise<Quote> {
-  const target = decode(recipient)
+  const target = cardanoDecode(recipient)
   const to = recipient.trim()
   notOwn(from, to)
   const value = parseAmount(amount, 6)
@@ -159,7 +159,7 @@ export async function quoteCardano(network: Network, endpoint: string, from: str
   const utxos = (info.utxo_set ?? []).filter((utxo) => !utxo.asset_list?.length)
     .map((utxo): Input => ({ hash: utxo.tx_hash, index: utxo.tx_index, value: BigInt(utxo.value) }))
     .sort((left, right) => left.value > right.value ? -1 : left.value < right.value ? 1 : 0)
-  const own = decode(from)
+  const own = cardanoDecode(from)
   const ttl = slot + 7200
   const dummy: [Uint8Array, Uint8Array] = [new Uint8Array(32), new Uint8Array(64)]
   let fee = 200_000n

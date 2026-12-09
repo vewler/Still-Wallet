@@ -136,6 +136,9 @@ export async function swapProgress(depositAddress: string, memo: string | undefi
 type IntentRequest = { originAsset?: unknown; destinationAsset?: unknown; amount?: unknown; recipient?: unknown; refundTo?: unknown }
 type IntentQuote = { quoteRequest?: IntentRequest; quote: { depositAddress?: string; depositMemo?: string; amountOut: string; minAmountOut: string; amountInUsd?: string; amountOutUsd?: string; timeEstimate?: number } }
 
+/** A swap between networks that would pay this much more than the market rate (10%) isn't believed. */
+const tooGoodGap = .1
+
 /** How much less than the market rate a swap gets, from Still's own prices. Undefined when a price is missing. */
 export function marketGap(sold: number, sellPrice: number | undefined, bought: number, buyPrice: number | undefined) {
   const value = sellPrice ? sold * sellPrice : 0
@@ -154,10 +157,12 @@ export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId
   const sell = tokenById(sellId)
   const buy = tokenById(buyId)
   const input = parseAmount(amount, sell?.decimals ?? sellNetwork.decimals)
-  const [origin, destination] = await Promise.all([intentAsset(sellId, signal), intentAsset(buyId, signal)])
-  const chosen = slippage || (sell && buy && stablecoins.includes(sell.symbol) && stablecoins.includes(buy.symbol) ? 50 : 100)
   const refundTo = addressFor(sellNetwork, addresses)
   const recipient = addressFor(buyNetwork, addresses)
+  // A hardware wallet has addresses only where its device was read. Coins must never be routed to nowhere.
+  if (!refundTo || !recipient) throw new Error('This wallet has no address on that network.')
+  const [origin, destination] = await Promise.all([intentAsset(sellId, signal), intentAsset(buyId, signal)])
+  const chosen = slippage || (sell && buy && stablecoins.includes(sell.symbol) && stablecoins.includes(buy.symbol) ? 50 : 100)
   const asked = { originAsset: origin.assetId, destinationAsset: destination.assetId, amount: input.toString(), recipient, refundTo }
   const reply = await swapApi<IntentQuote>('quote', signal, {
     dry: false, swapType: 'EXACT_INPUT', slippageTolerance: chosen,
@@ -174,8 +179,9 @@ export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId
   // The service says what it understood: it has to be this wallet as receiver and for refunds, and the same coins and amount.
   // Compared without case and without a "bitcoincash:" style prefix, which services write either way.
   const plain = (value: unknown) => String(value).toLowerCase().replace(/^[a-z]+:(?=[a-z0-9]+$)/, '')
-  const sameRequest = (request?: IntentRequest) => !request || typeof request !== 'object' || (Object.keys(asked) as (keyof typeof asked)[]).every((key) =>
-    request[key] === undefined || request[key] === null || (key === 'recipient' || key === 'refundTo' ? plain(request[key]) === plain(asked[key]) : String(request[key]) === asked[key]))
+  // An answer that leaves the request out, or any part of it, is refused too: the service always sends it back, so one without it didn't come from there as is.
+  const sameRequest = (request?: IntentRequest) => !!request && typeof request === 'object' && !Array.isArray(request) && (Object.keys(asked) as (keyof typeof asked)[]).every((key) =>
+    typeof request[key] === 'string' && (key === 'recipient' || key === 'refundTo' ? plain(request[key]) === plain(asked[key]) : request[key] === asked[key]))
   if (!sameRequest(reply.quoteRequest)) throw wrong()
   // The amounts have to be whole numbers that make sense. How far the floor sits under the estimate is shown and checked on the review.
   if (typeof quote.amountOut !== 'string' || typeof quote.minAmountOut !== 'string' || !/^\d{1,60}$/.test(quote.amountOut) || !/^\d{1,60}$/.test(quote.minAmountOut)) throw wrong()
@@ -191,9 +197,11 @@ export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId
   // The service's own dollar figures can't vouch for its rate. Still's prices can: same red note and second tap as on Uniswap swaps.
   const market = marketGap(Number(formatAmount(input, sell?.decimals ?? sellNetwork.decimals)), prices[sell?.priceId ?? sellNetwork.priceId],
     Number(formatAmount(amountOut, outputDecimals)), prices[buy?.priceId ?? buyNetwork.priceId])
+  // An answer that promises a lot more than the market pays is as odd as one that pays a lot less: the review says the rate can't be checked and asks for a second tap.
+  const tooGood = market !== undefined && market <= -tooGoodGap
   return {
     ...base, kind: 'swap' as const, buy: buyId, via: 'NEAR Intents deposit', eta: quote.timeEstimate, deposit: { memo: quote.depositMemo },
-    receive: { amount: formatAmount(amountOut, outputDecimals), minimum: formatAmount(minAmountOut, outputDecimals), symbol: buy?.symbol ?? buyNetwork.symbol, network: buyNetwork.name, slippage: chosen, auto: !slippage, impact, market, unchecked: market === undefined },
+    receive: { amount: formatAmount(amountOut, outputDecimals), minimum: formatAmount(minAmountOut, outputDecimals), symbol: buy?.symbol ?? buyNetwork.symbol, network: buyNetwork.name, slippage: chosen, auto: !slippage, impact, market: tooGood ? undefined : market, unchecked: market === undefined || tooGood },
     sign: async (session: Parameters<Quote['sign']>[0]) => {
       const signed = await base.sign(session)
       return {

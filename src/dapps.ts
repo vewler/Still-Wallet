@@ -1,6 +1,6 @@
 import { getAddress, hexToString, isAddress, isHex, type Hex } from 'viem'
 import { base58, base64 } from '@scure/base'
-import { getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getTransactionDecoder, partiallySignTransaction, signBytes, type Transaction } from '@solana/kit'
+import { getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getTransactionDecoder, partiallySignTransaction, signBytes, type SignatureBytes, type Transaction } from '@solana/kit'
 import { formatAmount, networks } from './networks'
 import { tokens } from './tokens'
 import { evmAccount, solanaKeypair, type Session } from './vault'
@@ -22,6 +22,20 @@ export function readableMessage(value: string) {
   return value
 }
 
+/**
+ * A "Sign in with Ethereum" or "Sign in with Solana" message names the site it signs in to at the very start.
+ * Returns that site's host, or undefined when the message isn't a sign-in. Takes the message as the app sent it (hex or text),
+ * so one that is shown as hex because of hidden characters is still read.
+ */
+export function signInHost(value: string) {
+  let text = value
+  if (isHex(value)) try { text = hexToString(value) } catch { return undefined }
+  const site = /^(?:[a-z][a-z\d+.-]*:\/\/)?(\S+) wants you to sign in with your [A-Za-z][A-Za-z ]* account:/.exec(text)?.[1]
+  if (!site) return undefined
+  // The host alone: no name in front of an @, no port.
+  try { return new URL(`https://${site}`).hostname.toLowerCase() || undefined } catch { return site.toLowerCase() }
+}
+
 export function personalParams(params: Params) {
   const [first, second] = params as [string, string]
   // Some apps swap the order.
@@ -41,6 +55,43 @@ export function isPermit(data: TypedData) {
   return /permit/i.test(data.primaryType) || Object.keys(data.types).some((name) => /permit/i.test(name))
 }
 
+export type PermitGrant = { token: string; spender: string; amount?: bigint; unlimited: boolean; until?: number; once: boolean }
+
+/**
+ * What a permit signature hands out: token, spender, how much and until when. Covers EIP-2612 and DAI style permits
+ * and Uniswap Permit2 (allowances and one-time transfers, single or batch). Empty when the data isn't one of those.
+ */
+export function readPermit(data: TypedData): PermitGrant[] {
+  const message = data.message as Record<string, unknown>
+  const text = (value: unknown) => typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint' ? String(value) : ''
+  const big = (value: unknown) => { try { return BigInt(text(value)) } catch { return undefined } }
+  const time = (value: unknown) => { const seconds = big(value); return seconds === undefined ? undefined : Number(seconds > 10n ** 12n ? 10n ** 12n : seconds) }
+  const valid = (value: unknown) => typeof value === 'string' && isAddress(value, { strict: false })
+  const spender = text(message.spender)
+  if (!valid(spender)) return []
+  const type = data.primaryType
+  const contract = text(data.domain?.verifyingContract)
+  // Permit2: details { token, amount, expiration } (allowance) or permitted { token, amount } (one transfer).
+  const details = message.details ?? message.permitted
+  if (details && typeof details === 'object') {
+    const once = !message.details
+    const list = (Array.isArray(details) ? details : [details]) as Record<string, unknown>[]
+    return list.filter((entry) => entry && valid(entry.token)).slice(0, 20).map((entry) => {
+      const amount = big(entry.amount)
+      return {
+        token: text(entry.token), spender, amount, once, unlimited: amount !== undefined && amount >= 1n << 159n,
+        until: time(once ? message.deadline : entry.expiration),
+      }
+    })
+  }
+  if (!/permit/i.test(type) || !valid(contract)) return []
+  // DAI style: allowed true means no limit.
+  if (typeof message.allowed === 'boolean') return message.allowed ? [{ token: contract, spender, unlimited: true, until: time(message.expiry) || undefined, once: false }] : []
+  const amount = big(message.value)
+  if (amount === undefined) return []
+  return [{ token: contract, spender, amount, unlimited: amount >= 1n << 255n, until: time(message.deadline), once: false }]
+}
+
 /** Orders and other signatures that hand out spending or selling rights, by their field names. */
 const riskyFields = new Set(['spender', 'operator', 'offer', 'consideration', 'allowed', 'sellamount', 'buyamount', 'selltoken', 'maker', 'taker'])
 export function grantsRights(data: TypedData) {
@@ -56,6 +107,7 @@ export function checkTypedChain(data: TypedData, chainId?: number) {
 
 export async function signPersonal(session: Session, params: Params) {
   const { message } = personalParams(params)
+  if (session.hardware) return (await import('./hw/signer')).signEvmMessage(session, message)
   const account = evmAccount(session.mnemonic, session.account)
   return account.signMessage({ message: isHex(message) ? { raw: message } : message })
 }
@@ -67,6 +119,7 @@ export async function signTyped(session: Session, params: Params, chainId?: numb
   delete types.EIP712Domain
   const domain = { ...data.domain }
   if (typeof domain.chainId === 'string') domain.chainId = Number(domain.chainId)
+  if (session.hardware) return (await import('./hw/signer')).signEvmTyped(session, { domain, types, primaryType: data.primaryType, message: data.message } as never)
   const account = evmAccount(session.mnemonic, session.account)
   return account.signTypedData({ domain, types, primaryType: data.primaryType, message: data.message } as never)
 }
@@ -297,13 +350,22 @@ function offchainText(bytes: Uint8Array) {
 }
 
 export async function signSolanaMessage(session: Session, params: Params) {
+  // The Solana app on a Ledger only signs transactions and its own message format, which apps asking for a plain signature don't accept.
+  if (session.hardware) throw new Error('A hardware wallet can’t sign plain Solana messages. Transactions work.')
   const signer = await solanaKeypair(session.mnemonic, session.account)
   return { signature: base58.encode(await signBytes(signer.keyPair.privateKey, solanaMessage(params).bytes)) }
 }
 
 async function signOne(session: Session, value: string) {
-  const signer = await solanaKeypair(session.mnemonic, session.account)
   const transaction = decodeTransaction(value)
+  if (session.hardware) {
+    const own = session.addresses.solana as keyof typeof transaction.signatures
+    if (!own || !(own in transaction.signatures)) throw new Error('This transaction isn’t for this wallet.')
+    const made = await (await import('./hw/signer')).signSolana(session, new Uint8Array(transaction.messageBytes))
+    const signed = { ...transaction, signatures: { ...transaction.signatures, [own]: made as SignatureBytes } }
+    return { signature: base58.encode(made), transaction: getBase64EncodedWireTransaction(signed) as string }
+  }
+  const signer = await solanaKeypair(session.mnemonic, session.account)
   if (!(signer.address in transaction.signatures)) throw new Error('This transaction isn’t for this wallet.')
   const signed = await partiallySignTransaction([signer.keyPair], transaction)
   return { signature: base58.encode(signed.signatures[signer.address]!), transaction: getBase64EncodedWireTransaction(signed) as string }

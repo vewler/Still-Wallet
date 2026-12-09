@@ -1,4 +1,4 @@
-import type { Chain, Environment, NetworkId } from './networks'
+import { holds, type Chain, type Environment, type NetworkId } from './networks.ts'
 
 /** Native issuances plus the common wrapped and bridged versions of the top coins. */
 export type Token = {
@@ -230,7 +230,7 @@ export const unswappable = new Set(['solana-main:BONK', 'solana-main:JUP', 'sola
 ])
 
 export function tokensFor(environment: Environment) {
-  return tokens.filter((token) => token.network.endsWith(`-${environment}`))
+  return tokens.filter((token) => token.network.endsWith(`-${environment}`) && holds(token.network))
 }
 
 export function tokenById(id: string) {

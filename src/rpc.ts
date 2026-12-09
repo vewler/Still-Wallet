@@ -4,7 +4,7 @@ import {
   getBase64EncodedWireTransaction, getSignatureFromTransaction, lamports,
   partiallySignTransaction, pipe, setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash, signature,
-  type TransactionMessageBytesBase64,
+  type SignatureBytes, type TransactionMessageBytesBase64,
 } from '@solana/kit'
 import { parseJsonWithBigInts, stringifyJsonWithBigInts } from '@solana/rpc-spec-types'
 import { getTransferSolInstruction } from '@solana-program/system'
@@ -16,6 +16,8 @@ import { addressFor, formatAmount, l1Chains, networks, parseAmount, utxoChains, 
 import { tokenById, tokenPriceIds, type Token } from './tokens'
 import { type ActivityItem } from './storage'
 import { checkQuoteFee, feeTooHigh } from './fees'
+import { torState } from './torState'
+import { checkSpender, simulateEvm, type Simulation, type SpenderRisk } from './simulate'
 import { evmAccount, solanaKeypair, type Session } from './vault'
 
 const responseLimit = 16 * 1024 * 1024
@@ -43,6 +45,9 @@ function freeSlot() {
   gatewayWaiting.shift()?.()
 }
 
+// Through Tor every call opens its own encrypted connection over three relays and waits its turn, so it gets longer.
+const callTimeout = () => torState.on ? 30_000 : 12_000
+
 export function privateFetch(signal: AbortSignal): typeof fetch {
   return async (input, init) => {
     const controller = new AbortController()
@@ -56,7 +61,7 @@ export function privateFetch(signal: AbortSignal): typeof fetch {
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
       if (gatewayCall(input)) { await takeSlot(controller.signal); limited = true }
-      timeout = setTimeout(abort, 12_000)
+      timeout = setTimeout(abort, callTimeout())
       const response = await fetch(input, { ...init, signal: controller.signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store' })
       // Read the body within the same timeout, and never more than a provider would sensibly send (a bad custom RPC could freeze the tab).
       if (Number(response.headers.get('content-length')) > responseLimit) { abort(); throw new Error('The RPC sent too much data.') }
@@ -93,7 +98,7 @@ export async function evmClient(network: Network, endpoint: string, signal: Abor
     chain,
     cacheTime: 0,
     ccipRead: false,
-    transport: http(endpoint, { retryCount: 0, timeout: 12_000, fetchFn: privateFetch(signal) }),
+    transport: http(endpoint, { retryCount: 0, timeout: callTimeout(), fetchFn: privateFetch(signal) }),
   })
   const key = `${network.id}|${endpoint}`
   if (recheck || !checkedChains.has(key)) {
@@ -323,6 +328,8 @@ export type Quote = {
   highFee?: boolean
   /** The network fee is worth a lot by itself, whatever is being sent: red note and a second tap too. */
   bigFee?: boolean
+  /** EVM: what a test run of this exact transaction changed for the wallet. Missing where the network or node can't test-run. */
+  simulation?: Simulation
   network: Network
   expires: number
   sign: (session: Session) => Promise<SignedTransfer>
@@ -394,12 +401,19 @@ async function buildTransfer(network: Network, endpoint: string, addresses: Addr
       to, value: display, fee: formatAmount(fee, 9), network, expires, asset,
       rent: rent ? formatAmount(rent, 9) : undefined,
       async sign(session) {
-        const key = await solanaKeypair(session.mnemonic, session.account)
-        if (key.address !== from) throw new Error('This quote belongs to a different wallet.')
+        const key = session.hardware ? undefined : await solanaKeypair(session.mnemonic, session.account)
+        if ((key ? key.address : session.addresses.solana) !== from) throw new Error('This quote belongs to a different wallet.')
         if (Date.now() > expires || await client.getBlockHeight({ commitment: 'confirmed' }).send() > lifetime.lastValidBlockHeight) {
           throw new Error('The Solana quote expired. Request another quote.')
         }
-        const signed = await partiallySignTransaction([key.keyPair], transaction)
+        // A hardware wallet signs the same message bytes on the device.
+        const signed = key ? await partiallySignTransaction([key.keyPair], transaction)
+          : { ...transaction, signatures: { ...transaction.signatures, [from]: await (await import('./hw/signer')).signSolana(session, new Uint8Array(transaction.messageBytes)) as SignatureBytes } }
+        // The block it was built on is only good for about a minute. A slow confirm on the device can outlast it, and the network
+        // would drop it: said here, nothing is saved as sent.
+        if (!key && await client.getBlockHeight({ commitment: 'confirmed' }).send() > lifetime.lastValidBlockHeight) {
+          throw new Error('Confirming on the device took too long, so nothing was sent. Try again.')
+        }
         const raw = getBase64EncodedWireTransaction(signed)
         const hash = getSignatureFromTransaction(signed)
         return {
@@ -446,6 +460,12 @@ export async function quoteDapp(network: Network, endpoint: string, from: string
   return { ...await quoteEvm(network, client, getAddress(from), { to, value, data }, { to, value: formatAmount(value, network.decimals), kind: 'dapp' }), app }
 }
 
+/** For each spender: one Still knows, some contract, or a personal address. Undefined where the node couldn't say. */
+export async function spenderRisks(network: Network, endpoint: string, spenders: string[], signal: AbortSignal): Promise<(SpenderRisk | undefined)[]> {
+  const client = await evmClient(network, endpoint, signal)
+  return Promise.all(spenders.map((spender) => checkSpender(client, spender).catch(() => undefined)))
+}
+
 /** Highest fee price in gwei Still accepts from an RPC, far above anything these chains have charged. */
 const gasCeiling: Partial<Record<Network['chain'], bigint>> = Object.fromEntries(Object.entries({
   ethereum: 2000, base: 200, optimism: 200, arbitrum: 200, zksync: 200, scroll: 200, bnb: 500, polygon: 50_000, avalanche: 10_000,
@@ -459,12 +479,14 @@ export async function quoteEvm(network: Network, client: Awaited<ReturnType<type
   const feeFields = network.chain === 'bnb' || network.chain === 'ethereumclassic'
     ? client.getGasPrice().then((gasPrice) => ({ type: 'legacy' as const, gasPrice }))
     : client.estimateFeesPerGas({ type: 'eip1559' }).then((fees) => ({ type: 'eip1559' as const, ...fees }))
-  const [estimate, fees, balance, nonce] = await Promise.all([
+  const [estimate, fees, balance, nonce, simulation] = await Promise.all([
     // Gas estimation reverts on a low balance, keep the error for the balance check below.
     client.estimateGas(request).catch((problem: unknown) => problem instanceof Error ? problem : new Error(String(problem))),
     feeFields,
     client.getBalance({ address: from, blockTag: 'pending' }),
     client.getTransactionCount({ address: from, blockTag: 'pending' }),
+    // A test run that shows what moves. It never holds up the review for long: without it, review shows what it always showed.
+    testRun(network, client, from, transaction),
   ])
   if (balance < transaction.value) throw new Error(`Insufficient ${network.symbol} to cover the amount and network fee.`)
   if (estimate instanceof Error) {
@@ -486,15 +508,22 @@ export async function quoteEvm(network: Network, client: Awaited<ReturnType<type
   if (balance < transaction.value + fee) throw new Error(`Insufficient ${network.symbol} to cover the amount and network fee.`)
   const expires = Date.now() + 45_000
   return {
-    ...details, fee: formatAmount(fee, network.decimals), network, expires, highFee: transaction.value > 0n && fee >= transaction.value,
+    ...details, fee: formatAmount(fee, network.decimals), network, expires, highFee: transaction.value > 0n && fee >= transaction.value, simulation,
     async sign(session) {
       if (await client.getTransactionCount({ address: from, blockTag: 'pending' }) !== nonce) {
         throw new Error('Your pending transactions changed. Request another quote.')
       }
       if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
-      const account = evmAccount(session.mnemonic, session.account)
-      if (account.address !== from) throw new Error('This quote belongs to a different wallet.')
-      const signed = await account.signTransaction({ ...transaction, ...fees, chainId: client.chain.id, nonce, gas })
+      const request = { ...transaction, ...fees, chainId: client.chain.id, nonce, gas }
+      let signed: Hex
+      if (session.hardware) {
+        if (session.addresses.ethereum !== from) throw new Error('This quote belongs to a different wallet.')
+        signed = await (await import('./hw/signer')).signEvmTransaction(session, request)
+      } else {
+        const account = evmAccount(session.mnemonic, session.account)
+        if (account.address !== from) throw new Error('This quote belongs to a different wallet.')
+        signed = await account.signTransaction(request)
+      }
       const hash = keccak256(signed)
       return {
         hash, nonce, from,
@@ -515,6 +544,14 @@ export async function quoteEvm(network: Network, client: Awaited<ReturnType<type
       }
     },
   }
+}
+
+function testRun(network: Network, client: Awaited<ReturnType<typeof evmClient>>, from: Address, transaction: { to: Address; value: bigint; data?: Hex }) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    simulateEvm(network, client as never, from, transaction).catch(() => undefined),
+    new Promise<undefined>((done) => { timer = setTimeout(() => done(undefined), torState.on ? 20_000 : 8_000) }),
+  ]).finally(() => clearTimeout(timer))
 }
 
 /** Everything an RPC error says, down its chain of causes. */
@@ -559,14 +596,19 @@ export async function checkTransaction(item: ActivityItem, network: Network, end
   // and block the same send. Ask whether the network still has it.
   let known: unknown
   try { known = await client.request({ method: 'eth_getTransactionByHash', params: [item.hash as Hex] }) } catch { return item.status }
-  if (known) return item.status === 'failed' ? item.status : 'submitted'
+  // The network has it and it isn't in a block yet: it's on its way, whatever an earlier look said.
+  if (known) return 'submitted'
+  // Marked failed before (refused when sent, or its place in line looked taken): only a receipt or the transaction itself changes that.
+  // Failed rows get this look for a day, because a node that lags or answers from two machines can call a waiting send failed.
+  if (item.status === 'failed') return item.status
   const age = Date.now() - item.created
   // New transactions take a moment to spread between nodes.
   if (age < 3 * 60_000) return item.status
   if (item.nonce !== undefined && item.from) {
     const used = await client.getTransactionCount({ address: getAddress(item.from), blockTag: 'latest' })
-    // Another transaction took its place in line, so this one can never go through. One more look for a receipt, in case this node was a block behind.
-    if (used > item.nonce) return await outcome() ?? 'failed'
+    // Another transaction took its place in line, so this one can never go through. The count and the receipt can come from machines that
+    // are a few blocks apart, so the receipt gets 10 minutes to show up before the send is called failed.
+    if (used > item.nonce) return await outcome() ?? (age > 10 * 60_000 ? 'failed' : item.status)
     // Its place is still free and no node has it: after 10 minutes it's gone. A new send takes the same place, so both can't go through.
     return age > 10 * 60_000 ? 'expired' : item.status
   }

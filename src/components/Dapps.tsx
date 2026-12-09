@@ -1,18 +1,20 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { ArrowLeft, ClipboardPaste, Link2, LoaderCircle, ScanLine, Unplug } from 'lucide-react'
 import { Dialog, ErrorSlot, Notice, closeAnimated } from './Dialog'
 import { t } from '../i18n'
 import { duringPrompt } from '../prompts'
-import { networks, type Network } from '../networks'
+import { formatAmount, networks, type Network } from '../networks'
 import type { Session } from '../vault'
 import type { ActivityItem } from '../storage'
 import { debugOn } from '../debug'
 import type { Quote } from '../rpc'
+import { simulationChains, spenderName, type Grant, type SpenderRisk } from '../simulate'
 import * as wc from '../walletconnect'
 import { pauseSockets } from '../tor'
-import { cleanLabel } from '../tokens'
+import { cleanLabel, tokens } from '../tokens'
 import { currentPrompts, currentSessions, evmNetworks, hostOf, networkForChain, pauseApps, sessionAccount, solanaChain, subscribe, walletConnectUsed, walletKit, type Prompt } from '../walletconnect'
 import { OwnAddress } from './Address'
+import { hardwareNames } from '../hw/hardware'
 
 /** Plain errors only, library errors (viem dumps request bodies) get a short line. */
 const message = (problem: unknown, fallback = 'Something went wrong. Try again.') => {
@@ -25,6 +27,25 @@ const short = (value: string) => value.length > 14 ? `${value.slice(0, 6)}…${v
 const shortAddress = (value: string) => value.length > 20 ? `${value.slice(0, 10)}…${value.slice(-8)}` : value
 /** Data an app wants signed, with characters that hide or reorder text written out (\u202e), so it reads as what it is. Long values stay, cut at a size no honest request needs. */
 const plainText = (text: string) => text.slice(0, 20_000).replace(/[\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+/** Unlimited, every item, a personal address, or a spender nobody could check or Still doesn't know. */
+const riskyGrant = (grant: Pick<Grant, 'unlimited' | 'kind' | 'risk'>) => grant.unlimited || grant.kind === 'all' || grant.risk !== 'known'
+const spenderText = (spender: string) => spenderName(spender) ?? shortAddress(spender)
+const amountText = (amount: string) => ['Unlimited', 'All items', 'Removed'].includes(amount) ? t(amount) : amount
+
+/** The most important warning for permissions handed out, one line. */
+function GrantNotice({ grants }: { grants: { spender: string; asset: string; unlimited: boolean; kind: Grant['kind']; risk?: SpenderRisk }[] }) {
+  if (!grants.length) return null
+  const personal = grants.find((grant) => grant.risk === 'personal')
+  if (personal) return <Notice error>{t('{spender} is a personal address, not an app. Scammers ask for permissions like this. Don’t approve unless you know who it is.', { spender: shortAddress(personal.spender) })}</Notice>
+  const all = grants.find((grant) => grant.kind === 'all')
+  if (all) return <Notice error>{t('This lets {spender} move every item in this collection. Only approve on sites you trust.', { spender: spenderText(all.spender) })}</Notice>
+  const grant = grants.find((entry) => entry.unlimited && entry.risk !== 'known') ?? grants.find((entry) => entry.unlimited) ?? grants.find((entry) => entry.risk !== 'known') ?? grants[0]
+  const values = { spender: spenderText(grant.spender), token: grant.asset }
+  if (grant.unlimited && grant.risk !== 'known') return <Notice error>{t('This lets {spender}, a contract Still doesn’t know, move all your {token} with no limit. Only approve on sites you trust.', values)}</Notice>
+  if (grant.unlimited) return <Notice error>{t('This lets {spender} move all your {token} with no limit. Only approve on sites you trust.', values)}</Notice>
+  return <Notice error={grant.risk !== 'known'}>{t('This lets {spender} move your {token}. Only approve on sites you trust.', values)}</Notice>
+}
 
 /** Slide a sheet out the same way as its X button. */
 function slideOut(holder: HTMLElement | null, done: () => void) {
@@ -160,8 +181,9 @@ export function ConnectedApps({ close, offline: paused, tor = false, address = '
         <button type="button" className="button secondary" onClick={() => void scan()} disabled={busy || loading || opening}>{opening ? <LoaderCircle size={17} className="spin" /> : <ScanLine size={17} />} {t('Scan')}</button>
         <button type="submit" className="button primary" disabled={busy || loading || !link.trim()}>{busy ? <LoaderCircle size={17} className="spin" /> : <Link2 size={17} />} {t('Connect')}</button>
       </div>
-      <p className="group-label dapp-label">{loading ? t('Loading…') : sessions.length ? t('Connected') : t('No apps connected')}</p>
-      {sessions.length > 0 && <ul className="credits-list dapp-list">
+      {/* Loading -> list: the label and the list fade in instead of snapping. */}
+      <p key={loading ? 'loading' : sessions.length ? 'list' : 'none'} className="group-label dapp-label text-fade">{loading ? t('Loading…') : sessions.length ? t('Connected') : t('No apps connected')}</p>
+      {sessions.length > 0 && <ul className="credits-list dapp-list text-fade">
         {sessions.map((session) => {
           // Apps stay with the wallet they connected to, switching wallets doesn't tell them about the new one.
           const tied = sessionAccount(session.topic, 'eip155:1')
@@ -320,8 +342,8 @@ function ProposalSheet({ prompt, wallet, busy, error, tries, cancel, approve }: 
       <Verification context={prompt.event.verifyContext} />
       <dl className="review-list">
         <div><dt>{t('Wallet')}</dt><dd>{wallet.name || t('Wallet')}</dd></div>
-        <div><dt>{t('Address')}</dt><dd className="mono"><OwnAddress value={short(wallet.session.addresses.ethereum)} hidden={wallet.hideAddresses} /></dd></div>
-        {solana && <div><dt>{t('Solana')}</dt><dd className="mono"><OwnAddress value={short(wallet.session.addresses.solana)} hidden={wallet.hideAddresses} /></dd></div>}
+        {wallet.session.addresses.ethereum && <div><dt>{t('Address')}</dt><dd className="mono"><OwnAddress value={short(wallet.session.addresses.ethereum)} hidden={wallet.hideAddresses} /></dd></div>}
+        {solana && wallet.session.addresses.solana && <div><dt>{t('Solana')}</dt><dd className="mono"><OwnAddress value={short(wallet.session.addresses.solana)} hidden={wallet.hideAddresses} /></dd></div>}
         {named.length > 0 && <div><dt>{t('Networks')}</dt><dd>{named.length > 3 ? t('{names} and {count} more', { names: named.slice(0, 3).join(', '), count: named.length - 3 }) : named.join(', ')}</dd></div>}
       </dl>
       <Notice>{t('The app will see your address and balances. It can ask you to sign or send, Still always shows you first.')}</Notice>
@@ -343,7 +365,8 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
   const approved = sessionAccount(prompt.event.topic, solana ? solanaChain : chainId)
   const otherWallet = Boolean(approved && approved.toLowerCase() !== mine.toLowerCase())
   const requestChain = /^eip155:(\d+)$/.exec(chainId)?.[1]
-  const scam = Boolean(prompt.event.verifyContext?.verified?.isScam)
+  const verified = prompt.event.verifyContext?.verified as { validation?: string; isScam?: boolean; origin?: unknown } | undefined
+  const scam = Boolean(verified?.isScam)
   // Unclear transactions take a second tap.
   const [sure, setSure] = useState(false)
   const [showData, setShowData] = useState(false)
@@ -351,26 +374,72 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
   const [loadError, setLoadError] = useState('')
   const [attempt, setAttempt] = useState(0)
 
+  // A sign-in message says which site it signs in to. When that isn't the site asking, the signature would log someone in elsewhere.
+  // Against the site WalletConnect verified the name has to be the same. Without one there is only the address the app gave when it
+  // connected, which is often the main site of an app that runs on a subdomain: there the same site in a wider sense is enough.
+  const host = (url: unknown) => { try { return new URL(String(url)).hostname.toLowerCase().replace(/^www\./, '') } catch { return '' } }
+  const proven = verified?.validation === 'VALID' && typeof verified.origin === 'string' ? host(verified.origin) : ''
+  const asking = proven || host(app.url)
+  const related = (a: string, b: string) => a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`) || (a.split('.').length > 1 && a.split('.').slice(-2).join('.') === b.split('.').slice(-2).join('.'))
+  const otherSite = (name?: string) => {
+    const site = name?.replace(/^www\./, '')
+    return site && asking && (proven ? site !== proven : !related(site, asking)) ? site : undefined
+  }
+
+  /** Spender checks never block the review: unknown stays unknown and counts as risky. */
+  function spenderCheck(target: Network, spenders: string[], signal: AbortSignal) {
+    return wallet.withEndpoint(target, signal, async (endpoint, _session, request) => (await import('../rpc')).spenderRisks(target, endpoint, spenders, request))
+      .catch(() => spenders.map(() => undefined as SpenderRisk | undefined))
+  }
+
   async function describe(signal: AbortSignal) {
     const dapps = await import('../dapps')
     if (method === 'personal_sign') {
       const { message: text, address } = dapps.personalParams(params)
       if (address && address.toLowerCase() !== mine.toLowerCase()) throw new Error('This request is for a different address.')
-      return { kind: 'message' as const, text: dapps.readableMessage(text) }
+      return { kind: 'message' as const, text: dapps.readableMessage(text), site: otherSite(dapps.signInHost(text)) }
     }
-    if (method === 'solana_signMessage') return { kind: 'message' as const, text: dapps.solanaMessage(params).text }
+    if (method === 'solana_signMessage') {
+      const shown = dapps.solanaMessage(params).text
+      return { kind: 'message' as const, text: shown, site: otherSite(dapps.signInHost(shown)) }
+    }
     if (method.startsWith('eth_signTypedData')) {
       const { data, address } = dapps.typedParams(params)
       if (address && address.toLowerCase() !== mine.toLowerCase()) throw new Error('This request is for a different address.')
       dapps.checkTypedChain(data, requestChain ? Number(requestChain) : undefined)
-      return { kind: 'typed' as const, data, permit: dapps.isPermit(data), rights: dapps.grantsRights(data) }
+      // What a permit hands out, with each spender checked on the permit's own network.
+      const permits = dapps.readPermit(data)
+      const permitNetwork = evmNetworks.get(Number(data.domain?.chainId ?? requestChain)) ?? network
+      const risks = permits.length && permitNetwork?.chainId ? await spenderCheck(permitNetwork, permits.map((entry) => entry.spender), signal) : []
+      return {
+        kind: 'typed' as const, data, permit: dapps.isPermit(data), rights: dapps.grantsRights(data),
+        permits: permits.map((entry, index) => {
+          const token = permitNetwork && tokens.find((item) => item.network === permitNetwork.id && item.contract.toLowerCase() === entry.token.toLowerCase())
+          return { ...entry, risk: risks[index], asset: token ? token.symbol : shortAddress(entry.token), limit: entry.amount === undefined ? '' : token ? formatAmount(entry.amount, token.decimals) : entry.amount.toString() }
+        }),
+      }
     }
     if (method === 'eth_sendTransaction') {
       if (!network || network.chain === 'solana') throw new Error('Still doesn’t support this network.')
       const call = dapps.callParams(params)
       if (call.from && call.from.toLowerCase() !== mine.toLowerCase()) throw new Error('This request is for a different address.')
       const quote = await wallet.prepareDapp(network, mine, call, app.name || hostOf(app.url), signal)
-      return { kind: 'transaction' as const, quote, call: dapps.describeCall(call, network.chainId!) }
+      const decoded = dapps.describeCall(call, network.chainId!)
+      // Permissions from the test run, plus the call's own approval when the run didn't show it (no test run, or a token that logs nothing).
+      const grants: Grant[] = quote.simulation?.grants.filter((grant) => !grant.removed) ?? []
+      if (decoded?.kind === 'approve' && decoded.amount !== 'Removed' && !grants.some((grant) => grant.spender.toLowerCase() === decoded.spender.toLowerCase())) {
+        const all = decoded.selector === '0xa22cb465'
+        grants.push({
+          kind: all ? 'all' : 'token', contract: quote.to.toLowerCase(), asset: decoded.token ?? shortAddress(quote.to), spender: decoded.spender as `0x${string}`,
+          amount: decoded.amount, unlimited: decoded.amount === 'Unlimited' || all, removed: false,
+        })
+      }
+      const unchecked = grants.filter((grant) => !grant.risk)
+      if (unchecked.length) {
+        const risks = await spenderCheck(network, unchecked.map((grant) => grant.spender), signal)
+        unchecked.forEach((grant, index) => { grant.risk = risks[index] })
+      }
+      return { kind: 'transaction' as const, quote, call: decoded, grants }
     }
     const list = dapps.solanaTransactions(method, params)
     const solanaNetwork = networks['solana-main']
@@ -393,7 +462,9 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
   // Solana transactions Still can't fully read, or that hand out permissions.
   // Same for a call to a contract Still can't read, and for signed data that can move tokens or items later.
   const unclear = (details?.kind === 'solana' && (!details.preview || details.preview.failed || details.preview.partial || details.preview.fails || details.preview.approve || details.preview.authority))
-    || (details?.kind === 'transaction' && details.call?.kind === 'call') || (details?.kind === 'typed' && (details.permit || details.rights))
+    || (details?.kind === 'transaction' && (details.call?.kind === 'call' || details.quote.simulation?.failed || details.grants.some(riskyGrant)))
+    || (details?.kind === 'typed' && (details.permit || details.rights))
+    || (details?.kind === 'message' && !!details.site)
 
   async function confirm() {
     if (unclear && !sure) { setSure(true); return }
@@ -412,11 +483,13 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       else if (method === 'solana_signMessage') result = await dapps.signSolanaMessage(wallet.session, params)
       else result = await wallet.withEndpoint(networks['solana-main'], AbortSignal.timeout(30_000), (endpoint, session, signal) => dapps.signSolana(session, method, params, endpoint, signal))
       await wc.respond(prompt, result)
-      wallet.notify(details?.kind === 'transaction' || method === 'solana_signAndSendTransaction' ? t('Transaction sent') : t('Signed'))
+      wallet.notify(details?.kind === 'transaction' || method === 'solana_signAndSendTransaction' ? t('Transaction sent') : t('Signed'), false)
       leave()
     })
   }
 
+  // A test run that went through: its balance changes replace the plain amount row.
+  const sim = details?.kind === 'transaction' && details.quote.simulation && !details.quote.simulation.failed ? details.quote.simulation : undefined
   const sends = method === 'eth_sendTransaction' || method === 'solana_signAndSendTransaction'
   const title = details?.kind === 'message' ? t('Sign message') : details?.kind === 'typed' ? t('Sign data') : sends ? t('Review transaction') : t('Sign transaction')
   const blocked = otherWallet || Boolean(loadError) || scam
@@ -429,30 +502,46 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
         : !details ? <div className="dapp-loading"><LoaderCircle size={22} className="spin" /> {t('Checking request…')}</div>
         : details.kind === 'message' ? <>
           <pre className="sign-box">{details.text}</pre>
-          <Notice>{t('Signing proves you own this wallet. It doesn’t send coins.')}</Notice>
+          {details.site ? <Notice error>{t('This message signs you in to {site}, but the request comes from {app}. It could be an imitation.', { site: cleanLabel(details.site, 80), app: asking })}</Notice>
+            : <Notice>{t('Signing proves you own this wallet. It doesn’t send coins.')}</Notice>}
         </> : details.kind === 'typed' ? <>
           <dl className="review-list">
             {typeof details.data.domain?.name === 'string' && <div><dt>{t('Contract')}</dt><dd>{cleanLabel(details.data.domain.name, 60)}</dd></div>}
             {typeof details.data.domain?.verifyingContract === 'string' && <div><dt>{t('Used by')}</dt><dd className="mono">{cleanLabel(details.data.domain.verifyingContract, 64)}</dd></div>}
             {details.data.domain?.chainId !== undefined && <div><dt>{t('Network')}</dt><dd>{evmNetworks.get(Number(details.data.domain.chainId))?.name ?? t('Chain {id}', { id: String(details.data.domain.chainId) })}</dd></div>}
             <div><dt>{t('Type')}</dt><dd>{cleanLabel(details.data.primaryType, 60)}</dd></div>
+            {details.permits.map((permit, index) => <Fragment key={`permit-${index}`}>
+              <div><dt>{t('Permission')}</dt><dd>{permit.unlimited ? `${t('Unlimited')} ${permit.asset}` : permit.amount !== undefined ? `${permit.limit} ${permit.asset}` : permit.asset}</dd></div>
+              <div><dt>{t('Spender')}</dt><dd className={spenderName(permit.spender) ? undefined : 'mono'}>{spenderText(permit.spender)}{permit.risk === 'personal' ? ` · ${t('personal address')}` : ''}</dd></div>
+              <div><dt>{t('Valid until')}</dt><dd>{permit.until && permit.until < Date.now() / 1_000 + 50 * 365 * 86_400 ? new Date(permit.until * 1_000).toLocaleDateString() : t('No end date')}</dd></div>
+            </Fragment>)}
           </dl>
           <pre className="sign-box">{plainText(JSON.stringify(details.data.message, (_key, value) => typeof value === 'bigint' ? value.toString() : value, 2))}</pre>
-          {details.permit ? <Notice error>{t('This is a token permit. It lets someone move your tokens later without asking again. Only sign on sites you trust.')}</Notice>
+          {details.permits.some((permit) => permit.risk === 'personal') ? <GrantNotice grants={details.permits.map((permit) => ({ ...permit, kind: 'token' as const }))} />
+            : details.permit ? <Notice error>{t('This is a token permit. It lets someone move your tokens later without asking again. Only sign on sites you trust.')}</Notice>
             : details.rights ? <Notice error>{t('This signature can let the app move your tokens or sell your items later. Only sign on sites you trust.')}</Notice> : <Notice>{t('Signing doesn’t send coins by itself, but apps can use signatures to act for you. Only sign on sites you trust.')}</Notice>}
         </> : details.kind === 'transaction' ? <>
           <dl className="review-list">
             <div><dt>{t('Network')}</dt><dd>{details.quote.network.name} · {details.quote.network.label}</dd></div>
             <div><dt>{details.call ? t('Contract') : t('Recipient')}</dt><dd className="mono">{shortAddress(details.quote.to)}</dd></div>
-            {details.call?.kind === 'approve' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('Spender')}</dt><dd className="mono">{shortAddress(details.call.spender)}</dd></div><div><dt>{details.call.raw ? t('Amount or item') : t('Limit')}</dt><dd>{['Unlimited', 'All items', 'Removed'].includes(details.call.amount) ? t(details.call.amount) : details.call.amount}</dd></div></>}
-            {details.call?.kind === 'transfer' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('To')}</dt><dd className="mono">{shortAddress(details.call.to)}</dd></div><div><dt>{details.call.raw ? t('Amount or item') : t('Amount')}</dt><dd>{['Unlimited', 'All items', 'Removed', 'Several items'].includes(details.call.amount) ? t(details.call.amount) : details.call.amount}</dd></div></>}
+            {details.call?.kind === 'transfer' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('To')}</dt><dd className="mono">{shortAddress(details.call.to)}</dd></div>{!sim && <div><dt>{details.call.raw ? t('Amount or item') : t('Amount')}</dt><dd>{['Unlimited', 'All items', 'Removed', 'Several items'].includes(details.call.amount) ? t(details.call.amount) : details.call.amount}</dd></div>}</>}
+            {details.call?.kind === 'approve' && details.call.amount === 'Removed' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('Spender')}</dt><dd className="mono">{shortAddress(details.call.spender)}</dd></div><div><dt>{t('Limit')}</dt><dd>{t('Removed')}</dd></div></>}
             {details.call?.kind === 'call' && <><div><dt>{t('Action')}</dt><dd>{t(details.call.label)}</dd></div><div><dt>{t('Function')}</dt><dd className="mono">{details.call.selector}</dd></div></>}
-            <div><dt>{t('You send')}</dt><dd>{details.quote.value} {details.quote.network.symbol}</dd></div>
+            {details.grants.map((grant, index) => <Fragment key={`grant-${index}`}>
+              <div><dt>{t('Permission')}</dt><dd>{grant.kind === 'all' ? `${t('All items')} · ${grant.asset}` : grant.kind === 'item' ? `${grant.amount} · ${grant.asset}` : grant.amount === 'Unlimited' ? `${t('Unlimited')} ${grant.asset}` : grant.amount.includes(' ') ? grant.amount : `${amountText(grant.amount)} ${grant.asset}`}</dd></div>
+              <div><dt>{t('Spender')}</dt><dd className={spenderName(grant.spender) ? undefined : 'mono'}>{spenderText(grant.spender)}{grant.risk === 'personal' ? ` · ${t('personal address')}` : ''}</dd></div>
+            </Fragment>)}
+            {sim ? sim.changes.length ? sim.changes.map((change, index) => <div key={`change-${index}`}><dt>{change.out ? t('You send') : t('You get')}</dt><dd>{change.text}</dd></div>)
+              : <div><dt>{t('Balance changes')}</dt><dd>{t('None, only the network fee')}</dd></div>
+              : <div><dt>{t('You send')}</dt><dd>{details.quote.value} {details.quote.network.symbol}</dd></div>}
             <div><dt>{t('Network fee estimate')}</dt><dd>{details.quote.fee} {details.quote.network.symbol}</dd></div>
           </dl>
-          {details.call?.kind === 'approve' ? <Notice error>{details.call.amount === 'Removed' ? t('This removes an app’s permission.') : t(details.call.amount === 'Unlimited' ? 'This lets {spender} move all your {token} with no limit. Only approve on sites you trust.' : 'This lets {spender} move your {token}. Only approve on sites you trust.', { spender: shortAddress(details.call.spender), token: details.call.token ?? t('tokens') })}</Notice>
+          {details.quote.simulation?.failed ? <Notice error>{t('A test run of this transaction failed. It will probably fail on chain too.')}</Notice>
+            : details.grants.length ? <GrantNotice grants={details.grants} />
+            : details.call?.kind === 'approve' ? <Notice>{t('This removes an app’s permission.')}</Notice>
+            : details.call?.kind === 'call' && sim ? <Notice error>{t('Still test-ran this and shows the changes above, but can’t read the contract itself. Only sign on sites you trust.')}</Notice>
             : details.call?.kind === 'call' && details.call.onToken ? <Notice error>{t('This is an unusual action on a token contract. Still can’t read what it does. Only continue on sites you trust.')}</Notice>
-            : details.call?.kind === 'call' ? <Notice error>{t('Still can’t show what this does. Only sign if you fully trust this site.')}</Notice>
+            : details.call?.kind === 'call' ? <Notice error>{simulationChains.has(details.quote.network.chain) ? t('Still can’t show what this does. Only sign if you fully trust this site.') : t('Still can’t test-run transactions on {network}, so it can’t show what this does. Only sign if you fully trust this site.', { network: details.quote.network.name })}</Notice>
             : <Notice>{t('This is a mainnet transaction. Once sent it can’t be recalled.')}</Notice>}
           {details.call?.kind === 'call' && <>
             <button className="button text-button wide" onClick={() => setShowData((open) => !open)}>{showData ? t('Hide data') : t('Show data')}</button>
@@ -474,7 +563,7 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
         </>}
       <ErrorSlot error={error} attempt={tries} />
       {loadError && !otherWallet && <button className="button primary wide" onClick={() => { setLoadError(''); setAttempt((count) => count + 1) }}>{t('Try again')}</button>}
-      {!blocked && <button className="button primary wide" onClick={() => void confirm()} disabled={busy || !details}>{busy ? sends ? t('Sending…') : t('Signing…') : unclear && sure ? t('Tap again to sign') : sends ? t('Sign and send') : t('Sign')}</button>}
+      {!blocked && <button className="button primary wide" onClick={() => void confirm()} disabled={busy || !details}>{busy ? wallet.session.hardware ? t('Confirm on your {device}…', { device: hardwareNames[wallet.session.hardware.kind] }) : sends ? t('Sending…') : t('Signing…') : unclear && sure ? t('Tap again to sign') : sends ? t('Sign and send') : t('Sign')}</button>}
       <button className={otherWallet || scam ? 'button primary wide' : 'button text-button wide'} onClick={() => void cancel(true)} disabled={busy}>{blocked ? t('Reject') : t('Cancel')}</button>
     </div>
   </Dialog>

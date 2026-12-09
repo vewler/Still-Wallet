@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, QrCode, RefreshCw, ShieldC
 import { Brand, Coin, TokenIcon } from './Icons'
 import { CrossFade, MorphLine } from './Charts'
 import { api } from '../api'
-import { extension, homeHref } from '../extension'
+import { extension, homeHref, popup } from '../extension'
 import { networks, type Chain } from '../networks'
 import { tokens } from '../tokens'
 import { smoothScrollTo } from '../scroll'
@@ -197,13 +197,15 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     // Show at 12% visible, reset once fully offscreen.
     const observer = new IntersectionObserver((entries) => entries.forEach((entry) => {
       if (entry.intersectionRatio >= .12) entry.target.classList.add('is-visible')
-      else if (!entry.isIntersecting) entry.target.classList.remove('is-visible')
+      // Once fully offscreen the next reveal draws the lines again, tab switch or not.
+      else if (!entry.isIntersecting) entry.target.classList.remove('is-visible', 'is-switched')
     }), { rootMargin: '0px 0px -8% 0px', threshold: [0, .12] })
     items.forEach((item) => observer.observe(item))
     return () => observer.disconnect()
   }, [])
 
-  return <div className="landing" ref={root}>
+  // Extension popup without a wallet: just the top part, not the whole homepage in a 600px window.
+  return <div className={popup && mode === 'none' ? 'landing landing--popup' : 'landing'} ref={root}>
     <header className={`landing-header${scrolled ? ' is-scrolled' : ''}`}>
       <div className="landing-container landing-header-inner">
         <a className="landing-brand" href={homeHref} aria-label={t('Still home')} onClick={(event) => { if (extension ? ['', '#about'].includes(location.hash) : ['/', '/about'].includes(location.pathname)) { event.preventDefault(); navTarget.current = null; smoothScrollTo(0) } }}><Brand /></a>
@@ -269,18 +271,6 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
 
       <MarketSection action={mode === 'none' ? t('Watch it in Still') : action} openWallet={openWallet} />
 
-      <section className="landing-section landing-container open-source" aria-labelledby="extension-title">
-        <div>
-          <h2 id="extension-title">{t('Still as an extension')}</h2>
-          <p>{t('Still also runs as an extension for Chrome, Brave, Edge and other Chromium browsers. All of its code ships inside the extension, so none of it loads from a website when you open it.')}</p>
-          <p>{t('Same wallet, same look. The download and install steps are on GitHub.')}</p>
-          <a className="landing-community" href={extensionRepo} target="_blank" rel="noreferrer">
-            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
-            vewler/Still-Wallet-Extension <ArrowRight size={18} />
-          </a>
-        </div>
-      </section>
-
       <section className="landing-section landing-container open-source" aria-labelledby="open-source-title">
         <div>
           <h2 id="open-source-title">{t('Read every line')}</h2>
@@ -301,6 +291,18 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
             </div>
           </li>)}
         </ol>
+      </section>
+
+      <section className="landing-about landing-container" aria-labelledby="extension-title">
+        <h2 id="extension-title">{t('Still as an extension')}</h2>
+        <div>
+          <p>{t('Still also runs as an extension for Chrome, Brave, Edge and other Chromium browsers. All of its code ships inside the extension, so none of it loads from a website when you open it.')}</p>
+          <p>{t('Same wallet, same look. The download and install steps are on GitHub.')}</p>
+          <a className="landing-community" href={extensionRepo} target="_blank" rel="noreferrer">
+            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+            vewler/Still-Wallet-Extension <ArrowRight size={18} />
+          </a>
+        </div>
       </section>
 
       <section id="about" className="landing-about landing-container" aria-labelledby="about-title" tabIndex={-1}>
@@ -428,13 +430,16 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
   }, [])
 
   const byId = new Map((coins ?? []).map((coin) => [coin.id, coin]))
-  const listFor = (which: 'top' | 'movers') => picks ? (which === 'top' ? picks.top : picks.movers).flatMap((id) => byId.get(id) ?? [])
+  // Movers in order of the 7d move the cards show, biggest first.
+  const listFor = (which: 'top' | 'movers') => picks ? which === 'top' ? picks.top.flatMap((id) => byId.get(id) ?? []) : picks.movers.flatMap((id) => byId.get(id) ?? []).sort((a, b) => Math.abs(b.change) - Math.abs(a.change))
     : (coins ?? []).filter((coin) => landingCoins.has(coin.id) && (which === 'top' || !stable.has(coin.id)))
       .sort((a, b) => which === 'top' ? a.rank - b.rank : Math.abs(b.change) - Math.abs(a.change))
   const list = listFor(tab)
   // Tab switch: cards stay put and each one crossfades to the new tab's coin.
   const switchTab = (next: 'top' | 'movers') => {
     if (next === tab) return
+    // Lines only crossfade from now on, they don't draw in from the left again (until the row leaves the screen).
+    stage.current?.classList.add('is-switched')
     // A shorter list clamps the scroll and pulls cards into view that showed another coin off screen.
     // Shift the keys by the same number of cards so each visible card fades from the coin that was really shown there.
     const row = stage.current?.querySelector<HTMLElement>('.market-row')
@@ -489,7 +494,7 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
   return <section className="landing-section landing-container market" aria-labelledby="market-title">
     <div className="section-head">
       <h2 id="market-title">{t('Watch the market')}</h2>
-      <p className="market-intro">{t('Every token Still supports, with live prices, 24h moves and charts from a day to a year, right next to your balances.')}</p>
+      <p className="market-intro">{t('Every token Still supports, with live prices, 7 day moves and charts from a day to a year, right next to your balances.')}</p>
     </div>
     <div className="market-bar">
       <div className="market-tabs" role="group" aria-label={t('Sort tokens')} style={{ '--i': tab === 'top' ? 0 : 1 } as CSSProperties}>
@@ -514,7 +519,7 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
           const changeText = `${up ? '+' : '−'}${Math.abs(coin.change).toFixed(2)}%`
           return <article key={index + keyShift} className="market-card hover-card" role="listitem">
             <header><CrossFade id={coin.id} ms={250}>{network ? <Coin chain={network.chain} /> : token ? <TokenIcon token={token} /> : null}</CrossFade><span><strong><CrossFade id={coin.name} ms={250}>{coin.name}</CrossFade></strong><small><CrossFade id={coin.symbol} ms={250}>{coin.symbol}</CrossFade></small></span></header>
-            <CrossFade id={coin.id} ms={250}><MorphLine points={coin.points} up={up} label={t('{name} price over 7 days', { name: coin.name })} /></CrossFade>
+            <CrossFade id={coin.id} ms={250}><MorphLine points={coin.points} up={up} least={.03} label={t('{name} price over 7 days', { name: coin.name })} /></CrossFade>
             <footer>
               <strong><CrossFade id={priceText} ms={250}>{priceText}</CrossFade></strong>
               <small className={up ? 'up' : 'down'}><CrossFade id={changeText} ms={250}>{changeText}</CrossFade> <span className="market-range">7D</span></small>

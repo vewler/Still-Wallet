@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
-import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Maximize2, Pencil, Plus, RectangleEllipsis, ScanFace, Settings, ShieldAlert, SlidersHorizontal, Trash2, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowLeft, ExternalLink, Info, KeyRound, ChartLine, ArrowRight, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, GripVertical, House, Layers3, LoaderCircle, LockKeyhole, Maximize2, Pencil, Plus, RectangleEllipsis, Settings, ShieldAlert, SlidersHorizontal, Trash2, Usb, WifiOff, X } from 'lucide-react'
 import { Brand } from './components/Icons'
 import { passwordRules } from './passwords'
 import { registerSW } from 'virtual:pwa-register'
@@ -9,7 +9,7 @@ import { failedUnlocks, forgetVault, maxUnlockAttempts, normalizeWalletName, sav
 import { EmojiPicker } from './components/EmojiPicker'
 import { Contacts } from './components/Contacts'
 import type { Session } from './vault'
-import { disablePasskey, enablePasskey, passkeyDevice, passkeyOn, unlockWithPasskey, type PasskeySetup } from './passkey'
+import { forgetOldFaceId } from './passkey'
 import { Overview } from './components/Overview'
 import { ActivityPage, NetworksPage, RpcDialog, SettingsPage, SlippageDialog } from './components/Pages'
 import { ChartsPage, prefetchCharts } from './components/Charts'
@@ -26,11 +26,14 @@ import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
 // Sheets are tiny, so bundle them up front. No loader flash on open.
 import { Access } from './components/Access'
 import { RecoveryPhrase } from './components/RecoveryPhrase'
-import { AssetDetails, Receive, Send, Swap } from './components/Transfer'
+import { ConnectHardware } from './components/Hardware'
+import { hardwareNames, type Hardware } from './hw/hardware'
+import { AssetDetails, Receive, Send, Swap, swapAssets } from './components/Transfer'
 import { DebugSheet } from './components/Debug'
 import { t, tError, useLanguage } from './i18n'
 import { setTor, subscribeTor, torOn } from './tor'
 import { extension, homeHref, openInTab, popup } from './extension'
+import { useSlide } from './slide'
 
 const navigation = [
   { id: 'overview', label: 'Home', icon: House },
@@ -83,7 +86,7 @@ type Modal =
   | { type: 'receive' | 'send' | 'asset'; network?: NetworkId; token?: string }
   | { type: 'rpc'; network: NetworkId }
   | { type: 'swap'; network?: NetworkId; token?: string }
-  | { type: 'manage' | 'credits' | 'protect' | 'remove' | 'offline' | 'wallets' | 'contacts' | 'passkey' | 'password' | 'phrase' | 'slippage' | 'import' | 'debug' | 'stale' }
+  | { type: 'manage' | 'credits' | 'protect' | 'remove' | 'offline' | 'wallets' | 'contacts' | 'password' | 'phrase' | 'slippage' | 'import' | 'debug' | 'stale' }
   | { type: 'leave'; to: 'about' | 'discord' }
   | { type: 'dapps'; link?: string }
 
@@ -192,18 +195,24 @@ export default function App() {
   // WalletConnect needs a WebSocket, which has no Tor path, so connected apps pause while Tor is on.
   const tor = useSyncExternalStore(subscribeTor, torOn)
   const dapps = useDapps(wallet.mode === 'wallet' && !wallet.preferences.offline && !tor, wallet.preferences.offline ? 'offline' : tor ? 'tor' : false)
-  // A pull-to-refresh only grays the Refresh button (the pull arrow spins). Cleared a bit after loading so the fade back matches.
+  // A pull-to-refresh only grays the Refresh button (the pull arrow spins). Cleared once the arrow has slowed to a stop, so both end together.
   const [pulled, setPulled] = useState(false)
   useEffect(() => {
     if (wallet.refreshing || !pulled) return
-    const timer = window.setTimeout(() => setPulled(false), 250)
+    const timer = window.setTimeout(() => setPulled(false), 3000)
     return () => window.clearTimeout(timer)
   }, [wallet.refreshing, pulled])
   const { preferences, mode, session } = wallet
+  // The extension popup opens the wallet: with none saved yet, straight into setting one up.
+  useEffect(() => {
+    if (popup && mode === 'none') setModal({ type: 'access' })
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const hasWallet = mode !== 'none'
-  const [passkey, setPasskey] = useState(passkeyOn)
-  useEffect(() => { setPasskey(passkeyOn()) }, [mode])
+  useEffect(() => { forgetOldFaceId() }, [])
   const displayedNetworks = activeNetworks(preferences.environment)
+  // A hardware wallet confirms on the device, which the review says while it waits.
+  const device = session?.hardware && hardwareNames[session.hardware.kind]
   // Crossed-out wifi in the header while requests are paused, tap to resume. Kept briefly after so it can fade out.
   const [pauseIcon, setPauseIcon] = useState(preferences.offline)
   useEffect(() => {
@@ -218,9 +227,45 @@ export default function App() {
     const timer = window.setTimeout(() => setAddressIcon(false), 200)
     return () => window.clearTimeout(timer)
   }, [preferences.hideAddresses])
+  // When one of those icons comes or goes, the others slide over instead of jumping.
+  const headerIcons = useRef<HTMLDivElement>(null)
+  useSlide(headerIcons, `${pauseIcon}|${addressIcon}|${mode}`)
   const landing = route === 'about' || route === 'landing'
   useEffect(() => applyMeta(route), [route, language])
   const page = route === 'home' ? 'overview' : route
+
+  // Wallet page switch: the old page fades out where it was while the new one rises in, so the screen is never empty for a moment.
+  // The old page is copied while it is still on screen (this render), the copy is shown above the new page and fades away.
+  const leftPage = useRef<{ page: string; ghost?: HTMLElement }>({ page })
+  if (leftPage.current.page !== page) {
+    const main = content.current
+    const old = main?.classList.contains('app-main') ? main.querySelector<HTMLElement>(':scope > :is(.home, .page)') : null
+    let ghost: HTMLElement | undefined
+    if (old) {
+      const rect = old.getBoundingClientRect()
+      ghost = old.cloneNode(true) as HTMLElement
+      ghost.classList.add('page-ghost')
+      ghost.setAttribute('aria-hidden', 'true')
+      ghost.inert = true
+      ghost.removeAttribute('id')
+      Object.assign(ghost.style, { top: `${rect.top}px`, left: `${rect.left}px`, width: `${rect.width}px` })
+    }
+    leftPage.current = { page, ghost }
+  }
+  useLayoutEffect(() => {
+    const ghost = leftPage.current.ghost
+    leftPage.current.ghost = undefined
+    const main = content.current
+    if (!ghost || !main?.classList.contains('app-main')) return
+    main.append(ghost)
+    const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, easing: 'ease-out', fill: 'forwards' })
+    animation.onfinish = () => ghost.remove()
+    return () => { animation.cancel(); ghost.remove() }
+  }, [page])
+
+  // Lock: the wallet fades out while the padlock closes, then the lock screen fades in.
+  const [locking, setLocking] = useState(false)
+  useEffect(() => { setLocking(false) }, [mode])
 
   useEffect(() => {
     const onRoute = () => {
@@ -312,7 +357,8 @@ export default function App() {
   // Preload the crypto chunk after first paint so Create/Unlock/Send/Receive/Charts never wait on it.
   useEffect(() => {
     const warm = () => {
-      void import('./vault')
+      // The key code for the saved wallet comes along: a tab that waits on the lock screen while Still is updated can still unlock.
+      void import('./vault').then((vault) => vault.prepareUnlock()).catch(() => undefined)
       void import('./rpc')
       void import('qrcode')
     }
@@ -339,6 +385,8 @@ export default function App() {
   function openTransfer(action: 'send' | 'receive' | 'swap', network?: NetworkId, token?: string) {
     if (mode !== 'wallet') setModal({ type: 'access', intent: action, network, token })
     else if (action !== 'receive' && preferences.offline) setModal({ type: 'offline' })
+    // A hardware wallet added for a single coin has nothing to swap it for.
+    else if (action === 'swap' && swapAssets().length < 2) notify('This wallet has one coin only, so there’s nothing to swap it for.')
     else setModal(action === 'swap' ? { type: 'swap', network, token } : { type: action, network, token })
   }
 
@@ -381,6 +429,11 @@ export default function App() {
   function lock() {
     wallet.lock()
   }
+  function lockAnimated() {
+    if (locking) return
+    setLocking(true)
+    window.setTimeout(lock, 220)
+  }
 
   function assetAmount(network: typeof networks[NetworkId]) {
     if (preferences.hide && mode !== 'locked') return '••••'
@@ -399,7 +452,7 @@ export default function App() {
 
   return <div className="shell">
     <a href="#main-content" className="skip-link" onClick={(event) => { event.preventDefault(); content.current?.focus() }}>{t('Skip to content')}</a>
-    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className="app">
+    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className={locking ? 'app app--leaving' : 'app'}>
       <aside className="sidebar">
         <a href="#overview" className="sidebar-brand" aria-label={t('Still home')}><Brand /></a>
         <nav className="side-nav" aria-label={t('Wallet sections')}>
@@ -416,29 +469,27 @@ export default function App() {
           <span className="avatar">{mode === 'wallet' && wallet.emoji ? <span className="avatar-emoji" aria-hidden="true">{wallet.emoji}</span> : <img src="/icons/brand.svg" alt="" width="20" height="20" />}</span>
           <span className="account-text"><strong>{mode === 'none' ? t('No wallet') : wallet.name || t('Wallet')}{mode === 'wallet' && <ChevronDown size={14} className="account-edit" />}</strong>{mode === 'none' && <small>{t('Set up to start')}</small>}</span>
         </button>
-        <div className="header-icons">
-          {popup && <button className="round-button small" onClick={openInTab} aria-label={t('Open in a tab')}><Maximize2 size={16} /></button>}
-          {pauseIcon && <button className={preferences.offline ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ offline: false })} aria-label={t('Network requests paused. Tap to turn them back on')} disabled={!preferences.offline}><WifiOff size={16} /></button>}
-          {addressIcon && <button className={preferences.hideAddresses ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ hideAddresses: false })} aria-label={t('Addresses hidden. Tap to show them')} disabled={!preferences.hideAddresses}><RectangleEllipsis size={16} /></button>}
-          <button className="round-button small" onClick={() => wallet.update({ hide: !preferences.hide })} aria-label={preferences.hide ? t('Show balances') : t('Hide balances')}><span key={String(preferences.hide)} className="icon-swap">{preferences.hide ? <EyeOff size={16} /> : <Eye size={16} />}</span></button>
+        <div className="header-icons" ref={headerIcons}>
+          {popup && <button className="round-button small" onClick={openInTab} aria-label={t('Open in a tab')}><Maximize2 size={20} /></button>}
+          {pauseIcon && <button className={preferences.offline ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ offline: false })} aria-label={t('Network requests paused. Tap to turn them back on')} disabled={!preferences.offline}><WifiOff size={20} /></button>}
+          {addressIcon && <button className={preferences.hideAddresses ? 'round-button small pause-button' : 'round-button small pause-button leaving'} onClick={() => wallet.update({ hideAddresses: false })} aria-label={t('Addresses hidden. Tap to show them')} disabled={!preferences.hideAddresses}><RectangleEllipsis size={20} /></button>}
+          <button className="round-button small" onClick={() => wallet.update({ hide: !preferences.hide })} aria-label={preferences.hide ? t('Show balances') : t('Hide balances')}><span key={String(preferences.hide)} className="icon-swap">{preferences.hide ? <EyeOff size={21} /> : <Eye size={21} />}</span></button>
           {mode === 'wallet' ? <button className="round-button small lock-button" onClick={(event) => {
             // Let the padlock close first.
             event.currentTarget.classList.add('locking')
-            window.setTimeout(lock, 220)
-          }} aria-label={t('Lock wallet')}><LockKeyhole size={16} /></button>
+            lockAnimated()
+          }} aria-label={t('Lock wallet')}><LockKeyhole size={20} /></button>
             : <button className="button primary pill" onClick={() => setModal({ type: 'access' })}>{t('Set up')}</button>}
         </div>
       </header>
 
       <main ref={content} id="main-content" className="app-main" tabIndex={-1}>
-        <PullRefresh enabled={(page === 'overview' || page === 'activity') && mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => { setPulled(true); void wallet.refresh(page === 'activity' ? 'activity' : 'balances') }} />
+        <PullRefresh enabled={(page === 'overview' || page === 'activity') && mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => { setPulled(true); void wallet.refresh(page === 'activity' ? 'activity' : 'balances') }} settled={() => setPulled(false)} />
         {page === 'overview' && <Overview key={session?.id} mode={mode} preferences={preferences} balances={wallet.balances} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('balances')} prices={wallet.prices} changes={wallet.changes} swap={() => openTransfer('swap')} openTransfer={(action, network) => openTransfer(action, network?.id)} openAsset={(network) => setModal({ type: 'asset', network: network.id })} tokenBalances={wallet.tokenBalances} openToken={(token) => setModal({ type: 'asset', network: token.network, token: token.id })} layout={wallet.layout} manage={() => setModal({ type: 'manage' })} />}
-        {page === 'activity' && <ActivityPage mode={mode} items={wallet.items} hidden={preferences.hide} canRefresh={mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => void wallet.refresh('activity')} />}
+        {page === 'activity' && <ActivityPage mode={mode} items={wallet.items} hidden={preferences.hide} canRefresh={mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('activity')} />}
         {page === 'networks' && <NetworksPage preferences={preferences} layout={wallet.layout} edit={(network) => setModal({ type: 'rpc', network: network.id })} />}
         {page === 'charts' && <ChartsPage preferences={preferences} />}
-        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lock} protect={() => preferences.protect ? wallet.update({ protect: false }) : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) wallet.reconnect(); else notify('This browser could not save your preferences.') }}
-          passkey={mode === 'wallet' && passkeyDevice() ? passkey : undefined}
-          togglePasskey={() => { if (passkey) { disablePasskey(); setPasskey(false) } else setModal({ type: 'passkey' }) }}
+        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lockAnimated} protect={() => preferences.protect ? wallet.update({ protect: false }) : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) wallet.reconnect(); else notify('This browser could not save your preferences.') }}
           languageFailed={() => notify('Couldn’t load that language. Check your connection and try again.')}
           changePassword={() => setModal({ type: 'password' })} debug={wallet.debug} openDebug={() => setModal({ type: 'debug' })} />}
       </main>
@@ -463,9 +514,9 @@ export default function App() {
     const transferNetwork = selected && displayedNetworks.some((network) => network.id === selected.id) ? selected : undefined
     return <>
         {modal.type === 'access' && <Access locked={mode === 'locked'} protect={preferences.protect} intent={modal.intent} onSession={start} close={close} erased={(message) => { wallet.removed(); closeSheet(); notify(message) }} />}
-        {modal.type === 'receive' && session && <Receive addresses={session.addresses} hideAddresses={preferences.hideAddresses} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
-        {modal.type === 'swap' && session && <Swap customSlippage={preferences.slippage} from={modal.network ? { network: modal.network, asset: modal.token ?? modal.network } : undefined} close={close} quote={wallet.prepareAnySwap} submit={wallet.submit} finished={() => { closeSheet(); go('activity') }} />}
-        {modal.type === 'send' && session && <Send contacts={wallet.contacts} editContact={wallet.editContact} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} quote={wallet.prepare} submit={wallet.submit} finished={() => { closeSheet(); go('activity') }} />}
+        {modal.type === 'receive' && session && <Receive addresses={session.addresses} hideAddresses={preferences.hideAddresses} hardware={session.hardware} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
+        {modal.type === 'swap' && session && <Swap customSlippage={preferences.slippage} from={modal.network ? { network: modal.network, asset: modal.token ?? modal.network } : undefined} close={close} quote={wallet.prepareAnySwap} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
+        {modal.type === 'send' && session && <Send contacts={wallet.contacts} editContact={wallet.editContact} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} quote={wallet.prepare} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
         {modal.type === 'asset' && selected && <AssetDetails network={selected} token={modal.token ? tokenById(modal.token) : undefined} amount={modal.token ? tokenAmount(modal.token) : assetAmount(selected)} noWallet={mode !== 'wallet'} close={close} send={(id) => openTransfer('send', id, modal.token)} receive={(id) => openTransfer('receive', id, modal.token)} swap={() => openTransfer('swap', selected.id, modal.token && tokenById(modal.token)?.user ? undefined : modal.token)} />}
         {modal.type === 'rpc' && selected && <RpcDialog network={selected} current={preferences.rpc[selected.id]} offline={preferences.offline} close={close} save={(value) => {
           const rpc = { ...preferences.rpc }
@@ -512,7 +563,6 @@ export default function App() {
             <div className="two-actions"><button className="button primary" onClick={closeSheet} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => { if (wallet.update({ protect: true })) closeSheet() }}>{t('Turn on')}</button></div>
           </div>
         </Dialog>}
-        {modal.type === 'passkey' && session && <PasskeyDialog session={session} name={wallet.name} close={close} done={() => { setPasskey(true); closeSheet() }} />}
         {modal.type === 'offline' && <Dialog title={t('Network requests paused')} close={close}>
           <p className="dialog-intro">{t('Sending and swapping require a connection to your selected RPC.')}</p>
           <a className="button primary wide" href="#settings" onClick={close}>{t('Open privacy settings')} <ArrowRight size={17} /></a>
@@ -521,7 +571,7 @@ export default function App() {
           <p className="dialog-intro">{t('This tab is still on the old version, so some parts can’t load. Reload to keep going, then unlock again.')}</p>
           <button className="button primary wide" onClick={() => location.reload()} autoFocus>{t('Reload')}</button>
         </Dialog>}
-        {modal.type === 'wallets' && session && <WalletSwitcher wallets={wallet.wallets} active={wallet.activeWallet ?? session.id} warm={wallet.warmWallets} close={close} select={(account) => { void wallet.switchWallet(account) }} add={() => { void wallet.addWallet() }} addPhrase={wallet.addPhraseWallet} rename={wallet.rename} setEmoji={wallet.setEmoji} reorder={wallet.orderWallets} remove={wallet.deleteWallet} />}
+        {modal.type === 'wallets' && session && <WalletSwitcher wallets={wallet.wallets} active={wallet.activeWallet ?? session.id} warm={wallet.warmWallets} close={close} select={(account) => { void wallet.switchWallet(account) }} add={() => { void wallet.addWallet() }} addPhrase={wallet.addPhraseWallet} addHardware={wallet.addHardwareWallet} hideAddresses={preferences.hideAddresses} rename={wallet.rename} setEmoji={wallet.setEmoji} reorder={wallet.orderWallets} remove={wallet.deleteWallet} />}
         {modal.type === 'phrase' && session && <RecoveryPhrase session={session} close={close} />}
         {modal.type === 'contacts' && session && <Contacts contacts={wallet.contacts} edit={wallet.editContact} networks={displayedNetworks} close={close} />}
         {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} tor={tor} address={session.addresses.ethereum} initialLink={modal.link} />}
@@ -542,41 +592,10 @@ function SettingsNotice({ notice, answer }: { notice: { kind: 'custom' | 'reset'
         <p className="dialog-intro dialog-intro--center">{t('This wallet uses a custom node for: {networks}. A custom node sees your addresses and can show wrong balances. Remove them if you didn’t set them.', { networks: names })}</p>
         <div className="two-actions"><button className="button primary" onClick={() => closeAnimated(() => answer(true))} autoFocus>{t('Remove')}</button><button className="button secondary" onClick={() => closeAnimated(() => answer(false))}>{t('Keep')}</button></div>
       </> : <>
-        <p className="dialog-intro dialog-intro--center">{t('Still’s saved copy of your settings was removed from outside the app, so they could have been changed. Custom nodes were removed, custom slippage is off and network requests are paused. Check Settings, then turn network requests back on.')}</p>
+        <p className="dialog-intro dialog-intro--center">{t('Still’s saved copy of your settings was removed from outside the app, so they could have been changed. Custom nodes were removed, custom slippage, account protection and hiding are off, and network requests are paused. Check Settings, turn Tor back on if you use it, then turn network requests back on.')}</p>
         {names && <p className="dialog-intro dialog-intro--center">{t('Removed custom nodes: {networks}', { networks: names })}</p>}
         <button className="button primary wide" onClick={() => closeAnimated(() => answer(false))} autoFocus>{t('Continue')}</button>
       </>}
-    </div>
-  </Dialog>
-}
-
-function PasskeyDialog({ session, name, close, done }: { session: Session; name: string; close: () => void; done: () => void }) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [tries, setTries] = useState(0)
-  const [pending, setPending] = useState<Extract<PasskeySetup, { done: false }>>()
-
-  // Runs straight from the tap: phones only show Face ID for a fresh tap.
-  async function run() {
-    setBusy(true)
-    try {
-      if (pending) { await pending.confirm(); done(); return }
-      const result = await enablePasskey(session, name)
-      if (result.done) done()
-      else { setError(''); setPending(result) }
-    } catch (problem) {
-      const message = problem instanceof Error ? problem.message : 'Face ID unlock could not be turned on.'
-      if (message !== 'Cancelled') { setError(message); setTries((value) => value + 1) }
-    } finally { setBusy(false) }
-  }
-
-  return <Dialog title={pending ? t('One more step') : t('Turn on Face ID unlock?')} close={close} busy={busy}>
-    <div className="form"><span className="empty-icon"><ScanFace size={25} /></span>
-      <p className="dialog-intro dialog-intro--center">{pending ? t('Confirm with Face ID once more to finish.') : t('Still saves a passkey on this phone. Face ID opens the wallet, your password keeps working too.')}</p>
-      <ErrorSlot error={error} attempt={tries} />
-      {pending
-        ? <button className="button primary wide" onClick={() => void run()} disabled={busy}><ScanFace size={17} />{t('Confirm with Face ID')}</button>
-        : <div className="two-actions"><button className="button primary" onClick={() => closeAnimated(close)} disabled={busy} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => void run()} disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Waiting…') : t('Turn on')}</span></button></div>}
     </div>
   </Dialog>
 }
@@ -689,6 +708,8 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [unlocked, setUnlocked] = useState(false)
+  // Last 200ms before the wallet opens: the lock screen fades out instead of cutting to the wallet.
+  const [leaving, setLeaving] = useState(false)
   const [forgot, setForgot] = useState<false | 'menu' | 'phrase' | 'password'>(false)
   // Forgot password steps slide like sheet steps. Logo stays put.
   // Lock form <-> forgot menu: blue button stays and only its label fades, the rest comes in from above and below.
@@ -702,6 +723,32 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     const timer = window.setTimeout(() => setSwapIn(false), 420)
     return () => window.clearTimeout(timer)
   }, [swapIn])
+  // Step change (password, forgot menu, recovery phrase, new password): the old card fades out where it was while the new one comes in, never a blank frame.
+  const shownStep = useRef<{ step: string; ghost?: HTMLElement }>({ step: String(forgot) })
+  if (shownStep.current.step !== String(forgot)) {
+    const main = mainRef.current
+    const old = main?.querySelector<HTMLElement>(':scope > .lock-card')
+    let ghost: HTMLElement | undefined
+    if (main && old) {
+      const box = main.getBoundingClientRect(), rect = old.getBoundingClientRect()
+      ghost = old.cloneNode(true) as HTMLElement
+      ghost.classList.add('lock-card--ghost')
+      ghost.setAttribute('aria-hidden', 'true')
+      ghost.inert = true
+      Object.assign(ghost.style, { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
+    }
+    shownStep.current = { step: String(forgot), ghost }
+  }
+  useLayoutEffect(() => {
+    const ghost = shownStep.current.ghost
+    shownStep.current.ghost = undefined
+    const main = mainRef.current
+    if (!ghost || !main) return
+    main.append(ghost)
+    const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 190, easing: 'ease-out', fill: 'forwards' })
+    animation.onfinish = () => ghost.remove()
+    return () => { animation.cancel(); ghost.remove() }
+  }, [forgot])
   const [phrase, setPhrase] = useState('')
   const [next, setNext] = useState('')
   const [confirmation, setConfirmation] = useState('')
@@ -716,15 +763,8 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     setForgot(step)
   }
   const [tries, setTries] = useState(0)
-  const [failures, setFailures] = useState(failedUnlocks)
-  const [passkey] = useState(passkeyOn)
-  // Face ID right away, like a banking app. Phones that want a tap first just ignore it.
-  const asked = useRef(false)
-  useEffect(() => {
-    if (!passkey || asked.current) return
-    asked.current = true
-    void faceId(true)
-  }, [passkey])
+  // A saved count past the limit (only something outside the app writes that) still reads as the last try.
+  const [failures, setFailures] = useState(() => Math.min(failedUnlocks(), maxUnlockAttempts - 1))
   // Wrong password error fades after a few seconds.
   useEffect(() => {
     if (!error || busy) return
@@ -782,7 +822,7 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     }
   }
 
-  if (forgot) return <main ref={mainRef} id="main-content" className="lock-screen" tabIndex={-1}>
+  if (forgot) return <main ref={mainRef} id="main-content" className={leaving ? 'lock-screen lock-screen--leaving' : 'lock-screen'} tabIndex={-1}>
     <div className="lock-top"><Brand name="Still Wallet" stacked /></div>
     {forgot === 'menu' && <div key="menu" className={goingBack ? 'lock-card form lock-card--swap lock-card--back' : swapIn ? 'lock-card form lock-card--quiet lock-card--in' : 'lock-card form lock-card--quiet'}>
       <h1>{t('Forgot your password?')}</h1>
@@ -826,28 +866,18 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     try { await preload(session) } catch { /* The wallet retries on its own. */ }
     // Then open the padlock, then the wallet.
     setUnlocked(true)
+    const fade = window.setTimeout(() => { if (savedVaultId() === session.vault) setLeaving(true) }, 450)
     // Another tab may have deleted or replaced the wallet in the meantime.
     window.setTimeout(() => {
       if (savedVaultId() === session.vault) { onSession(session); return }
       // Replaced by another wallet meanwhile: back to a lock screen that works.
+      window.clearTimeout(fade)
+      setLeaving(false)
       setUnlocked(false)
       setBusy(false)
       setPassword('')
       setError('The saved wallet changed. Try again.')
     }, 650)
-  }
-
-  async function faceId(quiet = false) {
-    if (busy) return
-    fadeLabel.current = false
-    setBusy(true)
-    try {
-      await finish(await unlockWithPasskey())
-    } catch (problem) {
-      // Cancel and the silent first try stay quiet. Never counts as a wrong password.
-      if (!quiet && problem instanceof Error && problem.message !== 'Cancelled') { setError(problem.message); setTries((value) => value + 1) }
-      setBusy(false)
-    }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -867,12 +897,12 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
       if (!protect || !(problem instanceof Error && problem.message === 'Incorrect password')) return
       const count = failedUnlocks() + 1
       try { saveFailedUnlocks(count) } catch { /* Still enforce within this session. */ }
-      setFailures(count)
+      setFailures(Math.min(count, maxUnlockAttempts - 1))
       if (count >= maxUnlockAttempts) await reset('Too many wrong passwords. Wallet erased')
     }
   }
 
-  return <main ref={mainRef} id="main-content" className="lock-screen" tabIndex={-1}>
+  return <main ref={mainRef} id="main-content" className={leaving ? 'lock-screen lock-screen--leaving' : 'lock-screen'} tabIndex={-1}>
     <div className="lock-top"><Brand name="Still Wallet" stacked /></div>
     <form autoComplete="off" className={cameBack.current ? swapIn ? 'lock-card form lock-card--quiet lock-card--in' : 'lock-card form lock-card--quiet' : 'lock-card form'} onSubmit={submit}>
       <h1>{t('Enter your password')}</h1>
@@ -884,7 +914,6 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
       <button type="submit" className="button primary wide" disabled={busy || !password}>
         <span key={unlocked ? 'open' : String(busy)} className={fadeLabel.current ? 'label-swap label-fade' : 'label-swap'}>{unlocked ? <LockKeyhole size={17} className="unlocking" /> : busy ? <LoaderCircle size={17} className="spin" /> : <LockKeyhole size={17} />}{unlocked ? t('Unlocked') : busy ? t('Unlocking…') : t('Unlock')}</span>
       </button>
-      {passkey && <button type="button" className="button secondary wide" disabled={busy} onClick={() => void faceId()}><ScanFace size={17} />{t('Use Face ID')}</button>}
       <button type="button" className="button text-button wide" onClick={() => { setError(''); setGoingBack(false); setSwapIn(true); setForgot('menu') }}>{t('Forgot password?')}</button>
     </form>
   </main>
@@ -892,8 +921,9 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
 
 type WalletEntry = { id: string; account: number; name: string; emoji: string }
 
-function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, rename, setEmoji, reorder, remove }: {
+function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, addHardware, hideAddresses, rename, setEmoji, reorder, remove }: {
   wallets: WalletEntry[]; active: string; warm: () => Promise<void>; close: () => void; select: (account: number) => void; add: () => void; addPhrase: (phrase: string) => Promise<void>
+  addHardware: (hardware: Hardware) => Promise<void>; hideAddresses: boolean
   rename: (value: string, id: string) => boolean; setEmoji: (id: string, emoji: string) => void
   reorder: (order: number[]) => void; remove: (account: number) => Promise<boolean>
 }) {
@@ -904,6 +934,7 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
   const [busy, setBusy] = useState(false)
   const [back, setBack] = useState(false)
   const [importing, setImporting] = useState(false)
+  const [connecting, setConnecting] = useState(false)
   const [phrase, setPhrase] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -935,9 +966,13 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
     </Dialog>
   }
 
+  if (connecting) return <ConnectHardware add={addHardware} hideAddresses={hideAddresses} close={close} leave={() => { setBack(true); setConnecting(false) }} />
+
   if (removing) {
     // Wallets added with their own phrase lose that phrase on this device too, so they need the password.
-    const ownPhrase = removing.account >= 100
+    const ownPhrase = removing.account >= 100 && removing.account < 200
+    // A hardware wallet's keys were never here, only its addresses.
+    const hardware = removing.account >= 200
     const cancel = () => { setPassword(''); setError(''); setBack(true); setRemoving(undefined) }
     const confirm = async () => {
       setBusy(true)
@@ -962,6 +997,7 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
       <form className="form" autoComplete="off" onSubmit={(event) => { event.preventDefault(); void confirm() }}><span className="empty-icon"><Trash2 size={24} /></span>
         <p className="dialog-intro dialog-intro--center">{ownPhrase
           ? t('This removes {name} and its own recovery phrase from this device. Make sure that phrase is written down, or its coins are lost.', { name: removing.name })
+          : hardware ? t('This removes {name} from Still Wallet on this device. Its coins stay on your hardware wallet.', { name: removing.name })
           : t('This removes {name} from Still Wallet on this device. Its coins stay safe on your recovery phrase.', { name: removing.name })}</p>
         {ownPhrase && <label className={error ? 'field field--wrong' : 'field'}>{t('Wallet pass⁠word')}<PasswordInput value={password} onChange={(event) => { setPassword(event.target.value); setError('') }} required maxLength={256} /></label>}
         {ownPhrase && <ErrorSlot error={error} attempt={tries} />}
@@ -997,14 +1033,14 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
         <button type="button" className="round-button" aria-label={t('Edit {name}', { name: item.name })} onClick={() => { setValue(item.name); setEditing(item.id) }}><Pencil size={16} /></button>
       </li>)}
     </ul>
-    <AddWalletMenu create={add} importPhrase={() => { setBack(false); setError(''); setImporting(true) }} />
+    <AddWalletMenu create={add} importPhrase={() => { setBack(false); setError(''); setImporting(true) }} connect={() => { setBack(false); setConnecting(true) }} />
   </Dialog>
 }
 
 const walletSteps = ['list', 'manage']
 
-/** "Add wallet" opens its two choices right above it, inside the sheet: another wallet on the same phrase, or one with its own phrase. */
-function AddWalletMenu({ create, importPhrase }: { create: () => void; importPhrase: () => void }) {
+/** "Add wallet" opens its choices right above it, inside the sheet: another wallet on the same phrase, one with its own phrase, or a hardware wallet. */
+function AddWalletMenu({ create, importPhrase, connect }: { create: () => void; importPhrase: () => void; connect: () => void }) {
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const choices = useRef<HTMLDivElement>(null)
@@ -1027,6 +1063,7 @@ function AddWalletMenu({ create, importPhrase }: { create: () => void; importPhr
   const items = [
     { label: t('Create new wallet'), icon: <Plus size={20} className="choice-mark" />, run: create },
     { label: t('Add seed phrase'), icon: <KeyRound size={20} className="choice-mark" />, run: importPhrase },
+    { label: t('Connect hardware wallet'), icon: <Usb size={20} className="choice-mark" />, run: connect },
   ]
   const choose = (run: () => void) => { setOpen(false); run() }
 

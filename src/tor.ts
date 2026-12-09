@@ -1,4 +1,5 @@
 import type { TorEngine } from './torEngine'
+import { torState } from './torState'
 
 /**
  * Tor mode (Settings > Privacy). Off by default.
@@ -119,6 +120,7 @@ const GuardedWebSocket = NativeWebSocket && class extends NativeWebSocket {
 /** Called once at startup, before anything else can make a request. */
 export function installTor() {
   try { enabled = localStorage.getItem(TOR_KEY) === '1' } catch { enabled = false }
+  torState.on = enabled
   globalThis.fetch = routedFetch
   if (GuardedWebSocket) globalThis.WebSocket = GuardedWebSocket
   if (enabled) applyTor()
@@ -145,6 +147,7 @@ export function setTor(on: boolean) {
   try { if (on) localStorage.setItem(TOR_KEY, '1'); else localStorage.removeItem(TOR_KEY) } catch { return false }
   if (on === enabled) return true
   enabled = on
+  torState.on = on
   applyTor()
   return true
 }

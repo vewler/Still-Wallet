@@ -110,9 +110,10 @@ export async function approve(prompt: Prompt & { kind: 'proposal' }, addresses: 
   const [kit, { buildApprovedNamespaces }] = await Promise.all([walletKit(), import('@walletconnect/utils')])
   const evmChains = [...evmNetworks.keys()].map((id) => `eip155:${id}`)
   const requested = { ...prompt.event.params.optionalNamespaces, ...prompt.event.params.requiredNamespaces }
+  // A hardware wallet may have been added without an Ethereum or a Solana address: it only offers what it has.
   const supportedNamespaces = {
-    eip155: { chains: evmChains, methods: evmMethods, events: ['chainChanged', 'accountsChanged'], accounts: evmChains.map((chain) => `${chain}:${addresses.ethereum}`) },
-    ...('solana' in requested ? { solana: { chains: [solanaChain], methods: solanaMethods, events: [], accounts: [`${solanaChain}:${addresses.solana}`] } } : {}),
+    ...(addresses.ethereum ? { eip155: { chains: evmChains, methods: evmMethods, events: ['chainChanged', 'accountsChanged'], accounts: evmChains.map((chain) => `${chain}:${addresses.ethereum}`) } } : {}),
+    ...('solana' in requested && addresses.solana ? { solana: { chains: [solanaChain], methods: solanaMethods, events: [], accounts: [`${solanaChain}:${addresses.solana}`] } } : {}),
   }
   let namespaces
   try {

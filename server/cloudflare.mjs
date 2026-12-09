@@ -1,7 +1,8 @@
 import { createServer } from 'node:http'
 import { httpServerHandler } from 'cloudflare:node'
 import { env as bindings } from 'cloudflare:workers'
-import { clientKey, createGateway } from './gateway.ts'
+import { createHmac, randomBytes } from 'node:crypto'
+import { clientId, createGateway } from './gateway.ts'
 import { isMoneroPath, moneroProxy, moneroUpstream } from './monero.ts'
 import { networks } from '../src/networks.ts'
 
@@ -27,9 +28,27 @@ function coingeckoTtl(url) {
   return 120
 }
 
+// Rate limits need to tell clients apart, nothing more. They count by a scramble of the IP address (see clientId), keyed
+// with the worker's secrets and the UTC date: every instance gets the same ID for the same address on the same day, the ID
+// changes at midnight, and without the secrets it can't be matched to an address. The address is not kept or passed on.
+const limitSecrets = ['STILL_LIMIT_KEY', 'STILL_RPC_SOLANA', 'STILL_COINGECKO_DEMO_KEY', 'STILL_COINGECKO_PRO_KEY', 'STILL_ONECLICK_JWT', 'STILL_TONCENTER_KEY', 'STILL_BLOCKCHAIR_KEY']
+let limitBase
+let limitDay = ''
+let limitKey
+function scrambled(ip) {
+  // No secrets set (a test deploy): a random key, made on the first request, that only this instance knows.
+  limitBase ??= limitSecrets.some((name) => process.env[name]) ? limitSecrets.map((name) => process.env[name] ?? '').join('\n') : randomBytes(32)
+  const day = new Date().toISOString().slice(0, 10)
+  if (day !== limitDay) { limitKey = createHmac('sha256', limitBase).update('still/limit/1 ' + day).digest(); limitDay = day }
+  return clientId(ip ?? 'unknown', limitKey)
+}
+// Headers that carry where the request came from. The gateway never reads them, so it doesn't get them.
+const originHeaders = ['cf-connecting-ip', 'cf-connecting-ipv6', 'cf-pseudo-ipv4', 'true-client-ip', 'x-real-ip', 'cf-ipcountry', 'cf-ipcity', 'cf-iplatitude', 'cf-iplongitude', 'cf-region', 'cf-region-code', 'cf-postal-code', 'cf-timezone', 'cf-metro-code', 'cf-ipcontinent']
+
 const node = httpServerHandler(createServer((request, response) => {
-  // Use Cloudflare's client IP, not X-Forwarded-For.
-  request.headers['x-forwarded-for'] = request.headers['cf-connecting-ip']
+  // Cloudflare's client IP (not X-Forwarded-For, which the sender can write), as the scrambled ID only.
+  request.headers['x-forwarded-for'] = scrambled(request.headers['cf-connecting-ip'])
+  for (const name of originHeaders) delete request.headers[name]
   void gateway(request, response, () => response.writeHead(404).end())
 }))
 
@@ -65,7 +84,7 @@ function overFallback(name, client) {
 }
 async function overLimit(request, env, url) {
   // IPv6 counted per /64, one user's block.
-  const client = clientKey(request.headers.get('cf-connecting-ip') ?? 'unknown')
+  const client = scrambled(request.headers.get('cf-connecting-ip'))
   const name = isMoneroPath(url.pathname) ? 'MONERO_LIMIT' : url.pathname === '/api/market/token-prices' ? 'PRICE_LIMIT' : 'API_LIMIT'
   const limiter = env[name]
   if (!limiter) return overFallback(name, client)
@@ -81,6 +100,15 @@ const hsts = 'max-age=63072000; includeSubDomains; preload'
 const gone = () => new Response('Not found', {
   status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Strict-Transport-Security': hsts },
 })
+
+// Paths that can only be a file of the build, never a page: the assets folder however it is spelled (no slash, capitals, doubled
+// slashes, an encoded slash), and scripts, styles, WASM and source maps anywhere. No page of the app has a name like that.
+export function isBuildFile(pathname) {
+  let path = pathname
+  try { path = decodeURIComponent(pathname) } catch { /* Odd escapes are matched as written. */ }
+  path = path.toLowerCase().replace(/[\\/]+/g, '/')
+  return path === '/assets' || path.startsWith('/assets/') || /\.(?:m?js|css|wasm|map)$/.test(path)
+}
 
 // Monero replies go straight through as streams, the node adapter would copy every block batch.
 async function answer(request, env, context, url) {
@@ -104,7 +132,7 @@ export default {
     if (!workerPath.test(url.pathname)) {
       const file = await env.ASSETS.fetch(request)
       // A build file that is gone (a tab from before a deploy asks for it) must not get the single page fallback: that is the home page with a script's URL.
-      if (url.pathname.startsWith('/assets/') && (file.headers.get('content-type') ?? '').includes('text/html')) return gone()
+      if (isBuildFile(url.pathname) && (file.headers.get('content-type') ?? '').includes('text/html')) return gone()
       return file
     }
     const reply = await answer(request, env, context, url)

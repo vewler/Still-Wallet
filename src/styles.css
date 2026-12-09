@@ -269,6 +269,10 @@ svg { flex-shrink: 0; }
 .row .row-value + .row-chevron { margin-left: -6px; }
 .row-text small { color: var(--muted); font-size: 13px; }
 .row-chevron { color: var(--quiet); }
+.hardware-read { display: inline-flex; align-items: center; gap: 6px; }
+.hardware-pairing { --slot-gap: 0px; }
+.hardware-pairing > div > div { padding-top: 14px; }
+.hardware-pairing strong { display: block; margin-top: 8px; color: var(--text); font-size: 17px; letter-spacing: .08em; white-space: pre-line; }
 .version { margin-top: 18px; color: var(--quiet); font-size: 12px; text-align: center; }
 
 .segmented { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: var(--r); background: var(--card); }
@@ -443,7 +447,7 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .lock-card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 /* Same height as the password field, so "Use recovery phrase" sits where "Unlock" does */
 .lock-intro { min-height: 50px; display: grid; align-content: center; }
-.lock-card .field, .lock-card .notice, .lock-card .button { width: 100%; }
+.lock-card .field, .lock-card .notice, .lock-card .button, .lock-card .two-actions { width: 100%; }
 .password-rules { display: grid; gap: 6px; margin: -4px 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--danger); }
 .password-rules li { display: flex; align-items: center; gap: 7px; }
 .password-rules li.met { color: var(--green); }
@@ -832,19 +836,18 @@ button.text-link { padding: 0; }
 .picker-float { z-index: 1000; overscroll-behavior: contain; }
 .picker-list { overscroll-behavior: contain; }
 .picker-float .picker-list { margin: 0; box-shadow: 0 16px 40px #000a; }
-/* Add wallet: the two choices open inside the sheet, right above the button, and fold back into it. */
+/* Add wallet: the choices open inside the sheet, right above the button, and fold back into it. */
 .add-wallet-choices { display: grid; gap: 8px; }
 .add-wallet-choices .choice { padding: 12px 14px; }
 .add-wallet-slot .choice { transform-origin: bottom center; transition: transform .3s var(--ease-out), opacity .3s var(--ease-out), background .15s; }
-.add-wallet-slot .choice:nth-child(1) { transition-delay: 30ms; }
+.add-wallet-slot .choice:nth-last-child(2) { transition-delay: 20ms; }
+.add-wallet-slot .choice:nth-last-child(3) { transition-delay: 40ms; }
 .add-wallet-slot:not(.open) .choice { opacity: 0; transform: translateY(14px) scale(.96); transition-delay: 0s; }
 .add-wallet-slot.open .choice:active { transform: scale(.98); transition-delay: 0s; }
 .picker-float.picker--compact .picker-list li { min-height: 40px; }
 :root[data-layout='phone'] .picker-float.picker--compact .picker-list li { min-height: 44px; }
 .refresh-icon { display: inline-grid; place-items: center; }
-.refresh-icon.spinning { animation: spin .85s linear infinite; }
-/* Last turn eases from spin speed to 0deg */
-.refresh-icon.spin-out { animation: spin 1s cubic-bezier(.5, .6, .5, 1) 1; }
+/* Spin and the slow last turn run in Spinner.tsx (Web Animations), so the end picks up the exact angle */
 /* Tile taps: QR pulses, Send arrow shoots up and drops back, Swap arrows shoot right and come back from the left */
 .action svg.tap.lucide-qr-code { animation: tap-scan .6s var(--ease-out); }
 .action svg.tap.lucide-arrow-up { animation: tap-send .62s var(--ease-out); }
@@ -877,8 +880,9 @@ svg.tap.lucide-sliders-horizontal path:nth-child(6) { --s: 2.2; --d: 100ms; }
 /* Soft fade just outside the icon edge */
 .action span { padding: 10px; margin: -10px; overflow: hidden; -webkit-mask-image: radial-gradient(closest-side, #000 72%, transparent); mask-image: radial-gradient(closest-side, #000 72%, transparent); }
 /* Pull to refresh: gap follows the finger then eases shut, native pull UI off */
-/* No page bounce, header and tab bar never move. Our pull handles refresh */
-html, body { overscroll-behavior-y: none; }
+/* A fling eases out at the ends with the normal bounce (like the dropdown lists), no dead stop. Header and tab bar are fixed so they
+   stay put. contain (not auto) keeps the browser's own pull to refresh off, our pull handles refresh. */
+html, body { overscroll-behavior-y: contain; }
 .pull-refresh { display: grid; place-items: center; overflow: hidden; color: var(--muted); transition: height .45s cubic-bezier(.22, 1, .36, 1); }
 .pull-refresh > span { display: inline-grid; transition: opacity .25s, transform .45s cubic-bezier(.22, 1, .36, 1); }
 .pull-refresh.dragging, .pull-refresh.dragging > span { transition: none; }
@@ -935,8 +939,10 @@ html, body { overscroll-behavior-y: none; }
 .charts-page .chart-card:nth-child(4) { animation-delay: 120ms; }
 .charts-page .chart-card:nth-child(n+5) { animation-delay: 160ms; }
 /* Refresh stays gray until the last turn ends, so a quick refresh still reads as busy */
-:is(.round-button, .action):has(.refresh-icon:is(.spinning, .spin-out)) { opacity: .4; pointer-events: none; }
-:is(.round-button, .action):has(.refresh-icon) { transition: transform .14s var(--ease-out), background .15s, color .15s, border-color .15s, opacity .0625s; }
+/* Grays out softly when it starts, and brightens while the wheel slows down, so it's bright when it lands (no pop after). */
+:is(.round-button, .action):has(.refresh-icon:is(.spinning, .spin-out)) { pointer-events: none; }
+:is(.round-button, .action):has(.refresh-icon.spinning) { opacity: .4; transition: transform .14s var(--ease-out), background .15s, color .15s, border-color .15s, opacity .15s ease-out; }
+:is(.round-button, .action):has(.refresh-icon) { transition: transform .14s var(--ease-out), background .15s, color .15s, border-color .15s, opacity .5s ease-in-out; }
 /* Each Manage card background is its own layer so it can resize while rows slide */
 .group.manage-list { position: relative; isolation: isolate; overflow: visible; background: none; }
 .manage-bg { position: absolute; inset: 0; z-index: -1; border-radius: var(--r); background: var(--card); transform-origin: top; pointer-events: none; }
@@ -1008,8 +1014,11 @@ div.manage-row:not(.is-sorting) { transition: background .15s, box-shadow .2s; }
 .lock-card .pw-dots { justify-content: safe center; }
 svg.unlocking { overflow: visible; }
 /* Paused-requests icon fades in/out */
-.pause-button { color: var(--muted); animation: fade-in .2s ease-out; }
-.pause-button.leaving { animation: fade-out .2s ease-out forwards; pointer-events: none; }
+.pause-button { color: var(--muted); animation: header-icon-in .26s cubic-bezier(.2, .8, .2, 1); }
+.pause-button.leaving { animation: header-icon-out .2s ease-out forwards; pointer-events: none; }
+/* Header status icons grow in and shrink out while the others slide over (useSlide). */
+@keyframes header-icon-in { from { opacity: 0; scale: .6; } }
+@keyframes header-icon-out { to { opacity: 0; scale: .6; } }
 .pause-button:disabled { opacity: 1; }
 /* No coins: the top card folds away and the "No coins" note shows. First add grows it back like any other add. */
 .manage-bg { transition: transform .3s cubic-bezier(.3, 1.1, .4, 1), opacity .2s; }
@@ -1021,24 +1030,24 @@ svg.unlocking { overflow: visible; }
 @keyframes mask-swap-lite { 0% { opacity: 0; transform: translateY(-3px); } }
 
 /* Mouse/trackpad: same single column as the phone, plus hover and centered dialogs (data-layout comes from main.tsx) */
-:root[data-layout='desktop'] .button.primary:hover:not(:disabled) { background: var(--blue-hover); }
-:root[data-layout='desktop'] .button.secondary:hover:not(:disabled) { background: var(--card-hover); }
-:root[data-layout='desktop'] .button.text-button:hover { color: var(--text); }
-:root[data-layout='desktop'] .reveal-button:hover { color: var(--text); }
-:root[data-layout='desktop'] .round-button:hover:not(:disabled), :root[data-layout='desktop'] .icon-button:hover:not(:disabled) { background: var(--card); color: var(--text); }
-:root[data-layout='desktop'] .account:hover { background: var(--surface); }
-:root[data-layout='desktop'] .account:hover .account-edit { color: var(--muted); }
-:root[data-layout='desktop'] .tabbar a:hover { color: var(--muted); }
-:root[data-layout='desktop'] .tabbar a[aria-current='page']:hover { color: var(--text); }
-:root[data-layout='desktop'] .action:hover:not(:disabled) { background: var(--card-hover); color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .button.primary:hover:not(:disabled) { background: var(--blue-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .button.secondary:hover:not(:disabled) { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .button.text-button:hover { color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .reveal-button:hover { color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .round-button:hover:not(:disabled), :root[data-layout='desktop']:where(:not([data-touch])) .icon-button:hover:not(:disabled) { background: var(--card); color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .account:hover { background: var(--surface); }
+:root[data-layout='desktop']:where(:not([data-touch])) .account:hover .account-edit { color: var(--muted); }
+:root[data-layout='desktop']:where(:not([data-touch])) .tabbar a:hover { color: var(--muted); }
+:root[data-layout='desktop']:where(:not([data-touch])) .tabbar a[aria-current='page']:hover { color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .action:hover:not(:disabled) { background: var(--card-hover); color: var(--text); }
 :root[data-layout='phone'] .home .actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-:root[data-layout='desktop'] button.token:hover, :root[data-layout='desktop'] a.token:hover, :root[data-layout='desktop'] .tokens button.token:hover { background: var(--card-hover); }
-:root[data-layout='desktop'] button.row:hover, :root[data-layout='desktop'] a.row:hover { background: var(--card-hover); }
-:root[data-layout='desktop'] .choice:hover { background: var(--card-hover); }
-:root[data-layout='desktop'] .back-link:hover, :root[data-layout='desktop'] .text-link:hover { color: var(--text); text-decoration-color: currentColor; }
-:root[data-layout='desktop'] .emoji-tabs button:hover { background: #ffffff08; }
-:root[data-layout='desktop'] .emoji-picker .emoji-grid button:hover { background: var(--card-hover); }
-:root[data-layout='desktop'] .chart-card:has(.chart-hit:hover) { background: var(--card); border-color: #303038; }
+:root[data-layout='desktop']:where(:not([data-touch])) button.token:hover, :root[data-layout='desktop']:where(:not([data-touch])) a.token:hover, :root[data-layout='desktop']:where(:not([data-touch])) .tokens button.token:hover { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) button.row:hover, :root[data-layout='desktop']:where(:not([data-touch])) a.row:hover { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .choice:hover { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .back-link:hover, :root[data-layout='desktop']:where(:not([data-touch])) .text-link:hover { color: var(--text); text-decoration-color: currentColor; }
+:root[data-layout='desktop']:where(:not([data-touch])) .emoji-tabs button:hover { background: #ffffff08; }
+:root[data-layout='desktop']:where(:not([data-touch])) .emoji-picker .emoji-grid button:hover { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .chart-card:has(.chart-hit:hover) { background: var(--card); border-color: #303038; }
 /* Full chart view */
 :root[data-layout='desktop'] .dialog:has(.chart-view) { width: min(600px, calc(100% - 32px)); }
 /* Mouse/trackpad: sidebar layout at any width (data-layout comes from main.tsx) */
@@ -1054,7 +1063,7 @@ svg.unlocking { overflow: visible; }
   .side-nav { display: grid; gap: 4px; }
   .side-nav--bottom { margin-top: auto; }
   .side-nav a { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border-radius: 12px; color: var(--muted); font-size: 15px; font-weight: 580; transition: background .15s, color .15s; }
-  .side-nav a:hover { background: var(--card); color: var(--text); }
+  &:where(:not([data-touch])) .side-nav a:hover { background: var(--card); color: var(--text); }
   .side-nav a[aria-current='page'] { background: var(--card); color: var(--text); }
   .side-nav a[aria-current='page'] svg { color: var(--blue); }
   .app-header { height: 76px; padding: 0 40px; border-bottom: 1px solid var(--stroke); }
@@ -1085,7 +1094,7 @@ svg.unlocking { overflow: visible; }
   .side-card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
   .side-card-head .text-link { color: var(--link); font-size: 13px; font-weight: 580; text-decoration: none; }
   .side-network { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 10px; transition: background .15s; }
-  .side-network:hover { background: var(--card); }
+  &:where(:not([data-touch])) .side-network:hover { background: var(--card); }
   .side-network .coin { width: 32px; height: 32px; }
   .side-network .coin svg { width: 18px; height: 18px; }
   .side-network > span:not(.coin) { display: grid; flex: 1; line-height: 1.3; }
@@ -1111,6 +1120,8 @@ svg.unlocking { overflow: visible; }
 }
 }
 :root[data-layout='desktop'] .chart-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+/* Narrow PC window with the full sidebar: two columns would cut coin names, so one. */
+@media (min-width: 676px) and (max-width: 779px) { :root[data-layout='desktop'] .chart-grid { grid-template-columns: minmax(0, 1fr); } }
 :root[data-layout='desktop'] .chart-card { padding: 18px 20px; }
 /* Direct children only, the full chart sheet inside keeps its own height */
 :root[data-layout='desktop'] .chart-card > :is(.sparkline, .chart-loading, .chart-empty) { height: 150px; }
@@ -1145,6 +1156,26 @@ svg.unlocking { overflow: visible; }
   .landing .landing-button, .market-tabs button, .charts-range button, .landing-footer a { position: relative; }
   .landing .landing-button::after, .market-tabs button::after, .charts-range button::after, .landing-footer a::after { content: ''; position: absolute; inset: -6px 0; }
   .landing-footer a::after { inset: -14px -8px; }
+  /* Small icon buttons: a bigger invisible area around them, only into empty space, never over a neighbor. */
+  .address-input .reveal-button::after, .own-address .reveal-button::after, .header-icons .round-button::after, .dialog-head .icon-button::after, .text-link::after, .swap-flip::after, .input-action::after, .manage-search-clear::after, .chart-kind button::after, :root[data-layout='desktop'] :is(.grip, .manage-remove)::after { content: ''; position: absolute; }
+  .own-address .reveal-button, .header-icons .round-button, .dialog-head .icon-button, .text-link, :root[data-layout='desktop'] :is(.grip, .manage-remove) { position: relative; }
+  /* Receive address field: the eye takes the whole right end of the field and a bit past it */
+  .address-input .reveal-button::after { inset: -11px -12px -11px -14px; }
+  .own-address .reveal-button::after { inset: -8px; }
+  .header-icons .round-button::after { inset: -8px -5px; }
+  :root[data-layout='phone'] .header-icons .round-button::after { inset: -8px -2px; }
+  /* Phone sheet X: grows up and out to the corner, not down over the list that scrolls under it */
+  :root[data-layout='phone'] .dialog-head .icon-button::after { inset: -10px -10px 0 -6px; }
+  :root[data-layout='phone'] .dialog-head .dialog-lead .icon-button::after { inset: -10px -6px 0 -10px; }
+  :root[data-layout='desktop'] .dialog-head .icon-button::after { inset: -6px; }
+  .text-link::after { inset: -12px -6px; }
+  .swap-flip::after { inset: -6px; border-radius: 50%; }
+  .input-action::after { inset: -6px -6px -6px -3px; }
+  .manage-search-clear::after { inset: -7px -8px -7px -2px; }
+  /* Tablets (wide layout, touch): drag handle 28px and remove 34px. Phones already have 44px. */
+  :root[data-layout='desktop'] .grip::after { inset: -2px -6px; }
+  :root[data-layout='desktop'] .manage-remove::after { inset: -5px; }
+  .charts-range button::after, .chart-kind button::after { inset: -6px -2px; }
 }
 
 /* Phone sheets: handle, title and X stay put, only the body scrolls (and bounces) under them */
@@ -1219,3 +1250,40 @@ svg.unlocking { overflow: visible; }
 .debug-amount:focus { outline: none; border-color: var(--edge); }
 /* A busy sheet the browser closed (second Esc, back button) opens again as it was, without its entry animation */
 :root .dialog.dialog--kept[open]:not(.dialog--closing, .dialog--leaving), :root .dialog.dialog--kept[open]:not(.dialog--closing, .dialog--leaving)::backdrop { animation: none; }
+/* Full chart Line <-> Candles: both sit in the same spot and crossfade, the new one doesn't wipe in */
+.chart-kind-pane { display: grid; min-width: 0; }
+.chart-kind-pane--switched > :is(.sparkline, .candles) { animation: none; }
+/* Page switch: copy of the old page fades out above the new one (App.tsx) */
+.page-ghost { position: fixed; z-index: 1; margin: 0; pointer-events: none; }
+.page-ghost, .page-ghost * { animation: none !important; transition: none !important; }
+/* Lock and unlock fade instead of cutting */
+.app.app--leaving { animation: fade-out .2s ease-out forwards; pointer-events: none; }
+.lock-top { animation: fade-in .3s ease-out backwards; }
+.lock-screen.lock-screen--leaving { animation: fade-out .2s ease-out forwards; pointer-events: none; }
+.lock-screen { position: relative; }
+.lock-card.lock-card--ghost { position: absolute; margin: 0; pointer-events: none; }
+.lock-card--ghost, .lock-card--ghost * { animation: none !important; transition: none !important; }
+/* Send fields: closed rows (asset, contact, tag, memo) give their gap back, so the open fields sit 14px apart like every other form row.
+   In a grid a 0 high row keeps its gap; in a flex column the slot's -14px margin takes it back. */
+.form.form--flow { display: flex; flex-direction: column; }
+/* Mouse hover where it was missing: dropdown buttons, wallet rows, chart range / chart type, the Networks card Manage link */
+:root[data-layout='desktop']:where(:not([data-touch])) .picker-button:hover { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .picker--compact .picker-button:hover { background: none; color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .wallet-list li:has(> .wallet-pick:hover) { background: var(--card-hover); }
+:root[data-layout='desktop']:where(:not([data-touch])) .segmented button[aria-pressed='false']:hover { color: var(--text); }
+:root[data-layout='desktop']:where(:not([data-touch])) .side-card-head .text-link:hover { color: var(--text); }
+.wallet-list li { transition: border-color .3s var(--ease-out), background .15s; }
+/* Rows leaving a list fade out from a copy (src/listFade.ts) */
+.list-fade-layer { position: fixed; z-index: 1001; margin: 0; overflow: hidden; pointer-events: none; }
+.list-fade-layer * { animation: none !important; transition: none !important; }
+/* Desktop: Networks is in the sidebar, so no back link; its title lines up with the other pages. */
+:root[data-layout='desktop'] .page > .back-link { display: none; }
+/* Emoji group change: the old grid fades out on top of the new one. */
+.emoji-picker { position: relative; }
+.emoji-picker .emoji-grid.emoji-grid--ghost { position: absolute; margin: 0; animation: none; pointer-events: none; overflow: hidden; z-index: 3; }
+/* Sheet steps: the button left of the title fades in and out with the step. */
+.dialog-head .dialog-lead.dialog-lead--in { animation: fade-in var(--step) var(--ease-out) backwards; }
+.dialog-head .dialog-lead.dialog-lead--out { animation: fade-out calc(var(--step) * .55) ease-out forwards; pointer-events: none; }
+/* A wrapped address splits into even lines, never one letter left alone. */
+.address-text.mono { text-wrap: balance; }
+.row-text .glide small { display: block; }

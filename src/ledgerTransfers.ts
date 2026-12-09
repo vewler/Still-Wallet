@@ -59,6 +59,12 @@ const utxoParams: Record<UtxoChain, UtxoParams> = {
   },
 }
 
+/** The address check of a send, by itself: throws what Send would say. For Bitcoin, Litecoin, Dogecoin and Dash. */
+export function utxoRecipient(network: Network, recipient: string) {
+  const params = utxoFor(network)
+  try { Address(params.network).decode(recipient.trim()) } catch { throw new Error(`Enter a valid ${params.name} mainnet address.`) }
+}
+
 function utxoFor(network: Network) {
   if (!Object.hasOwn(utxoParams, network.chain)) throw new Error('Unsupported network.')
   return utxoParams[network.chain as UtxoChain]
@@ -157,14 +163,20 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
   return {
     to, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires,
     async sign(session) {
-      const key = await params.key(session.mnemonic, session.account)
-      try {
-        const own = params.kind === 'pkh' ? p2pkh(key.publicKey!, params.network) : p2wpkh(key.publicKey!, params.network)
-        if (own.address !== from) throw new Error('This quote belongs to a different wallet.')
-        tx.sign(key.privateKey!)
+      if (session.hardware) {
+        if (network.chain !== 'bitcoin') throw new Error('This wallet has no address on that network.')
+        await (await import('./hw/signer')).signBitcoin(session, tx, from)
         tx.finalize()
-      } finally {
-        key.wipePrivateData()
+      } else {
+        const key = await params.key(session.mnemonic, session.account)
+        try {
+          const own = params.kind === 'pkh' ? p2pkh(key.publicKey!, params.network) : p2wpkh(key.publicKey!, params.network)
+          if (own.address !== from) throw new Error('This quote belongs to a different wallet.')
+          tx.sign(key.privateKey!)
+          tx.finalize()
+        } finally {
+          key.wipePrivateData()
+        }
       }
       const hash = tx.id
       const raw = tx.hex
@@ -202,6 +214,11 @@ export async function xrpServer(endpoint: string, fetcher: typeof fetch) {
   if (result.status !== 'success' || !info?.validated_ledger) throw new Error('The XRP Ledger provider is unavailable.')
   if (info.network_id !== 0) throw new Error('The provider did not verify the XRP Ledger mainnet.')
   return info.validated_ledger
+}
+
+/** The address check of an XRP send, by itself. */
+export function xrpRecipient(recipient: string) {
+  xrpDestination(recipient, '')
 }
 
 function xrpDestination(recipient: string, tagInput: string) {

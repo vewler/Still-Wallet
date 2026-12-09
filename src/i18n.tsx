@@ -146,6 +146,12 @@ const errorShapes = [
   'The provider is connected to a different {name} network.',
   '{name} submission is unverified.',
   "{symbol} on {network} can't be swapped right now.",
+  'Open the {app} app on your Ledger and try again.',
+  'Turn on Blind signing in the {app} app settings on your Ledger, then try again.',
+  'Your Ledger answered with an error ({code}).',
+  'No {device} was found. Plug it in, unlock it and try again.',
+  'Your {device} answered with an error. Unlock it and try again.',
+  'Update your {device} in {app} and try again.',
 ]
 let shapes: { key: string; match: RegExp; names: string[] }[] | undefined
 

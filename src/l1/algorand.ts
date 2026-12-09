@@ -15,7 +15,7 @@ export function algorandAddress(publicKey: Uint8Array) {
   return base32nopad.encode(concat(publicKey, sha512_256(publicKey).subarray(28)))
 }
 
-function decode(address: string) {
+export function algorandDecode(address: string) {
   try {
     const bytes = base32nopad.decode(address.trim())
     const key = bytes.subarray(0, 32)
@@ -73,7 +73,7 @@ export async function algorandBalance(endpoint: string, owner: string, fetcher: 
 }
 
 export async function quoteAlgorand(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
-  const receiver = decode(recipient)
+  const receiver = algorandDecode(recipient)
   const to = recipient.trim()
   notOwn(from, to)
   const value = parseAmount(amount, 6)
@@ -86,7 +86,7 @@ export async function quoteAlgorand(network: Network, endpoint: string, from: st
   ])
   if (!params?.['last-round'] || params['genesis-hash'] !== genesisHash) throw new Error('Algorand network fees are currently unavailable.')
   if (BigInt(target?.amount ?? 0) === 0n && value < minimumBalance) throw new Error('This address isn’t active yet. Send at least 0.1 ALGO to activate it.')
-  const tx = algorandPayment({ from: decode(from), to: receiver, amount: value, fee: 0n, first: BigInt(params['last-round']), last: BigInt(params['last-round'] + 1000), note })
+  const tx = algorandPayment({ from: algorandDecode(from), to: receiver, amount: value, fee: 0n, first: BigInt(params['last-round']), last: BigInt(params['last-round'] + 1000), note })
   const size = BigInt(pack({ sig: new Uint8Array(64), txn: { ...tx, fee: 1_000_000 } }).length)
   const fee = BigInt(Math.max(params['min-fee'] ?? 1000, 1000)) > BigInt(params.fee ?? 0) * size ? BigInt(Math.max(params['min-fee'] ?? 1000, 1000)) : BigInt(params.fee ?? 0) * size
   tx.fee = fee

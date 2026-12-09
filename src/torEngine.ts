@@ -119,39 +119,69 @@ export async function startTor(Socket: typeof WebSocket): Promise<TorEngine> {
     throw new Error('Couldn’t build a Tor circuit.', { cause: last })
   }
 
-  const circuits: (Promise<Circuit> | undefined)[] = []
-  const slot = (index: number) => {
-    const building = buildCircuit()
-    circuits[index] = building
-    building.catch(() => { if (circuits[index] === building) circuits[index] = undefined })
-    return building
+  // Each slot holds a circuit that's open, or one being built.
+  type Slot = { building: Promise<Circuit>; open?: Circuit }
+  const slots: (Slot | undefined)[] = []
+  const build = (index: number) => {
+    const slot: Slot = { building: buildCircuit() }
+    slots[index] = slot
+    slot.building.then((circuit) => { slot.open = circuit }, () => { if (slots[index] === slot) slots[index] = undefined })
+    return slot
   }
-  for (let index = 0; index < circuitCount; index++) slot(index)
-  await Promise.any(circuits as Promise<Circuit>[]).catch((problem: AggregateError) => { throw problem.errors[0] })
+  for (let index = 0; index < circuitCount; index++) build(index)
+  const firstOpen = (building: Promise<Circuit>[]) => Promise.any(building).catch((problem: AggregateError) => { throw problem.errors[0] })
+  await firstOpen(slots.map((slot) => slot!.building))
+
+  let turn = 0
+  /** A circuit that's open right now. One that died or is still being built is replaced in the background and never holds up a request another circuit can take. */
+  async function readyCircuit(signal: AbortSignal): Promise<Circuit> {
+    for (;;) {
+      if (closed || tor.closed) throw new Error('Tor is closed.')
+      const ready: Circuit[] = []
+      const building: Promise<Circuit>[] = []
+      for (let index = 0; index < circuitCount; index++) {
+        let slot = slots[index]
+        if (!slot || slot.open?.closed) slot = build(index)
+        if (slot.open) ready.push(slot.open)
+        else building.push(slot.building)
+      }
+      if (ready.length) return ready[turn++ % ready.length]
+      await new Promise<unknown>((resolve, reject) => {
+        const stop = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        if (signal.aborted) return stop()
+        signal.addEventListener('abort', stop, { once: true })
+        firstOpen(building).then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+      })
+    }
+  }
+  /** Closes a circuit that stopped working and starts building the one that takes its place. */
+  function replace(circuit: Circuit) {
+    const index = slots.findIndex((slot) => slot?.open === circuit)
+    if (index === -1) return
+    void circuit.close().catch(() => {})
+    build(index)
+  }
 
   // Requests share the circuits; a few at a time so the bridge isn't flooded.
   let active = 0
   const waiting: (() => void)[] = []
   const acquire = () => active < parallel ? (active++, Promise.resolve()) : new Promise<void>((resolve) => waiting.push(() => { active++; resolve() }))
   const release = () => { active--; waiting.shift()?.() }
-  let turn = 0
 
   async function torFetch(target: URL, init: { method: string; headers: Headers; body?: Uint8Array; signal: AbortSignal }) {
     if (closed || tor.closed) throw new Error('Tor is closed.')
     await acquire()
     try {
       for (let attempt = 0; ; attempt++) {
-        const index = turn++ % circuitCount
-        const circuit = await (circuits[index] ?? slot(index))
+        const circuit = await readyCircuit(init.signal)
         let stream
         try {
           const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80)
-          stream = await circuit.openOrThrow(target.hostname, port, undefined, AbortSignal.any([init.signal, timeout(20_000)]))
+          stream = await circuit.openOrThrow(target.hostname, port, undefined, AbortSignal.any([init.signal, timeout(10_000)]))
         } catch (problem) {
           if (init.signal.aborted) throw problem
           // A dead circuit or an exit that won't connect there: replace it and try another.
-          const current = circuits[index]
-          if (current && await current.then((open) => open === circuit, () => false)) { void circuit.close().catch(() => {}); slot(index) }
+          replace(circuit)
           if (attempt >= 2) throw problem
           continue
         }
@@ -168,7 +198,15 @@ export async function startTor(Socket: typeof WebSocket): Promise<TorEngine> {
         headers.set('Connection', 'close')
         // A fixed length, so a GET isn't sent as an empty chunked body.
         headers.set('Content-Length', String(init.body?.length ?? 0))
-        return await streamFetch(target.href, { method: init.method, headers, body: init.body, signal: init.signal, stream: transport } as never)
+        try {
+          return await streamFetch(target.href, { method: init.method, headers, body: init.body, signal: init.signal, stream: transport } as never)
+        } catch (problem) {
+          if (init.signal.aborted) throw problem
+          // The circuit went down under the request. Only a plain read is sent again: anything else may have arrived already.
+          const died = circuit.closed
+          if (died) replace(circuit)
+          if (!died || attempt >= 2 || (init.method !== 'GET' && init.method !== 'HEAD')) throw problem
+        }
       }
     } finally {
       release()
@@ -179,7 +217,7 @@ export async function startTor(Socket: typeof WebSocket): Promise<TorEngine> {
     fetch: torFetch,
     close() {
       closed = true
-      circuits.forEach((circuit) => void circuit?.then((open) => open.close(), () => {}).catch(() => {}))
+      slots.forEach((slot) => void slot?.building.then((open) => open.close(), () => {}).catch(() => {}))
       try { tor.close() } catch { /* already closed */ }
       bridgeSocket.close()
     },

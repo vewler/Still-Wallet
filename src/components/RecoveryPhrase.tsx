@@ -61,6 +61,14 @@ export function RecoveryPhrase({ session, close }: { session: Session; close: ()
     try { await copySecret(phrase); setCopied(true) } catch { setCopied(false) }
   }
 
+  // A hardware wallet's words were never in Still.
+  if (session.hardware) return <Dialog title={t('Recovery phrase')} close={close}>
+    <div className="form">
+      <p className="dialog-intro">{t('This wallet’s recovery phrase is on your hardware wallet and was never in Still. Keep the words you wrote down when you set the device up: they are the only backup.')}</p>
+      <button className="button primary wide" onClick={() => closeAnimated(close)} autoFocus>{t('Done')}</button>
+    </div>
+  </Dialog>
+
   const words = phrase.split(' ')
   const title = step === 'warn' ? t('Show recovery phrase?') : step === 'verify' ? t('Confirm it’s you') : t('Recovery phrase')
 

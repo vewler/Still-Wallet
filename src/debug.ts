@@ -247,15 +247,27 @@ export async function debugSubmit(quote: Quote): Promise<ActivityItem> {
   return item
 }
 
-/** A made up incoming transfer: like a real one it only shows as balance (and on Home), not in Activity. */
-export function debugReceive(asset: string, text: string) {
+/** A made up sender in the same format as this wallet's own address on that network (0x…, bc1q…, T…). */
+function senderLike(own: string) {
+  const pick = (chars: string, length: number) => Array.from(crypto.getRandomValues(new Uint8Array(length)), (byte) => chars[byte % chars.length]).join('')
+  if (/^0x/i.test(own)) return `0x${pick('0123456789abcdef', Math.max(own.length - 2, 40))}`
+  const bech = own.match(/^([a-z]+[1:][a-z0-9]?)[02-9ac-hj-np-z]+$/)
+  if (bech) return bech[1] + pick('023456789acdefghjklmnpqrstuvwxyz', own.length - bech[1].length)
+  return own[0] + pick('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz', Math.max(own.length - 1, 32))
+}
+
+/** A made up incoming transfer that plays out like a real one: shows in Activity as Pending, confirms a few seconds later, then the coins land. */
+export function debugReceive(asset: string, text: string, addresses?: Addresses) {
   const amount = units(text, decimalsOf(asset))
   if (!amount) throw new Error('Enter an amount greater than zero.')
-  writeWallet(current, (wallet) => {
-    const balances = { ...wallet.balances }
-    change(balances, asset, amount)
-    return { ...wallet, balances }
-  })
+  const network = networks[nativeOf(asset)]
+  const own = addresses ? addressFor(network, addresses) : ''
+  const item: ActivityItem = {
+    hash: `debug-${crypto.randomUUID()}`, to: own, from: own ? senderLike(own) : undefined, value: formatAmount(amount, decimalsOf(asset)), network: network.id,
+    created: Date.now(), status: 'submitted', asset: tokenById(asset) ? asset : undefined, kind: 'receive',
+  }
+  writeWallet(current, (wallet) => ({ ...wallet, activity: [item, ...wallet.activity], landing: [...wallet.landing ?? [], { hash: item.hash, at: item.created + 4000, buy: asset, receive: amount.toString() }] }))
+  land()
 }
 
 export const isDebugItem = (item: ActivityItem) => item.hash.startsWith('debug-')

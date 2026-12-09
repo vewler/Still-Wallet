@@ -101,7 +101,7 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
 
     <section className="tokens" aria-labelledby="tokens-heading">
       <div className="list-head"><h2 id="tokens-heading" className="list-title">{t('Tokens')}</h2>{mode === 'wallet' && <span className="list-tools">
-        <button type="button" className={pulled ? 'round-button small refresh-button refresh-button--pulled' : 'round-button small refresh-button'} onClick={refresh} disabled={!canRefresh} aria-label={t('Refresh')}><RefreshIcon size={16} spinning={refreshing && !pulled} /></button>
+        <button type="button" className={pulled ? 'round-button small refresh-button refresh-button--pulled' : 'round-button small refresh-button'} onClick={refresh} disabled={!canRefresh || pulled} aria-label={t('Refresh')}><RefreshIcon size={16} spinning={refreshing && !pulled} /></button>
         <button type="button" className="round-button small" onClick={manage} aria-label={t('Manage tokens')}><SlidersHorizontal size={16} /></button>
       </span>}</div>
       <div className="token-list">

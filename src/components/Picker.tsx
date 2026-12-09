@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown } from 'lucide-react'
+import { useListFade } from '../listFade'
 
 export type PickerOption<T extends string | number> = { value: T; label: string; sub?: string; icon?: ReactNode }
 
@@ -34,6 +35,8 @@ export function Picker<T extends string | number>({ value, options, onChange, la
   const [keyed, setKeyed] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const list = useRef<HTMLUListElement>(null)
+  // Search results fade in and out as you type instead of snapping.
+  useListFade(list, search && open ? `${shownOptions.map((option) => String(option.value)).join('|')}#${hidden}` : '', ':scope > li', !!search)
   const id = useId()
   const button = useRef<HTMLButtonElement>(null)
   const [place, setPlace] = useState<CSSProperties>()
@@ -43,6 +46,18 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     if (open) { setShown(true); return }
     const timer = window.setTimeout(() => setShown(false), 150)
     return () => window.clearTimeout(timer)
+  }, [open])
+  // While it fades out the list rides along with its button. Picking can resize the sheet (Bitcoin -> Ethereum adds Asset),
+  // and a list left behind showed the sheet sliding around under it.
+  useLayoutEffect(() => {
+    const box = float.current, anchor = button.current
+    if (open || !box || !anchor) return
+    const start = anchor.getBoundingClientRect().top, until = performance.now() + 400
+    let frame = requestAnimationFrame(function follow(now) {
+      box.style.translate = `0 ${anchor.getBoundingClientRect().top - start}px`
+      if (now < until && box.isConnected) frame = requestAnimationFrame(follow)
+    })
+    return () => { cancelAnimationFrame(frame); box.style.translate = '' }
   }, [open])
   const selected = options.find((option) => option.value === value) ?? options[0]
 
@@ -113,6 +128,20 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     }
   }, [open])
 
+  // An open list that ends half way over a button under it (a blue strip with half a label sticking out) stops just above that button instead.
+  function clearOf(top: number, height: number) {
+    const sheet = button.current?.closest('dialog')
+    if (!sheet) return height
+    const bottom = top + height
+    let fit = height
+    for (const other of sheet.querySelectorAll<HTMLElement>('.button')) {
+      const box = other.getBoundingClientRect()
+      if (!box.height || box.top < top || float.current?.contains(other)) continue
+      if (bottom > box.top - 8 && bottom < box.bottom + 8) fit = Math.min(fit, box.top - 8 - top)
+    }
+    return fit >= 120 ? fit : height
+  }
+
   // Portaled (into the open sheet, since sheets are top layer) so nothing clips it. Opens below, or above if there's no room, clamped to the screen.
   useLayoutEffect(() => {
     if (!open || !button.current) return
@@ -124,12 +153,13 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     const room = { below: window.innerHeight - rect.bottom - 14, above: rect.top - 14 }
     // Below if it fits or has more room, otherwise hang above from the button's top edge.
     const below = room.below >= height || room.below >= room.above
+    const fits = Math.min(height, below ? room.below : room.above)
     setPlace({
       position: 'fixed',
       ...(below ? { top: rect.bottom + 6 } : { bottom: window.innerHeight - rect.top + 6 }),
       left: Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8),
       width,
-      ['--picker-max' as string]: `${Math.max(120, Math.min(height, below ? room.below : room.above) - extra)}px`,
+      ['--picker-max' as string]: `${Math.max(120, (below ? clearOf(rect.bottom + 6, fits) : fits) - extra)}px`,
     })
   }, [open, options.length, search])
 
@@ -145,7 +175,10 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     const content = rows.reduce((sum, row) => sum + row.offsetHeight, 0) + gap * Math.max(0, rows.length - 1)
     const max = parseFloat(String((place as Record<string, unknown>)['--picker-max'])) || content
     element.style.transition = fitted.current ? '' : 'none'
-    element.style.height = `${Math.min(content, max)}px`
+    // Fewer results make the list shorter: it still never ends half way over a button.
+    const top = typeof place.top === 'number' ? place.top : undefined
+    const shown = Math.min(content, max)
+    element.style.height = `${top === undefined ? shown : Math.min(shown, clearOf(top, shown + 56) - 56)}px`
     fitted.current = true
   }, [open, search, place, shownOptions.length])
 

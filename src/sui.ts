@@ -36,6 +36,11 @@ export async function suiBalance(endpoint: string, owner: string, fetcher: typeo
   return BigInt(balance.balance)
 }
 
+/** The address check of a Sui send, by itself. */
+export function suiRecipient(recipient: string) {
+  if (!addressPattern.test(recipient.trim().toLowerCase())) throw new Error('Enter a valid Sui address (0x and 64 characters).')
+}
+
 export async function quoteSui(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch): Promise<Quote> {
   const to = recipient.trim().toLowerCase()
   if (!addressPattern.test(to)) throw new Error('Enter a valid Sui address (0x and 64 characters).')

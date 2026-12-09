@@ -12,7 +12,7 @@ export function multiversxAddress(publicKey: Uint8Array) {
   return bech32.encode('erd', bech32.toWords(publicKey))
 }
 
-function decode(address: string) {
+export function multiversxDecode(address: string) {
   try {
     const { prefix, words } = bech32.decode(address.trim() as `${string}1${string}`)
     const bytes = bech32.fromWords(words)
@@ -44,13 +44,13 @@ export function multiversxSigningBytes(tx: Fields) {
 /** Transaction hash: blake2b-256 of the protobuf form, as mx-chain-go computes it. */
 export function multiversxHash(tx: Fields, signature: Uint8Array) {
   const value = tx.value === 0n ? Uint8Array.of(0, 0) : concat([0], hex.decode(tx.value.toString(16).padStart(Math.ceil(tx.value.toString(16).length / 2) * 2, '0')))
-  const proto = concat(uintField(1, tx.nonce), bytesField(2, value), bytesField(3, decode(tx.receiver)), bytesField(5, decode(tx.sender)),
+  const proto = concat(uintField(1, tx.nonce), bytesField(2, value), bytesField(3, multiversxDecode(tx.receiver)), bytesField(5, multiversxDecode(tx.sender)),
     uintField(7, tx.gasPrice), uintField(8, tx.gasLimit), bytesField(9, tx.data), bytesField(10, '1'), uintField(11, 2), bytesField(12, signature))
   return hex.encode(blake2b(proto, { dkLen: 32 }))
 }
 
 export async function quoteMultiversx(network: Network, endpoint: string, from: string, recipient: string, amount: string, memo: string, fetcher: Fetcher): Promise<Quote> {
-  decode(recipient)
+  multiversxDecode(recipient)
   const to = recipient.trim()
   notOwn(from, to)
   const value = parseAmount(amount, 18)

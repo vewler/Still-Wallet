@@ -1,4 +1,4 @@
-/** Browser prompts the app opens itself (camera permission, Face ID) take the window's focus for a moment.
+/** Browser prompts the app opens itself (camera permission) take the window's focus for a moment.
  *  Auto-lock "Instant" locks on a lost focus, so it waits for them instead of locking in the middle of what you asked for. */
 let open = 0
 const done = new Set<() => void>()

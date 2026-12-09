@@ -9,12 +9,14 @@ import { crc32, deflateRawSync } from 'node:zlib'
 
 const root = new URL('..', import.meta.url).pathname
 const out = join(root, 'dist-extension')
-const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
 let epoch = process.env.SOURCE_DATE_EPOCH
 if (!epoch) {
   try { epoch = execFileSync('git', ['log', '-1', '--format=%ct'], { cwd: root }).toString().trim() } catch { epoch = String(Math.floor(Date.now() / 1000)) }
 }
+// The version is the build time (UTC), so every wallet change gets a newer extension version: 2026.1208.1844.33.
+const time = new Date(Number(epoch) * 1000)
+const version = [time.getUTCFullYear(), (time.getUTCMonth() + 1) * 100 + time.getUTCDate(), time.getUTCHours() * 100 + time.getUTCMinutes(), time.getUTCSeconds()].join('.')
 execFileSync(process.execPath, [join(root, 'node_modules/vite/bin/vite.js'), 'build', '--mode', 'extension'], {
   cwd: root, stdio: 'inherit', env: { ...process.env, SOURCE_DATE_EPOCH: epoch },
 })

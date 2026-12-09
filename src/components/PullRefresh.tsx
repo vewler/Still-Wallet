@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { RefreshIcon } from './Spinner'
 
 const trigger = 64
@@ -12,16 +12,25 @@ const stretch = (distance: number) => { const x = give * distance / reach; retur
 const unstretch = (pull: number) => { const x = pull / (reach - pull); return x * reach / give }
 
 /** Pull to refresh: icon rotates with the pull, spins while loading, then hides. */
-export function PullRefresh({ enabled, refreshing, refresh }: { enabled: boolean; refreshing: boolean; refresh: () => void }) {
+export function PullRefresh({ enabled, refreshing, refresh, settled }: { enabled: boolean; refreshing: boolean; refresh: () => void; settled?: () => void }) {
   const [pull, setPull] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [pulled, setPulled] = useState(false)
   // Angle at release, keep spinning from there.
   const [angle, setAngle] = useState(0)
+  // Loading done: the arrow stays open until its last turn has slowed down to a stop, then the gap closes.
+  const [ending, setEnding] = useState(false)
   const latest = useRef({ refreshing, refresh, loading: false })
-  latest.current = { refreshing, refresh, loading: pulled && refreshing }
+  latest.current = { refreshing, refresh, loading: (pulled && refreshing) || ending }
 
   useEffect(() => { if (!refreshing) setPulled(false) }, [refreshing])
+  const spun = useRef(false)
+  useLayoutEffect(() => {
+    const now = pulled && refreshing
+    if (spun.current && !now) setEnding(true)
+    if (now) setEnding(false)
+    spun.current = now
+  }, [pulled, refreshing])
 
   useEffect(() => {
     if (!enabled) return
@@ -89,11 +98,12 @@ export function PullRefresh({ enabled, refreshing, refresh }: { enabled: boolean
     }
   }, [enabled])
 
-  const loading = pulled && refreshing
+  const spinning = pulled && refreshing
+  const loading = spinning || ending
   const height = dragging ? pull : loading ? hold : 0
   return <div className={dragging ? 'pull-refresh dragging' : 'pull-refresh'} style={{ height }} aria-hidden="true">
     <span style={{ opacity: loading ? 1 : Math.min(1, pull / trigger), transform: `rotate(${dragging ? pull * 3 : angle}deg) scale(${loading ? 1 : .3 + .7 * Math.min(1, pull / trigger)})` }}>
-      <RefreshIcon size={28} spinning={loading} />
+      <RefreshIcon size={28} spinning={spinning} stopped={() => { setEnding(false); settled?.() }} />
     </span>
   </div>
 }

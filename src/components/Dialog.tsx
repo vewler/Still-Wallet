@@ -90,15 +90,17 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
   const paneKey = step ?? title
 
   // Decided once per step change, so later renders don't restart the pane animation.
-  const swap = useRef<{ key: string; morph: boolean; rects?: Map<string, DOMRect>; title?: string; ghost?: HTMLElement }>({ key: paneKey, morph: false })
+  const swap = useRef<{ key: string; morph: boolean; rects?: Map<string, DOMRect>; title?: string; ghost?: HTMLElement; leadIn?: boolean; leadOut?: ReactNode }>({ key: paneKey, morph: false })
+  // The button left of the title fades with the step instead of popping in or out.
+  const shownLead = useRef<ReactNode>(lead)
   const shownTitle = useRef(title)
   const lastExitFade = useRef(exitFade)
   if (swap.current.key !== paneKey) {
     const morphing = !!morph?.includes(paneKey) && morph.includes(swap.current.key)
     // The old step is still on screen during this render, remember where its shared items sit.
     const rects = morphing ? new Map([...(measure.current?.querySelectorAll<HTMLElement>('[data-morph]') ?? [])].map((element) => [element.dataset.morph!, element.getBoundingClientRect()])) : undefined
-    const fading = !morphing && (exitFade || lastExitFade.current)
-    // Fading step: copy the old pane now, it fades out on top while the new one rises in.
+    // Every step change that doesn't morph: the old step fades out on top while the new one rises in, so the sheet is never blank for a frame.
+    const fading = !morphing
     const old = fading ? measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)') : undefined
     let ghost: HTMLElement | undefined
     if (old) {
@@ -111,9 +113,11 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       Object.assign(ghost.style, { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
     }
     // The old title stays a moment to fade out under the new one.
-    swap.current = { key: paneKey, morph: morphing, rects, ghost, title: (morphing || fading) && shownTitle.current !== title ? shownTitle.current : undefined }
+    swap.current = { key: paneKey, morph: morphing, rects, ghost, title: (morphing || fading) && shownTitle.current !== title ? shownTitle.current : undefined,
+      leadIn: !!lead && !shownLead.current, leadOut: !lead ? shownLead.current : undefined }
   }
   shownTitle.current = title
+  shownLead.current = lead
   lastExitFade.current = exitFade
   useLayoutEffect(() => {
     const ghost = swap.current.ghost
@@ -167,6 +171,11 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     // showModal() focuses the X and shows a focus ring, focus the sheet instead.
     if (document.activeElement?.closest('.dialog-head')) dialog.focus({ preventScroll: true })
     lockPage()
+    // A heavy first render (QR code, long lists) can use up most of the open animation before the first frame is shown, so the sheet seemed to just appear.
+    // Hold the box and the dim at their start until a frame has been painted, then let them run.
+    const opening = dialog.getAnimations({ subtree: true }).filter((animation) => !(animation instanceof CSSTransition) && (animation.effect as KeyframeEffect | null)?.target === dialog)
+    opening.forEach((animation) => animation.pause())
+    let hold = requestAnimationFrame(() => { hold = requestAnimationFrame(() => opening.forEach((animation) => { if (animation.playState === 'paused') animation.play() })) })
     // The inside rides with the box: entry animations in the content finish at once, only the box and the dim animate open.
     const opened = performance.now()
     let frame = 0
@@ -192,7 +201,7 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       }
     }
     dialog.addEventListener('close', closed)
-    return () => { dialog.removeEventListener('close', closed); cancelAnimationFrame(frame); dialog.close(); unlockPage() }
+    return () => { dialog.removeEventListener('close', closed); cancelAnimationFrame(frame); cancelAnimationFrame(hold); dialog.close(); unlockPage() }
   }, [])
 
   // Phones: leave the keyboard to the browser. Scrolling to the field ourselves made the sheet overshoot.
@@ -288,7 +297,11 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       const next = element.offsetHeight
       // Small deltas come from a row that is already animating, follow them directly or the sheet lags and bounces.
       // The first real size arrives once showModal() runs (measured 0 before), so the sheet opens at full height instead of growing from 0.
-      box.style.transition = current === 0 || Math.abs(next - current) < 24 ? 'none' : ''
+      // A row inside that is animating its own height (Slot, Glide: an emoji picker, an error) is followed frame by frame too,
+      // else on a phone its first frames are big steps, the sheet eased after them and left a gap or cut the content.
+      const growing = element.getAnimations({ subtree: true }).some((animation) => !(animation instanceof CSSAnimation) && !(animation instanceof CSSTransition) && animation.playState === 'running'
+        && !!(animation.effect as KeyframeEffect | null)?.getKeyframes?.().some((frame) => 'height' in frame))
+      box.style.transition = current === 0 || growing || Math.abs(next - current) < 24 ? 'none' : ''
       box.style.height = `${next}px`
       current = next
     })
@@ -306,7 +319,7 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     <div className="dialog-content">
       <div className="sheet-grab" onPointerDown={dragStart} onPointerMove={dragMove} onPointerUp={dragEnd} onPointerCancel={dragEnd}>
       <div className="sheet-handle" />
-      <div className="dialog-head">{lead && <span className="dialog-lead">{lead}</span>}{swap.current.title && <span key={`old-${swap.current.title}`} className="dialog-title dialog-title--out" aria-hidden="true">{swap.current.title}</span>}<h2 id={titleId} key={title} className={swap.current.title ? 'dialog-title dialog-title--cross' : titleFade ? 'dialog-title dialog-title--fade' : 'dialog-title'}>{title}</h2><button type="button" className="icon-button" aria-label={t('Close dialog')} onClick={dismiss} disabled={busy}><X size={19} /></button></div>
+      <div className="dialog-head">{lead ? <span className={swap.current.leadIn ? 'dialog-lead dialog-lead--in' : 'dialog-lead'}>{lead}</span> : !!swap.current.leadOut && <span key={`lead-out-${paneKey}`} className="dialog-lead dialog-lead--out" aria-hidden="true" inert>{swap.current.leadOut}</span>}{swap.current.title && <span key={`old-${swap.current.title}`} className="dialog-title dialog-title--out" aria-hidden="true">{swap.current.title}</span>}<h2 id={titleId} key={title} className={swap.current.title ? 'dialog-title dialog-title--cross' : titleFade ? 'dialog-title dialog-title--fade' : 'dialog-title'}>{title}</h2><button type="button" className="icon-button" aria-label={t('Close dialog')} onClick={dismiss} disabled={busy}><X size={19} /></button></div>
       </div>
       <div ref={size} className={anchorBottom ? 'dialog-size dialog-size--end' : 'dialog-size'}>
         <div ref={measure} className="dialog-measure">
@@ -396,7 +409,7 @@ export function PasswordInput(props: Omit<InputHTMLAttributes<HTMLInputElement>,
   </span>
 }
 
-/** Delay `open` a bit after a tile tap so the icon animation shows first. */
+/** Delay `open` a bit after a tile tap so the icon animation starts first. Short: 300 ms made Receive/Send/Swap feel stiff next to the coin sheet, which opens on the tap. */
 export function afterTap(open: () => void) {
-  window.setTimeout(open, 300)
+  window.setTimeout(open, 120)
 }

@@ -5,7 +5,7 @@
   Referrer-Policy: no-referrer
   Cross-Origin-Resource-Policy: same-origin
   Cross-Origin-Opener-Policy: same-origin
-  Permissions-Policy: camera=(self), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()
+  Permissions-Policy: camera=(self), microphone=(), geolocation=(), payment=(), usb=(self), interest-cohort=()
   Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
 
 /assets/*

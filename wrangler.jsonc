@@ -4,6 +4,13 @@
   "compatibility_date": "2026-11-21",
   "workers_dev": false,
   "preview_urls": false,
+  "logpush": false,
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false, "invocation_logs": false },
+    "traces": { "enabled": false },
+    "issues": { "enabled": false }
+  },
   "vars": {
     "STILL_RPC_BASE": "https://base-rpc.publicnode.com/",
     "STILL_RPC_XRP": "https://honeycluster.io/",
