@@ -276,7 +276,7 @@
 .market-tabs button { position: relative; min-height: 40px; padding: 0 18px; border-radius: 999px; color: #92929c; font-size: 14px; font-weight: 620; transition: color .2s; }
 .market-tabs button[aria-pressed='true'] { color: #fff; }
 .market-arrows { display: flex; gap: 8px; }
-.market-arrows button { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--landing-line); color: #fff; transition: transform .12s var(--ease-out), background .15s; }
+.market-arrows button { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--landing-line); color: #fff; transition: transform var(--press), background .15s; }
 .market-arrows button:active { transform: scale(.92); background: #ffffff10; }
 .market-row { display: grid; grid-auto-flow: column; grid-auto-columns: calc((100% - (var(--per) - 1) * 16px) / var(--per)); gap: 16px; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; padding-bottom: 4px; overscroll-behavior-x: contain; }
 .market-row::-webkit-scrollbar { display: none; }

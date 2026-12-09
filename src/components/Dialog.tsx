@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type InputHTMLAttributes } from 'react'
 import { X } from 'lucide-react'
 import { t, tError } from '../i18n'
+import { checkBounce } from '../bounce'
 
 // Backdrop dim during a drag. ::backdrop doesn't inherit custom props on older iOS Safari, so the drag writes to a shared style rule.
 let dimRule: CSSStyleDeclaration | undefined
@@ -27,6 +28,7 @@ function lockPage() {
   if (document.documentElement.dataset.layout === 'desktop') document.documentElement.style.overflow = 'hidden'
   else Object.assign(document.body.style, { position: 'fixed', top: `-${pageScroll}px`, left: '0', right: '0' })
   stopKeyboard = followKeyboard()
+  checkBounce()
 }
 function unlockPage() {
   if (--pageLocks > 0) return
@@ -37,6 +39,7 @@ function unlockPage() {
   document.documentElement.style.overflow = ''
   stopKeyboard?.()
   stopKeyboard = undefined
+  checkBounce()
 }
 
 // A text field in a sheet has the keyboard up.

@@ -72,8 +72,9 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 
 // Per-IP budgets in Cloudflare's shared rate limiter. Imported-token prices each cost a CoinGecko call, so they get a tight one.
 // So do rates and new swaps with Monero: each one is a call to Exolix, and a real swap takes two.
+// Debug mode passcode tries get the tightest: a few a minute, so it can't be guessed.
 // Same numbers as wrangler.jsonc, used per isolate when the shared limiter errors.
-const limits = { MONERO_LIMIT: 600, PRICE_LIMIT: 30, XMR_SWAP_LIMIT: 20, API_LIMIT: 1200 }
+const limits = { MONERO_LIMIT: 600, PRICE_LIMIT: 30, XMR_SWAP_LIMIT: 20, DEBUG_LIMIT: 5, API_LIMIT: 1200 }
 const fallback = new Map()
 function overFallback(name, client) {
   const now = Date.now()
@@ -87,7 +88,7 @@ async function overLimit(request, env, url) {
   // IPv6 counted per /64, one user's block.
   const client = scrambled(request.headers.get('cf-connecting-ip'))
   const name = isMoneroPath(url.pathname) ? 'MONERO_LIMIT' : url.pathname === '/api/market/token-prices' ? 'PRICE_LIMIT'
-    : /^\/api\/swap\/xmr\/exolix\/(?:rate|trade)$/.test(url.pathname) ? 'XMR_SWAP_LIMIT' : 'API_LIMIT'
+    : /^\/api\/swap\/xmr\/exolix\/(?:rate|trade)$/.test(url.pathname) ? 'XMR_SWAP_LIMIT' : url.pathname === '/api/debug/unlock' ? 'DEBUG_LIMIT' : 'API_LIMIT'
   const limiter = env[name]
   if (!limiter) return overFallback(name, client)
   try { return !(await limiter.limit({ key: client })).success } catch { return overFallback(name, client) }

@@ -11,6 +11,7 @@ import { isMoneroPath, moneroProxy } from './monero.ts'
 import { allowCustomRpc, customRpcChains, restChains, restRoute } from './layer1.ts'
 import * as suiQueryModule from '../node_modules/@mysten/sui/dist/graphql/generated/queries.mjs'
 import { tonapiWallet, tonCached, tonMasterchainInfo, tonSave, tonWalletAddress } from './ton.ts'
+import { checkDebugCode } from './debugAccess.ts'
 
 const evmMethods = new Set([
   'eth_chainId', 'eth_getBalance', 'eth_call', 'eth_estimateGas', 'eth_getBlockByNumber',
@@ -151,6 +152,15 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
   const clientOf = (request: IncomingMessage) => {
     const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim() : ''
     return clientId(forwarded || request.socket.remoteAddress || 'unknown', scramble ??= randomBytes(32))
+  }
+  // Debug mode passcode tries per client: a few every 15 minutes, on top of the worker's shared limit.
+  const debugTries = new Map<string, { count: number; reset: number }>()
+  const tooManyDebugTries = (client: string) => {
+    const now = Date.now()
+    if (debugTries.size > 10_000) for (const [key, entry] of debugTries) if (entry.reset <= now) debugTries.delete(key)
+    const entry = debugTries.get(client)
+    if (!entry || entry.reset <= now) { debugTries.set(client, { count: 1, reset: now + 15 * 60_000 }); return false }
+    return ++entry.count > 10
   }
   const overBudget = (client: string) => {
     const now = Date.now()
@@ -422,6 +432,18 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
       if (reply.body) Readable.fromWeb(reply.body as never).on('error', () => response.destroy()).pipe(response)
       else response.end()
       return
+    }
+    // Debug mode's passcode: right or wrong, nothing else. Only the salted hash in the worker secret knows it.
+    if (path === '/api/debug/unlock') {
+      if (request.method !== 'POST') return fail(405)
+      if (tooManyDebugTries(client)) { response.setHeader('Retry-After', '60'); return fail(429) }
+      let code: unknown
+      try { code = (JSON.parse((await readBody(request, 1024)).toString('utf8')) as { code?: unknown })?.code } catch { return fail(400) }
+      if (typeof code !== 'string' || !code || code.length > 128) return fail(400)
+      const right = await checkDebugCode(env.STILL_DEBUG_CODE, code)
+      if (right === undefined) return fail(503)
+      if (!right) { response.statusCode = 401; return void response.end('{"error":"Wrong passcode"}') }
+      return void response.end('{"ok":true}')
     }
     if (path.startsWith('/api/market/')) {
       const result = path === '/api/market/picks' ? request.method === 'GET' ? await picks.answer() : { status: 405, body: '{"error":"RPC request rejected"}' }

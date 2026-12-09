@@ -5,6 +5,7 @@ import App from './App'
 import { languageReady, t } from './i18n'
 import { installTor } from './tor'
 import { VAULT_KEY } from './storage'
+import { watchBounce } from './bounce'
 
 // Before anything can make a request: with Tor on, every request goes through it.
 installTor()
@@ -26,6 +27,8 @@ applyLayout()
 pointer.addEventListener('change', applyLayout)
 wide.addEventListener('change', applyLayout)
 tablet.addEventListener('change', applyLayout)
+// Page bounce only while the page really scrolls (src/bounce.ts).
+watchBounce()
 
 // iPhone/iPad zoom into fields under 16px on focus and stay zoomed. maximum-scale stops that, iOS still allows pinch zoom.
 if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { randomBytes } from 'node:crypto'
 import { registerHooks } from 'node:module'
 import { after, test } from 'node:test'
 import { Transaction } from '@scure/btc-signer'
@@ -9,6 +10,7 @@ import { decode, encodeForSigning } from 'ripple-binary-codec'
 import { verify } from 'ripple-keypairs'
 import { decodeFunctionData, encodeFunctionResult, erc20Abi, keccak256, parseAbi, parseTransaction, recoverTransactionAddress, toHex } from 'viem'
 import { clientId, createGateway } from '../server/gateway.ts'
+import { checkDebugCode, hashDebugCode } from '../server/debugAccess.ts'
 import { createMarket } from '../server/market.ts'
 import { networks } from '../src/networks.ts'
 
@@ -213,6 +215,45 @@ test('gateway rate-limits each client per minute', async () => {
     assert.deepEqual(statuses.slice(0, 2).map((status) => status !== 429), [true, true])
     assert.equal(statuses[2], 429)
   } finally { small.close() }
+})
+
+test('debug mode passcode: only a salted hash is kept, the server says right or wrong, tries are limited', async () => {
+  // A made up passcode for the test, never the real one.
+  const passcode = `test-${randomBytes(6).toString('hex')}`
+  const secret = await hashDebugCode(passcode)
+  assert.ok(!secret.includes(passcode))
+  assert.match(secret, /^pbkdf2-sha256\$20000\$[\w-]{22}\$[\w-]{43}$/)
+  assert.notEqual(await hashDebugCode(passcode), secret, 'salted: the same passcode never gives the same secret')
+  assert.equal(await checkDebugCode(secret, passcode), true)
+  assert.equal(await checkDebugCode(secret, passcode + 'x'), false)
+  assert.equal(await checkDebugCode(secret, ''), false)
+  for (const broken of [undefined, '', passcode, 'pbkdf2-sha256$1$AAAAAAAAAAAAAAAAAAAAAA$' + 'A'.repeat(43), secret.replace('pbkdf2-sha256', 'sha1')]) assert.equal(await checkDebugCode(broken, passcode), undefined)
+  const serve = async (env) => {
+    const local = createGateway(env, async () => assert.fail('The passcode check never calls a provider'))
+    const server = createServer((request, response) => { void local(request, response, () => response.writeHead(404).end()) })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${server.address().port}/api/debug/unlock`
+    return { server, send: (body, method = 'POST') => fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: method === 'POST' ? JSON.stringify(body) : undefined }) }
+  }
+  const { server, send } = await serve({ STILL_DEBUG_CODE: secret })
+  try {
+    const right = await send({ code: passcode })
+    assert.equal(right.status, 200)
+    assert.deepEqual(await right.json(), { ok: true })
+    const wrong = await send({ code: 'nope' })
+    assert.equal(wrong.status, 401)
+    assert.ok(!(await wrong.text()).includes(passcode))
+    assert.equal((await send({}, 'GET')).status, 405)
+    assert.equal((await send({ code: 7 })).status, 400)
+    assert.equal((await send({ code: 'x'.repeat(129) })).status, 400)
+    // 10 tries per 15 minutes per client, the right passcode included once over.
+    for (let index = 0; index < 6; index++) await send({ code: 'nope' })
+    assert.equal((await send({ code: passcode })).status, 429)
+  } finally { server.close() }
+  // No secret set: locked for everyone, the right passcode too.
+  const unset = await serve({})
+  try { assert.equal((await unset.send({ code: passcode })).status, 503) } finally { unset.server.close() }
 })
 
 test('gateway: providers get the request and nothing about who sent it', async () => {
@@ -1043,7 +1084,7 @@ test('settings changed while locked are caught after unlock, and the sealed copy
   const store = new Map()
   globalThis.localStorage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)), removeItem: (key) => store.delete(key) }
   const { isGuardKey, openGuard, forgetWalletData, readPreferences, refreshPreferences, sameSettings, savePreferences, sealGuard, walletDataSaved } = await import('../src/storage.ts')
-  const mine = { rpc: { 'ethereum-main': 'https://eth.example.com/' }, offline: false, tor: true, slippage: 0, autoLock: 5, protect: true, hide: false, hideAddresses: true, debug: false }
+  const mine = { rpc: { 'ethereum-main': 'https://eth.example.com/' }, offline: false, tor: true, slippage: 0, autoLock: 5, protect: true, hide: false, hideAddresses: true, debug: false, debugAccess: false }
   // Nothing sealed yet, and sealing before the copy was opened does nothing.
   sealGuard('v', mine)
   await walletDataSaved()
@@ -1054,7 +1095,7 @@ test('settings changed while locked are caught after unlock, and the sealed copy
   assert.ok(!store.get('still.guard.v1.v').includes('eth.example.com'))
   forgetWalletData()
   // Locked: someone points Ethereum at their own node, turns Tor, hiding and protection off, opens slippage wide and stops auto-lock.
-  const changed = { rpc: { 'ethereum-main': 'https://evil.example.com/' }, offline: true, tor: false, slippage: 5000, autoLock: 30, protect: false, hide: false, hideAddresses: false, debug: false }
+  const changed = { rpc: { 'ethereum-main': 'https://evil.example.com/' }, offline: true, tor: false, slippage: 5000, autoLock: 30, protect: false, hide: false, hideAddresses: false, debug: false, debugAccess: false }
   const sealed = await openGuard('v', source.activityKey, changed)
   assert.deepEqual(sealed, { ...mine, partial: false })
   assert.ok(!sameSettings(sealed, changed))
@@ -1069,7 +1110,20 @@ test('settings changed while locked are caught after unlock, and the sealed copy
   sealGuard('v', { ...mine, debug: true })
   await walletDataSaved()
   forgetWalletData()
-  assert.equal((await openGuard('v', source.activityKey, changed)).debug, true)
+  const withDebug = await openGuard('v', source.activityKey, changed)
+  assert.equal(withDebug.debug, true)
+  // Debug mode that was on before the passcode came counts as unlocked.
+  assert.equal(withDebug.debugAccess, true)
+  // The passcode unlock is only what the sealed copy says, too.
+  sealGuard('v', { ...mine, debugAccess: true })
+  await walletDataSaved()
+  forgetWalletData()
+  const unlocked = await openGuard('v', source.activityKey, changed)
+  assert.deepEqual([unlocked.debug, unlocked.debugAccess], [false, true])
+  sealGuard('v', mine)
+  await walletDataSaved()
+  forgetWalletData()
+  assert.equal((await openGuard('v', source.activityKey, changed)).debugAccess, false)
   forgetWalletData()
   // A plain copy written from outside, or one sealed with another wallet's key, counts as none.
   const real = store.get('still.guard.v1.v')
@@ -1094,11 +1148,11 @@ test('settings changed while locked are caught after unlock, and the sealed copy
   const short = store.get('still.guard.v1.v')
   forgetWalletData()
   const plain = { ...changed, slippage: 300, autoLock: 30, protect: true, hide: true, hideAddresses: true }
-  assert.deepEqual(await openGuard('v', source.activityKey, plain), { rpc: mine.rpc, offline: false, tor: true, slippage: 300, autoLock: 30, protect: true, hide: true, hideAddresses: true, debug: false, partial: true })
+  assert.deepEqual(await openGuard('v', source.activityKey, plain), { rpc: mine.rpc, offline: false, tor: true, slippage: 300, autoLock: 30, protect: true, hide: true, hideAddresses: true, debug: false, debugAccess: false, partial: true })
   // Once a full copy was sealed, a short one can only be an old one put back from outside: what it leaves out comes back on the safe side,
   // never from the plain settings.
   forgetWalletData()
-  assert.deepEqual(await openGuard('v', source.activityKey, plain, false), { rpc: mine.rpc, offline: false, tor: true, slippage: 0, autoLock: 5, protect: false, hide: false, hideAddresses: false, debug: false, partial: true })
+  assert.deepEqual(await openGuard('v', source.activityKey, plain, false), { rpc: mine.rpc, offline: false, tor: true, slippage: 0, autoLock: 5, protect: false, hide: false, hideAddresses: false, debug: false, debugAccess: false, partial: true })
   forgetWalletData()
   assert.equal((await openGuard('v', source.activityKey, { ...plain, autoLock: 1 }, false)).autoLock, 1)
   // Another tab sealed a copy meanwhile: `fresh` reads storage again instead of what this tab opened before.

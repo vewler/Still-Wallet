@@ -587,7 +587,7 @@ export default function App() {
         {modal.type === 'phrase' && session && <RecoveryPhrase session={session} close={close} />}
         {modal.type === 'contacts' && session && <Contacts contacts={wallet.contacts} edit={wallet.editContact} networks={displayedNetworks} close={close} />}
         {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} tor={tor} address={session.addresses.ethereum} initialLink={modal.link} />}
-        {modal.type === 'debug' && session && <DebugSheet on={wallet.debug} environment={preferences.environment} layout={wallet.layout} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
+        {modal.type === 'debug' && session && <DebugSheet on={wallet.debug} access={wallet.debugAccess} unlock={wallet.unlockDebug} environment={preferences.environment} layout={wallet.layout} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
         {modal.type === 'slippage' && <SlippageDialog current={preferences.slippage} close={close} save={(value) => { if (wallet.update({ slippage: value })) { closeSheet(); notify(value ? 'Custom slippage saved' : 'Custom slippage removed') } }} />}
         {modal.type === 'password' && session && <ChangePassword session={session} close={close} done={() => { closeSheet(); notify('Password changed') }} />}
         {modal.type === 'remove' && session && <RemoveWallet session={session} close={close} removed={() => { wallet.removed(); toLanding(); notify('Wallet deleted') }} />}

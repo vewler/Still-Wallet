@@ -4,6 +4,7 @@ import { clearDebugData, openDebugData, saveDebugData, type ActivityItem } from 
 import type { Prices, Quote } from './rpc'
 import { t } from './i18n'
 import { sendAll } from './fees'
+import { api } from './api'
 
 /** Debug mode: made up balances and transfers for trying the app. Nothing here signs, broadcasts or touches the vault.
  *  Saved encrypted with the wallet key and only read after unlock, so it can't be turned on or changed from outside the wallet.
@@ -277,3 +278,12 @@ export function debugReceive(asset: string, text: string, addresses?: Addresses)
 }
 
 export const isDebugItem = (item: ActivityItem) => item.hash.startsWith('debug-')
+
+/** Debug mode is for devs and testers: the Still server checks the passcode, it is never in this code. Throws when it's wrong. */
+export async function checkDebugPasscode(code: string) {
+  const response = await fetch(api('/api/debug/unlock'), {
+    method: 'POST', credentials: 'omit', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
+  }).catch(() => undefined)
+  if (response?.ok) return
+  throw new Error(response?.status === 401 ? 'Wrong passcode.' : response?.status === 429 ? 'Too many tries. Wait a minute and try again.' : 'Couldn’t check the passcode. Try again.')
+}

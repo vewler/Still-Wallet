@@ -1,15 +1,19 @@
 import { useState, type FormEvent } from 'react'
+import { flushSync } from 'react-dom'
+import { LoaderCircle, LockKeyhole } from 'lucide-react'
 import { arrangeAssets, type AssetLayout } from '../assets'
 import { formatAmount, type Environment } from '../networks'
 import { t } from '../i18n'
 import { Coin, TokenIcon } from './Icons'
-import { Dialog, ErrorSlot, Slot } from './Dialog'
+import { Dialog, ErrorSlot, PasswordInput, Slot } from './Dialog'
 import { Picker } from './Picker'
 import { debugAmount } from '../debug'
 
 /** Settings > Debug mode: fake balances to look at and fake transfers to walk through. */
-export function DebugSheet({ on, environment, layout, toggle, setBalance, receive, close }: {
+export function DebugSheet({ on, access, unlock, environment, layout, toggle, setBalance, receive, close }: {
   on: boolean; environment: Environment; layout: AssetLayout; close: () => void
+  /** The passcode was entered on this device. Until then the sheet only asks for it. */
+  access: boolean; unlock: (code: string, cleared: () => void) => Promise<void>
   toggle: (on: boolean) => void; setBalance: (asset: string, amount: string) => void; receive: (asset: string, amount: string) => void
 }) {
   const arranged = arrangeAssets(environment, layout)
@@ -21,6 +25,24 @@ export function DebugSheet({ on, environment, layout, toggle, setBalance, receiv
   const [amount, setAmount] = useState('')
   const [error, setError] = useState('')
   const [tries, setTries] = useState(0)
+
+  const [code, setCode] = useState('')
+  const [codeError, setCodeError] = useState('')
+  const [codeTries, setCodeTries] = useState(0)
+  const [checking, setChecking] = useState(false)
+
+  async function enter(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (checking || !code.trim()) return
+    setChecking(true)
+    try { await unlock(code.trim(), () => flushSync(() => { setCode(''); setCodeError('') })) }
+    catch (problem) {
+      // A wrong passcode clears the field, like a wrong password.
+      setCode('')
+      setCodeError(problem instanceof Error ? problem.message : 'Couldn’t check the passcode. Try again.')
+      setCodeTries((count) => count + 1)
+    } finally { setChecking(false) }
+  }
 
   function save(id: string) {
     const text = editing[id]
@@ -35,8 +57,16 @@ export function DebugSheet({ on, environment, layout, toggle, setBalance, receiv
     catch (problem) { setError(problem instanceof Error ? problem.message : 'Enter an amount greater than zero.'); setTries((count) => count + 1) }
   }
 
-  return <Dialog title={t('Debug mode')} close={close}>
-    <div className="form">
+  return <Dialog title={t('Debug mode')} close={close} busy={checking}>
+    {/* One block: the passcode form and the settings take turns in the same place, with no gap for the one that's closed. */}
+    <div>
+    <Slot open={!access} className="debug-slot"><form className="form" autoComplete="off" onSubmit={enter} noValidate>
+      <p className="field-note">{t('Debug mode is for developers and testers. Enter the passcode to use it.')}</p>
+      <label className={codeError === 'Wrong passcode.' ? 'field field--wrong' : 'field'}>{t('Passcode')}<PasswordInput value={code} onChange={(event) => { setCode(event.target.value); setCodeError('') }} autoFocus={!access} maxLength={128} /></label>
+      <ErrorSlot error={codeError} attempt={codeTries} />
+      <button className="button primary wide" type="submit" disabled={checking || !code.trim()}>{checking ? <LoaderCircle size={17} className="spin" /> : <LockKeyhole size={17} />}<span key={String(checking)} className="label-swap">{checking ? t('Checking…') : t('Unlock')}</span></button>
+    </form></Slot>
+    <Slot open={access} className="debug-slot"><div className="form">
       <div className="group">
         <div className="row"><span className="row-text"><strong>{t('Debug mode')}</strong><small>{t('Fake balances and transfers. Nothing is signed or sent.')}</small></span>
           <button className="toggle" type="button" role="switch" aria-label={t('Debug mode')} aria-checked={on} onClick={() => toggle(!on)}><span /></button>
@@ -65,6 +95,7 @@ export function DebugSheet({ on, environment, layout, toggle, setBalance, receiv
         </form>
         <p className="field-note">{t('Turning debug mode off deletes the fake balances and activity.')}</p>
       </div></Slot>
+    </div></Slot>
     </div>
   </Dialog>
 }
