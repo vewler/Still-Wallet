@@ -343,7 +343,7 @@ export function Swap({ quote, everything: swapAll, balanceOf, from, customSlippa
       <Picker label={t('Max slippage')} value={slippage} onChange={setSlippage} options={[...[0, 50, 100, 200, 300].map((value) => ({ value, label: value ? `${value / 100}%` : t('Auto'), sub: !value ? t('Picked for each swap') : value < 100 ? t('May fail when prices move') : value > 100 ? t('Fills more often, can cost more') : t('Standard') })),
         ...(customSlippage ? [{ value: -1, label: `${t('Custom')} ${customSlippage / 100}%`, sub: t('Set in Settings') }] : [])]} />
     </div></Slot>
-    <Glide><p key={monero ? 'xmr' : String(uniswap)} className="field-note">{monero ? t('Exolix handles Monero swaps. It may pause your swap and ask you to verify your identity or show where your funds came from.') : uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. The new coins land in this wallet, usually within a few minutes.')}</p></Glide>
+    <Glide><p key={monero ? 'xmr' : String(uniswap)} className="field-note">{monero ? t('Exolix handles Monero swaps. It may pause your swap and ask you to verify your identity or show where your funds came from.') : uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. It screens every swap, keeps your wallet addresses and may delay or block a swap it flags.')}</p></Glide>
   </TransactionDialog>
 }
 
