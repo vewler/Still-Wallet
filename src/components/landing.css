@@ -15,6 +15,9 @@
   background: #050505;
   overflow-x: clip;
   animation: page-fade-in .2s ease-out backwards;
+  /* Room for the fixed header (bar height + its 1px line) */
+  --landing-head: 72px;
+  padding-top: calc(var(--landing-head) + 1px + env(safe-area-inset-top));
 }
 
 .landing-container {
@@ -22,9 +25,9 @@
   margin: 0 auto;
 }
 
-/* Header */
+/* Header: fixed, not sticky, so it stays put while the page bounces at the ends (sticky moves with the bounce) */
 .landing-header {
-  position: sticky; top: 0; z-index: 10;
+  position: fixed; top: 0; left: 0; right: 0; z-index: 10;
   padding-top: env(safe-area-inset-top);
   background: color-mix(in srgb, #050505 52%, transparent);
   backdrop-filter: saturate(180%) blur(16px);
@@ -32,7 +35,7 @@
   transition: background .3s, border-color .3s, box-shadow .3s;
 }
 .landing-header.is-scrolled { background: color-mix(in srgb, #050505 60%, transparent); border-color: #ffffff12; box-shadow: 0 10px 40px #0008; }
-.landing-header-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 72px; }
+.landing-header-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: var(--landing-head); }
 .landing-brand { display: inline-flex; align-items: center; min-height: 44px; }
 .landing-brand img { width: 30px; height: 30px; }
 .landing-brand strong { font-size: 30px; }
@@ -212,7 +215,7 @@
 }
 
 @media (max-width: 640px), (pointer: coarse) and (max-height: 599px) {
-  .landing-header-inner { min-height: 62px; }
+  .landing { --landing-head: 62px; }
   .landing-brand img { width: 25px; height: 25px; }
   .landing-brand strong { font-size: 26px; }
   .landing-nav-link { display: none; }

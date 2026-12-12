@@ -214,7 +214,7 @@ export function SettingsPage({ languageFailed, contacts, openContacts, importTok
   phrase: () => void
   changePassword: () => void
   toggleTor: () => void
-  /** Confirm before leaving for the ow2 About page or Discord. */
+  /** Confirm before leaving for the Still About page or Discord. */
   leave: (to: 'about' | 'discord') => void
 }) {
   const tor = useSyncExternalStore(subscribeTor, torStatus)

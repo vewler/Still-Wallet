@@ -11,7 +11,7 @@ import { isMoneroPath, moneroProxy } from './monero.ts'
 import { allowCustomRpc, customRpcChains, restChains, restRoute } from './layer1.ts'
 import * as suiQueryModule from '../node_modules/@mysten/sui/dist/graphql/generated/queries.mjs'
 import { tonapiWallet, tonCached, tonMasterchainInfo, tonSave, tonWalletAddress } from './ton.ts'
-import { checkDebugCode } from './debugAccess.ts'
+import { afterDebugTry, checkDebugCode, debugBlocked, debugLockRules, memoryDebugLocks, signDebugAccess, type DebugLockStore } from './debugAccess.ts'
 
 const evmMethods = new Set([
   'eth_chainId', 'eth_getBalance', 'eth_call', 'eth_estimateGas', 'eth_getBlockByNumber',
@@ -126,7 +126,7 @@ function allowRpc(methods: Set<string>, body: string) {
   return payload as { id?: unknown; method: string }
 }
 
-export function createGateway(env = process.env, fetchUpstream = fetch, picksStore?: PicksStore) {
+export function createGateway(env = process.env, fetchUpstream = fetch, picksStore?: PicksStore, debugLockStore?: DebugLockStore) {
   const market = createMarket(env, fetchUpstream)
   const picks = createPicks(market, picksStore)
   const endpoints = new Map(Object.values(networks).map((network) => {
@@ -153,14 +153,18 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim() : ''
     return clientId(forwarded || request.socket.remoteAddress || 'unknown', scramble ??= randomBytes(32))
   }
-  // Debug mode passcode tries per client: a few every 15 minutes, on top of the worker's shared limit.
-  const debugTries = new Map<string, { count: number; reset: number }>()
-  const tooManyDebugTries = (client: string) => {
-    const now = Date.now()
-    if (debugTries.size > 10_000) for (const [key, entry] of debugTries) if (entry.reset <= now) debugTries.delete(key)
-    const entry = debugTries.get(client)
-    if (!entry || entry.reset <= now) { debugTries.set(client, { count: 1, reset: now + 15 * 60_000 }); return false }
-    return ++entry.count > 10
+  // Debug mode passcode: wrong tries per client, in memory and, on the worker, in a store that outlives this instance.
+  const debugMemory = memoryDebugLocks()
+  const debugLock = async (client: string) => {
+    const [mine, kept] = await Promise.all([debugMemory.get(client), debugLockStore?.get(client).catch(() => undefined)])
+    // Whichever knows more: a block from either counts, and the higher wrong count.
+    if (!kept) return mine
+    if (!mine) return kept
+    return { wrong: Math.max(mine.wrong, kept.wrong), last: Math.max(mine.last, kept.last), until: Math.max(mine.until, kept.until) }
+  }
+  const saveDebugLock = async (client: string, lock: ReturnType<typeof afterDebugTry>) => {
+    await debugMemory.set(client, lock)
+    await debugLockStore?.set(client, lock).catch(() => {})
   }
   const overBudget = (client: string) => {
     const now = Date.now()
@@ -227,7 +231,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     }
   }
 
-  // Swaps with Monero go through Exolix (NEAR Intents can't route XMR): no key needed, no ID asked unless its checks flag the coins.
+  // Swaps with Monero go through Exolix (NEAR Intents can't route XMR): no key needed. Exolix may pause a swap and ask for ID or where the funds came from.
   // Proxied like the rest: Exolix never sees the user's IP. Only Still's fields in their shapes, replies cut to what Still reads.
   const decimal = /^\d{1,20}(?:\.\d{1,18})?$/
   const wallet = /^[\w:.-]{20,200}$/
@@ -434,16 +438,27 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
       return
     }
     // Debug mode's passcode: right or wrong, nothing else. Only the salted hash in the worker secret knows it.
+    // A right one gets a signature for that wallet (see signDebugAccess). 5 wrong in a row block that client for 10 minutes.
     if (path === '/api/debug/unlock') {
       if (request.method !== 'POST') return fail(405)
-      if (tooManyDebugTries(client)) { response.setHeader('Retry-After', '60'); return fail(429) }
-      let code: unknown
-      try { code = (JSON.parse((await readBody(request, 1024)).toString('utf8')) as { code?: unknown })?.code } catch { return fail(400) }
-      if (typeof code !== 'string' || !code || code.length > 128) return fail(400)
-      const right = await checkDebugCode(env.STILL_DEBUG_CODE, code)
-      if (right === undefined) return fail(503)
+      // The worker passes one scrambled ID per address per day, the same on every instance: blocks are kept by that, so they hold
+      // across instances. Elsewhere it's this process's own scramble (kept in memory only).
+      const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim() : ''
+      const locked = forwarded ? clientId(forwarded, 'still/debug-lock/1') : client
+      const blocked = () => { response.setHeader('Retry-After', String(debugLockRules.wait / 1000)); fail(429) }
+      if (debugBlocked(await debugLock(locked))) return blocked()
+      let body: { code?: unknown; vault?: unknown }
+      try { body = JSON.parse((await readBody(request, 1024)).toString('utf8')) ?? {} } catch { return fail(400) }
+      const { code, vault } = body
+      if (typeof code !== 'string' || !code || code.length > 128 || typeof vault !== 'string' || !/^[\da-f]{64}$/.test(vault)) return fail(400)
+      const secret = env.STILL_DEBUG_CODE
+      const right = await checkDebugCode(secret, code)
+      if (right === undefined || !secret) return fail(503)
+      // Read again: tries sent at the same moment all count.
+      const lock = afterDebugTry(await debugLock(locked), right)
+      await saveDebugLock(locked, lock)
       if (!right) { response.statusCode = 401; return void response.end('{"error":"Wrong passcode"}') }
-      return void response.end('{"ok":true}')
+      return void response.end(JSON.stringify({ ok: true, token: signDebugAccess(secret, vault) }))
     }
     if (path.startsWith('/api/market/')) {
       const result = path === '/api/market/picks' ? request.method === 'GET' ? await picks.answer() : { status: 405, body: '{"error":"RPC request rejected"}' }

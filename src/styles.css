@@ -1091,8 +1091,9 @@ svg.unlocking { overflow: visible; }
   body { background: var(--bg); }
   .app { display: grid; grid-template-columns: 168px minmax(0, 1fr); max-width: none; border: 0; }
   .tabbar { display: none; }
+  /* Sidebar and header are fixed, not sticky, so they stay put while the page bounces at the ends */
   .sidebar {
-    position: sticky; top: 0; display: flex; flex-direction: column; gap: 28px; height: 100dvh;
+    position: fixed; top: 0; bottom: 0; left: 0; width: 168px; display: flex; flex-direction: column; gap: 28px;
     padding: 22px 14px; background: var(--surface); border-right: 1px solid var(--stroke);
   }
   .sidebar-brand { padding: 4px 10px; }
@@ -1102,7 +1103,8 @@ svg.unlocking { overflow: visible; }
   &:where(:not([data-touch])) .side-nav a:hover { background: var(--card); color: var(--text); }
   .side-nav a[aria-current='page'] { background: var(--card); color: var(--text); }
   .side-nav a[aria-current='page'] svg { color: var(--blue); }
-  .app-header { height: 76px; padding: 0 40px; border-bottom: 1px solid var(--stroke); }
+  .app-body { grid-column: 2; padding-top: 76px; }
+  .app-header { position: fixed; top: 0; left: 168px; right: 0; height: 76px; padding: 0 40px; border-bottom: 1px solid var(--stroke); }
   .app-main { width: 100%; max-width: 1120px; margin: 0 auto; padding: 32px 40px 48px; }
   /* Pages use the full content width */
   .page { max-width: none; }
@@ -1143,11 +1145,11 @@ svg.unlocking { overflow: visible; }
 @media (max-width: 675px) {
 :root[data-layout='desktop'] {
   .app { grid-template-columns: 72px minmax(0, 1fr); }
-  .sidebar { padding: 22px 10px; align-items: center; }
+  .sidebar { width: 72px; padding: 22px 10px; align-items: center; }
   .sidebar-brand { padding: 4px 0; }
   .sidebar-brand .brand strong, .side-nav a span { display: none; }
   .side-nav a { justify-content: center; width: 48px; padding: 0; }
-  .app-header { padding: 0 16px; }
+  .app-header { left: 72px; padding: 0 16px; }
   .app-main { padding: 20px 16px 32px; }
   .home { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'summary' 'tokens' 'side' 'note'; }
   .summary { padding: 24px 20px; }
@@ -1170,7 +1172,8 @@ svg.unlocking { overflow: visible; }
 :root[data-layout='desktop'] {
   --content-max: 1440px;
   .app-main { max-width: var(--content-max); }
-  .app-header { padding-inline: max(40px, calc((100% - var(--content-max)) / 2 + 40px)); }
+  /* Fixed header: 100% is the window, minus the 168px sidebar = the content column */
+  .app-header { padding-inline: max(40px, calc((100% - 168px - var(--content-max)) / 2 + 40px)); }
 }
 /* One column Home (up to 999px): header icons sit right above the Tokens refresh + manage buttons, same gap and right edge */
 @media (max-width: 999px) {

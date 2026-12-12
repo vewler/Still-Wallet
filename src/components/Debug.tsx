@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
 import { flushSync } from 'react-dom'
 import { LoaderCircle, LockKeyhole } from 'lucide-react'
-import { arrangeAssets, type AssetLayout } from '../assets'
-import { formatAmount, type Environment } from '../networks'
+import { arrangeAssets, type Asset, type AssetLayout } from '../assets'
+import { cleanAmount, formatAmount, type Environment } from '../networks'
+import type { Prices } from '../rpc'
 import { t } from '../i18n'
 import { Coin, TokenIcon } from './Icons'
 import { Dialog, ErrorSlot, PasswordInput, Slot } from './Dialog'
@@ -10,8 +11,10 @@ import { Picker } from './Picker'
 import { debugAmount } from '../debug'
 
 /** Settings > Debug mode: fake balances to look at and fake transfers to walk through. */
-export function DebugSheet({ on, access, unlock, environment, layout, toggle, setBalance, receive, close }: {
+export function DebugSheet({ on, access, unlock, environment, layout, prices, currency, toggle, setBalance, receive, close }: {
   on: boolean; environment: Environment; layout: AssetLayout; close: () => void
+  /** Prices in the user's currency: amounts here are typed in USD and turned into coins with them. */
+  prices: Prices; currency: string
   /** The passcode was entered on this device. Until then the sheet only asks for it. */
   access: boolean; unlock: (code: string, cleared: () => void) => Promise<void>
   toggle: (on: boolean) => void; setBalance: (asset: string, amount: string) => void; receive: (asset: string, amount: string) => void
@@ -23,8 +26,26 @@ export function DebugSheet({ on, access, unlock, environment, layout, toggle, se
   const [editing, setEditing] = useState<Record<string, string>>({})
   const [incoming, setIncoming] = useState(coins[0]?.id ?? '')
   const [amount, setAmount] = useState('')
+  const incomingAsset = everything.find((entry) => entry.id === incoming)
   const [error, setError] = useState('')
   const [tries, setTries] = useState(0)
+
+  // USD per coin. Other currencies go through USDC's price. No price known: the field stays in coins.
+  const dollar = currency === 'usd' ? 1 : prices['usd-coin']
+  const usd = (asset: Asset) => { const price = prices[asset.priceId]; return price && dollar ? price / dollar : 0 }
+  const toCoins = (asset: Asset, text: string) => {
+    const price = usd(asset)
+    if (!price) return text
+    const coins = Number(cleanAmount(text)) / price
+    return coins.toFixed(Math.min(asset.decimals, 20))
+  }
+  const shownValue = (asset: Asset) => {
+    const coins = formatAmount(debugAmount(asset.id), asset.decimals)
+    const price = usd(asset)
+    if (!price) return coins
+    const value = Number(coins) * price
+    return value ? value.toFixed(2) : '0'
+  }
 
   const [code, setCode] = useState('')
   const [codeError, setCodeError] = useState('')
@@ -44,16 +65,17 @@ export function DebugSheet({ on, access, unlock, environment, layout, toggle, se
     } finally { setChecking(false) }
   }
 
-  function save(id: string) {
+  function save(asset: Asset) {
+    const id = asset.id
     const text = editing[id]
     if (text === undefined) return
-    try { setBalance(id, text.trim() || '0') } catch { /* Not a number: the old amount comes back. */ }
+    try { setBalance(id, toCoins(asset, text.trim() || '0')) } catch { /* Not a number: the old amount comes back. */ }
     setEditing(({ [id]: _, ...rest }) => rest)
   }
 
   function addIncoming(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    try { receive(incoming, amount); setAmount(''); setError('') }
+    try { receive(incoming, incomingAsset ? toCoins(incomingAsset, amount) : amount); setAmount(''); setError('') }
     catch (problem) { setError(problem instanceof Error ? problem.message : 'Enter an amount greater than zero.'); setTries((count) => count + 1) }
   }
 
@@ -78,10 +100,10 @@ export function DebugSheet({ on, access, unlock, environment, layout, toggle, se
           {coins.map((asset) => <label className="row" key={asset.id}>
             {asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} />}
             <span className="row-text"><strong>{asset.symbol}</strong><small>{asset.name}</small></span>
-            <input className="debug-amount" inputMode="decimal" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={36} aria-label={t('Amount in {symbol}', { symbol: asset.symbol })}
-              value={editing[asset.id] ?? formatAmount(debugAmount(asset.id), asset.decimals)}
+            <input className="debug-amount" inputMode="decimal" autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={36} aria-label={t('Amount in {symbol}', { symbol: usd(asset) ? 'USD' : asset.symbol })}
+              value={editing[asset.id] ?? shownValue(asset)}
               onChange={(event) => setEditing((current) => ({ ...current, [asset.id]: event.target.value }))}
-              onBlur={() => save(asset.id)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} />
+              onBlur={() => save(asset)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} />
           </label>)}
         </div>
         <p className="group-label">{t('Fake receive')}</p>
@@ -89,7 +111,7 @@ export function DebugSheet({ on, access, unlock, environment, layout, toggle, se
           <div className="field"><span>{t('Asset')}</span>
             <Picker label={t('Asset')} value={incoming} onChange={setIncoming} search={t('Search tokens')} empty={t('No tokens found')} more={t('Search to find more tokens')} priority={coins.map((asset) => asset.id)} options={everything.map((asset) => ({ value: asset.id, label: asset.symbol, sub: asset.name, icon: asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} /> }))} />
           </div>
-          <label className="field">{t('Amount')}<input name="amount" inputMode="decimal" autoComplete="off" autoCorrect="off" placeholder="0.00" value={amount} onChange={(event) => { setAmount(event.target.value); setError('') }} maxLength={36} /></label>
+          <label className="field">{t('Amount in {symbol}', { symbol: incomingAsset && !usd(incomingAsset) ? incomingAsset.symbol : 'USD' })}<input name="amount" inputMode="decimal" autoComplete="off" autoCorrect="off" placeholder="0.00" value={amount} onChange={(event) => { setAmount(event.target.value); setError('') }} maxLength={36} /></label>
           <ErrorSlot error={error} attempt={tries} />
           <button className="button secondary wide" type="submit" disabled={!amount.trim() || !incoming}>{t('Add incoming transfer')}</button>
         </form>

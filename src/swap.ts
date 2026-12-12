@@ -216,7 +216,7 @@ export async function quoteCrossSwap(addresses: Addresses, sellId: string, buyId
   } satisfies Quote
 }
 
-/** Swaps with Monero: NEAR Intents can't route XMR, so these go through Exolix, which asks for no ID unless its checks flag the coins.
+/** Swaps with Monero: NEAR Intents can't route XMR, so these go through Exolix, which may pause a swap and ask for ID or where the funds came from.
  *  Same shape as a swap between networks: send the coins to a one-time deposit address, the swapped coins land in this wallet. */
 export const moneroSwapNetwork: NetworkId = 'monero-main'
 const moneroTokens = new Set(['USDT', 'USDC'])

@@ -343,7 +343,7 @@ export function Swap({ quote, everything: swapAll, balanceOf, from, customSlippa
       <Picker label={t('Max slippage')} value={slippage} onChange={setSlippage} options={[...[0, 50, 100, 200, 300].map((value) => ({ value, label: value ? `${value / 100}%` : t('Auto'), sub: !value ? t('Picked for each swap') : value < 100 ? t('May fail when prices move') : value > 100 ? t('Fills more often, can cost more') : t('Standard') })),
         ...(customSlippage ? [{ value: -1, label: `${t('Custom')} ${customSlippage / 100}%`, sub: t('Set in Settings') }] : [])]} />
     </div></Slot>
-    <Glide><p key={monero ? 'xmr' : String(uniswap)} className="field-note">{monero ? t('Swaps with Monero go through Exolix, which asks for no ID. If its checks flag the coins, Exolix can hold the swap and ask where they came from.') : uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. The new coins land in this wallet, usually within a few minutes.')}</p></Glide>
+    <Glide><p key={monero ? 'xmr' : String(uniswap)} className="field-note">{monero ? t('Exolix handles Monero swaps. It may pause your swap and ask you to verify your identity or show where your funds came from.') : uniswap ? t('Swaps on the same network use Uniswap v2. Liquidity varies by pair and amount.') : t('Swaps between networks use NEAR Intents. The new coins land in this wallet, usually within a few minutes.')}</p></Glide>
   </TransactionDialog>
 }
 
@@ -437,7 +437,7 @@ function TransactionDialog({ title, close, prepare, submit, finished, device, co
         {review.receive && <>
           <div><dt>{t('Estimated receive')}</dt><dd>{review.receive.amount} {review.receive.symbol}{review.receive.network ? ` · ${review.receive.network}` : ''}</dd></div>
           {review.receive.exchange ? <>
-            <div><dt>{t('Exchange')}</dt><dd>{review.receive.exchange} · {t('No ID check')}</dd></div>
+            <div><dt>{t('Exchange')}</dt><dd>{review.receive.exchange}</dd></div>
             <div><dt>{t('Rate')}</dt><dd>{review.receive.floating ? t('Floats until your coins arrive') : t('Fixed')}</dd></div>
           </> : <div><dt>{t('Minimum receive ({slippage} slippage)', { slippage: `${review.receive.auto ? t('Auto') + ' ' : ''}${(review.receive.slippage ?? 100) / 100}%` })}</dt><dd>{review.receive.minimum} {review.receive.symbol}</dd></div>}
           {tested && <div><dt>{t('Test run receive')}</dt><dd>{tested.text}</dd></div>}

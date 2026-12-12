@@ -12,7 +12,8 @@ import type { Balance } from './components/Overview'
 import { t } from './i18n'
 import { setTor, torOn, torSaved } from './tor'
 import { afterPrompts, prompting } from './prompts'
-import { checkDebugPasscode, closeDebug, debugOn, debugReceive, debugSend, debugState, debugSubmit, debugSwap, debugWallet, isDebugQuote, openDebug, setDebug, setDebugBalance, setDebugHidden, setDebugWallet, subscribeDebug } from './debug'
+import { closeDebug, debugOn, debugReceive, debugSend, debugState, debugSubmit, debugSwap, debugWallet, isDebugQuote, openDebug, setDebug, setDebugBalance, setDebugHidden, setDebugWallet, subscribeDebug } from './debug'
+import { checkDebugPasscode, validDebugToken } from './debugAccess'
 
 const PRICE_CACHE = 'still.prices.v1'
 function readPriceCache(currency: string): { prices: Prices; changes: Prices } {
@@ -82,10 +83,17 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   const [switching, setSwitching] = useState<string>()
   // Whether debug mode is on is part of the sealed settings copy. The vault whose made up money is open, per unlock.
   const debugSealed = useRef(false)
-  // The debug mode passcode was entered on this device, also sealed. State too, so Settings shows the right sheet.
-  const debugAccess = useRef(false)
+  // The server's signature from the debug mode passcode, also sealed, checked against this vault on every unlock. State too, so Settings shows the right sheet.
+  const debugToken = useRef('')
   const [debugUnlocked, setDebugUnlocked] = useState(false)
-  const setDebugAccess = (on: boolean) => { debugAccess.current = on; setDebugUnlocked(on) }
+  /** Only a signature the server made for this vault counts. Without one debug mode can't be on. */
+  const setDebugAccess = (token: string, vault = active.current?.vault ?? '') => {
+    const valid = validDebugToken(token, vault)
+    debugToken.current = valid ? token : ''
+    setDebugUnlocked(valid)
+    if (!valid) debugSealed.current = false
+    return valid
+  }
   const debugOpened = useRef<string | undefined>(undefined)
   // Something about the saved settings needs a tap from the user, see checkSettings.
   const [settingsNotice, setSettingsNotice] = useState<{ kind: 'custom' | 'reset'; networks: string[] }>()
@@ -141,7 +149,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     active.current = undefined
     closeDebug()
     debugSealed.current = false
-    setDebugAccess(false)
+    setDebugAccess('')
     debugOpened.current = undefined
     setSettingsNotice(undefined)
     following.current++
@@ -608,12 +616,12 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   /** The settings a sealed copy is kept of, as they are in this tab. */
   const guarded = (): GuardedSettings => {
     const prefs = currentPreferences.current
-    return { rpc: prefs.rpc, offline: prefs.offline, tor: torOn(), slippage: prefs.slippage ?? 0, autoLock: prefs.autoLock, protect: prefs.protect, hide: prefs.hide, hideAddresses: prefs.hideAddresses, debug: debugSealed.current, debugAccess: debugAccess.current }
+    return { rpc: prefs.rpc, offline: prefs.offline, tor: torOn(), slippage: prefs.slippage ?? 0, autoLock: prefs.autoLock, protect: prefs.protect, hide: prefs.hide, hideAddresses: prefs.hideAddresses, debug: debugSealed.current, debugToken: debugToken.current }
   }
 
   /** Makes this tab and the saved settings match `value`. */
   function applySettings(value: GuardedSettings) {
-    const { tor, debug: _debug, debugAccess: _access, slippage, ...rest } = value
+    const { tor, debug: _debug, debugToken: _token, slippage, ...rest } = value
     if (tor !== torOn() || tor !== torSaved()) {
       setTor(tor)
       if (moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
@@ -630,7 +638,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const vault = await import('./vault')
     // What's saved, not what this tab remembers: another tab of Still may have changed and sealed settings meanwhile.
     const stored = readPreferences()
-    const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false, debugAccess: false }
+    const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false, debugToken: '' }
     const marker = await vault.settingsMarker(value.vault, value.root).catch(() => 'unknown' as const)
     // A wallet from before settings were sealed in full: the plain ones are all there is to go by, once.
     const legacy = marker === 'first' || (marker === 'unknown' && vault.firstRunsOpen())
@@ -647,7 +655,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       // An older Still sealed fewer settings: the ones it left out are as untested as on a first run.
       const first = partial ? firstRun(copy) : { settings: copy, reset: false }
       debugSealed.current = copy.debug
-      setDebugAccess(copy.debugAccess)
+      // Debug mode on without a valid signature (an old build, a copied flag, an old passcode): off, and its made up money goes.
+      setDebugAccess(copy.debugToken, value.vault)
       const tampered = !sameSettings(copy, saved)
       if (tampered || first.reset || !sameSettings(first.settings, guarded())) applySettings(first.settings)
       if (tampered) {
@@ -660,7 +669,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     } else if (marker === 'new' || marker === 'first') {
       // A wallet made in this visit, or one from before the sealed copy existed.
       debugSealed.current = false
-      setDebugAccess(false)
+      setDebugAccess('')
       const first = firstRun(saved)
       const custom = Object.keys(saved.rpc) as NetworkId[]
       if (custom.length) {
@@ -685,8 +694,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       // The sealed copy is gone though this wallet had one, so none of the plain settings can be trusted: back to the safe side.
       // Tor stays on when it's on. When it's off nobody can say whether it was, so the dialog asks the user to look before requests go out again.
       debugSealed.current = false
-      setDebugAccess(false)
-      const safe: GuardedSettings = { rpc: {}, offline: true, tor: saved.tor, slippage: 0, autoLock: saved.autoLock > 5 ? 5 : saved.autoLock, protect: false, hide: false, hideAddresses: false, debug: false, debugAccess: false }
+      setDebugAccess('')
+      const safe: GuardedSettings = { rpc: {}, offline: true, tor: saved.tor, slippage: 0, autoLock: saved.autoLock > 5 ? 5 : saved.autoLock, protect: false, hide: false, hideAddresses: false, debug: false, debugToken: '' }
       applySettings(safe)
       sealGuard(value.vault, guarded())
       changed = true
@@ -730,7 +739,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   /** Debug mode on or off, from Settings. The sealed settings copy remembers it. */
   function toggleDebug(on: boolean) {
     const wallet = active.current
-    if (!wallet || (on && !debugAccess.current && !import.meta.env.DEV)) return
+    if (!wallet || (on && !validDebugToken(debugToken.current, wallet.vault) && !import.meta.env.DEV)) return
     debugSealed.current = on
     setDebug(on)
     sealGuard(wallet.vault, guarded())
@@ -740,11 +749,13 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   async function unlockDebug(code: string, cleared?: () => void) {
     const wallet = active.current
     if (!wallet) return
-    await checkDebugPasscode(code)
+    // Paused means no requests, this one too.
+    if (currentPreferences.current.offline) throw new Error('Network requests are paused in Settings.')
+    const token = await checkDebugPasscode(code, wallet.vault)
     if (active.current?.vault !== wallet.vault) return
     // The sheet empties its field first, so the passcode isn't left in the page once the form is gone.
     cleared?.()
-    setDebugAccess(true)
+    setDebugAccess(token, wallet.vault)
     sealGuard(wallet.vault, guarded())
   }
 
@@ -807,13 +818,13 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       if (wait) await new Promise((done) => setTimeout(done, wait))
       if (run !== following.current || active.current !== wallet || held.current) return
       const stored = readPreferences()
-      const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false, debugAccess: false }
+      const saved: GuardedSettings = { rpc: stored.rpc, offline: stored.offline, tor: torSaved(), slippage: stored.slippage ?? 0, autoLock: stored.autoLock, protect: stored.protect, hide: stored.hide, hideAddresses: stored.hideAddresses, debug: false, debugToken: '' }
       const sealed = await openGuard(wallet.vault, wallet.activityKey, saved, false, true).catch(() => undefined)
       if (run !== following.current || active.current !== wallet || held.current) return
       if (!sealed || !sameSettings(sealed, saved)) continue
       // Sealed by a tab that has the wallet open: follow it, Tor and the debug switch included, so this tab seals the same next time.
       debugSealed.current = sealed.debug
-      setDebugAccess(sealed.debugAccess)
+      setDebugAccess(sealed.debugToken, wallet.vault)
       const rerouted = sealed.tor !== torOn()
       if (rerouted) {
         setTor(sealed.tor)

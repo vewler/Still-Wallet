@@ -403,11 +403,11 @@ export type GuardedSettings = NetworkSettings & {
   hideAddresses: boolean
   /** Debug mode is on for this vault. Only the sealed copy says so, there is no plain one. */
   debug: boolean
-  /** The debug mode passcode was entered right on this device for this vault. Sealed only, like `debug`. */
-  debugAccess: boolean
+  /** The server's signature from when the debug mode passcode was entered on this device ('' = never). Sealed only, like `debug`. */
+  debugToken: string
 }
-const settingsText = (value: Omit<GuardedSettings, 'debug' | 'debugAccess'>) => JSON.stringify([Object.entries(value.rpc).sort(([a], [b]) => a < b ? -1 : 1), value.offline, value.tor, value.slippage, value.autoLock, value.protect, value.hide, value.hideAddresses])
-export const sameSettings = (a: Omit<GuardedSettings, 'debug' | 'debugAccess'>, b: Omit<GuardedSettings, 'debug' | 'debugAccess'>) => settingsText(a) === settingsText(b)
+const settingsText = (value: Omit<GuardedSettings, 'debug' | 'debugToken'>) => JSON.stringify([Object.entries(value.rpc).sort(([a], [b]) => a < b ? -1 : 1), value.offline, value.tor, value.slippage, value.autoLock, value.protect, value.hide, value.hideAddresses])
+export const sameSettings = (a: Omit<GuardedSettings, 'debug' | 'debugToken'>, b: Omit<GuardedSettings, 'debug' | 'debugToken'>) => settingsText(a) === settingsText(b)
 
 /**
  * After unlock: the sealed settings. Undefined when nothing readable is sealed.
@@ -427,8 +427,7 @@ export async function openGuard(vault: string, key: CryptoKey, current: GuardedS
     hide: missing('hide') ? fill && current.hide : value.hide === true,
     hideAddresses: missing('hideAddresses') ? fill && current.hideAddresses : value.hideAddresses === true,
     debug: value.debug === true,
-    // Debug mode that was already on before the passcode came counts as unlocked.
-    debugAccess: value.debugAccess === true || value.debug === true,
+    debugToken: typeof value.debugToken === 'string' && value.debugToken.length <= 100 ? value.debugToken : '',
     partial: (['slippage', 'autoLock', 'protect', 'hide', 'hideAddresses'] as const).some(missing),
   }
 }

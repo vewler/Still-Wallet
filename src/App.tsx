@@ -18,6 +18,7 @@ import { Landing, discord } from './components/Landing'
 import { credits, dataSources, supporters, team } from './credits'
 import { ManageCoins } from './components/Manage'
 import { ImportToken } from './components/ImportToken'
+import { pageHeads, type PageHead } from './pageMeta'
 import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy, TermsPage } from './components/Privacy'
 import { edgeScroll } from './edgeScroll'
 import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, afterSheetBack, closeAnimated, keepOnTop, onSheetEntry, raiseNote, resetPageScroll, sheetBack, sheetEntryTaken, sheetsClosing } from './components/Dialog'
@@ -105,20 +106,12 @@ function currentRoute(): Route {
   if (name === 'wallet') return 'home'
   return navigation.find(({ id }) => id === name && id !== 'overview')?.id ?? 'notfound'
 }
-// Per-page title, description and canonical for search. Home keeps what index.html ships.
-const homeMeta = { title: document.title, description: document.querySelector('meta[name="description"]')?.getAttribute('content') ?? '' }
-const pageMeta: Partial<Record<Route, { title: string; description: string; path: string }>> = {
-  landing: { ...homeMeta, path: '/' },
-  about: { ...homeMeta, path: '/' },
-  privacy: { title: 'Still Wallet', description: 'Still Wallet has no sign-up, analytics or trackers. Your wallet data stays on your device.', path: '/privacy' },
-  terms: { title: 'Still Wallet', description: 'The terms for using Still Wallet, a self-custody crypto wallet.', path: '/terms' },
-  credits: { title: 'Still Wallet', description: 'The people and open-source projects behind Still Wallet.', path: '/credits' },
-  faq: { title: 'Still Wallet', description: 'Answers to common questions about Still Wallet, a self-custody crypto wallet.', path: '/faq' },
-}
+// Per-page title, description and canonical for search (the worker already serves them, this keeps them right on in-app moves).
+const pageMeta: Partial<Record<Route, PageHead>> = pageHeads
 function applyMeta(route: Route) {
   const meta = pageMeta[route]
-  document.title = meta ? t(meta.title) : homeMeta.title
-  document.querySelector('meta[name="description"]')?.setAttribute('content', meta ? t(meta.description) : homeMeta.description)
+  document.title = t((meta ?? pageHeads.landing).title)
+  document.querySelector('meta[name="description"]')?.setAttribute('content', t((meta ?? pageHeads.landing).description))
   document.querySelector('link[rel="canonical"]')?.setAttribute('href', `https://stillwallet.net${meta?.path ?? '/'}`)
   // Wallet screens are not for search results.
   let robots = document.querySelector<HTMLMetaElement>('meta[name="robots"]')
@@ -562,7 +555,7 @@ export default function App() {
         </Dialog>}
         {modal.type === 'leave' && <Dialog title={modal.to === 'discord' ? t('Open Discord?') : t('Leave the wallet?')} close={close}>
           <div className="form"><span className="empty-icon">{modal.to === 'discord' ? <ExternalLink size={24} /> : <Info size={24} />}</span>
-            <p className="dialog-intro dialog-intro--center">{modal.to === 'discord' ? t('This opens the ow2 Discord in a new tab, outside Still Wallet.') : t('This takes you to the ow2 About page.')}</p>
+            <p className="dialog-intro dialog-intro--center">{modal.to === 'discord' ? t('This opens the ow2 Discord in a new tab, outside Still Wallet.') : t('This takes you to the Still About page.')}</p>
             <div className="two-actions"><button className="button primary" onClick={closeSheet} autoFocus>{t('Cancel')}</button><button className="button secondary" onClick={() => {
               if (modal.to === 'discord') { window.open(discord, '_blank', 'noopener,noreferrer'); closeSheet() }
               else { closeSheet(); window.setTimeout(() => { go('about') }, 280) }
@@ -587,7 +580,7 @@ export default function App() {
         {modal.type === 'phrase' && session && <RecoveryPhrase session={session} close={close} />}
         {modal.type === 'contacts' && session && <Contacts contacts={wallet.contacts} edit={wallet.editContact} networks={displayedNetworks} close={close} />}
         {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} tor={tor} address={session.addresses.ethereum} initialLink={modal.link} />}
-        {modal.type === 'debug' && session && <DebugSheet on={wallet.debug} access={wallet.debugAccess} unlock={wallet.unlockDebug} environment={preferences.environment} layout={wallet.layout} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
+        {modal.type === 'debug' && session && <DebugSheet on={wallet.debug} access={wallet.debugAccess} unlock={wallet.unlockDebug} environment={preferences.environment} layout={wallet.layout} prices={wallet.prices} currency={preferences.currency} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
         {modal.type === 'slippage' && <SlippageDialog current={preferences.slippage} close={close} save={(value) => { if (wallet.update({ slippage: value })) { closeSheet(); notify(value ? 'Custom slippage saved' : 'Custom slippage removed') } }} />}
         {modal.type === 'password' && session && <ChangePassword session={session} close={close} done={() => { closeSheet(); notify('Password changed') }} />}
         {modal.type === 'remove' && session && <RemoveWallet session={session} close={close} removed={() => { wallet.removed(); toLanding(); notify('Wallet deleted') }} />}
