@@ -691,8 +691,6 @@ const dictionary: Record<string, string> = {
   "These terms apply when you use Still Wallet (“Still”) at stillwallet.net. By using Still you agree to them. If you don’t agree, please don’t use it.": "이 약관은 stillwallet.net에서 Still Wallet(“Still”)을 사용할 때 적용됩니다. Still을 사용하면 이 약관에 동의하는 것입니다. 동의하지 않으면 사용하지 마세요.",
   "What Still is": "Still이란",
   "Still is a self-custody crypto wallet that runs in your browser, made by ow2 and developed by vewler. There is no sign-up and no account. Still never holds your coins, keys or recovery phrase, so we can’t move, freeze or recover your funds.": "Still은 브라우저에서 실행되는 셀프 커스터디 암호화폐 지갑으로, ow2가 만들고 vewler가 개발합니다. 가입도 계정도 없습니다. Still은 코인, 키, 복구 문구를 절대 보관하지 않기 때문에 저희는 자산을 옮기거나 동결하거나 복구할 수 없습니다.",
-  "Still is still in testing": "Still은 아직 테스트 중입니다",
-  "Still is still being tested and can have bugs. Don’t put a lot of money in it, only amounts you can afford to lose.": "Still은 아직 테스트 중이라 버그가 있을 수 있습니다. 큰돈은 넣지 말고 잃어도 괜찮은 금액만 넣으세요.",
   "Your keys are your responsibility": "키는 직접 책임져야 합니다",
   "You alone keep your recovery phrase and password safe. Anyone with your recovery phrase can take your funds, and if you lose it nobody can get your wallet back. Write it down on paper and keep it private.": "복구 문구와 비밀번호를 안전하게 지키는 건 오직 본인의 몫입니다. 복구 문구를 가진 사람은 누구나 자산을 가져갈 수 있고, 잃어버리면 아무도 지갑을 되찾아 줄 수 없습니다. 종이에 적어 두고 남에게 보여 주지 마세요.",
   "Transactions are final": "거래는 되돌릴 수 없습니다",

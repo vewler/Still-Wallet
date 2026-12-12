@@ -693,8 +693,6 @@ const dictionary: Record<string, string> = {
   "These terms apply when you use Still Wallet (“Still”) at stillwallet.net. By using Still you agree to them. If you don’t agree, please don’t use it.": "当你在 stillwallet.net 使用 Still Wallet（“Still”）时，适用本条款。使用 Still 即表示你同意这些条款。如果你不同意，请不要使用。",
   "What Still is": "Still 是什么",
   "Still is a self-custody crypto wallet that runs in your browser, made by ow2 and developed by vewler. There is no sign-up and no account. Still never holds your coins, keys or recovery phrase, so we can’t move, freeze or recover your funds.": "Still 是一款在浏览器中运行的自托管加密钱包，由 ow2 制作、vewler 开发。无需注册，没有账户。Still 从不保管你的币、密钥或助记词，因此我们无法转移、冻结或找回你的资产。",
-  "Still is still in testing": "Still 仍在测试中",
-  "Still is still being tested and can have bugs. Don’t put a lot of money in it, only amounts you can afford to lose.": "Still 仍在测试，可能存在 bug。不要放太多钱，只放你能承受损失的金额。",
   "Your keys are your responsibility": "你的密钥由你负责",
   "You alone keep your recovery phrase and password safe. Anyone with your recovery phrase can take your funds, and if you lose it nobody can get your wallet back. Write it down on paper and keep it private.": "只有你负责保管好自己的助记词和密码。任何拿到你助记词的人都能转走你的资产，一旦丢失，没有人能帮你找回钱包。请把它写在纸上并妥善保密。",
   "Transactions are final": "交易不可撤销",

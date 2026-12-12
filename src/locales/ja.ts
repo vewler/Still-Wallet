@@ -692,8 +692,6 @@ const dictionary: Record<string, string> = {
   "These terms apply when you use Still Wallet (“Still”) at stillwallet.net. By using Still you agree to them. If you don’t agree, please don’t use it.": "この規約は、stillwallet.net で Still Wallet（「Still」）を使うときに適用されます。Still を使うことで、この規約に同意したものとみなされます。同意できない場合は使わないでください。",
   "What Still is": "Still について",
   "Still is a self-custody crypto wallet that runs in your browser, made by ow2 and developed by vewler. There is no sign-up and no account. Still never holds your coins, keys or recovery phrase, so we can’t move, freeze or recover your funds.": "Still はブラウザで動くセルフカストディの暗号資産ウォレットで、ow2 が作り、vewler が開発しています。登録もアカウントもありません。Still があなたのコイン、鍵、リカバリーフレーズを預かることはないため、私たちが資産を移動、凍結、復元することはできません。",
-  "Still is still in testing": "Still はまだテスト中です",
-  "Still is still being tested and can have bugs. Don’t put a lot of money in it, only amounts you can afford to lose.": "Still はまだテスト中で、不具合がある可能性があります。大きな金額は入れず、失っても困らない額だけにしてください。",
   "Your keys are your responsibility": "鍵の管理はあなたの責任です",
   "You alone keep your recovery phrase and password safe. Anyone with your recovery phrase can take your funds, and if you lose it nobody can get your wallet back. Write it down on paper and keep it private.": "リカバリーフレーズとパスワードを安全に保管するのはあなただけです。リカバリーフレーズを知っている人は誰でも資産を持ち出せます。なくした場合、誰もウォレットを取り戻せません。紙に書き、人に見せないでください。",
   "Transactions are final": "取引は取り消せません",

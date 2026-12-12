@@ -90,7 +90,6 @@ const termsUpdated = new Date('2026-12-09T12:00:00Z')
 
 const terms: [heading: string, body: string][] = [
   ['What Still is', 'Still is a self-custody crypto wallet that runs in your browser, made by ow2 and developed by vewler. There is no sign-up and no account. Still never holds your coins, keys or recovery phrase, so we can’t move, freeze or recover your funds.'],
-  ['Still is still in testing', 'Still is still being tested and can have bugs. Don’t put a lot of money in it, only amounts you can afford to lose.'],
   ['Your keys are your responsibility', 'You alone keep your recovery phrase and password safe. Anyone with your recovery phrase can take your funds, and if you lose it nobody can get your wallet back. Write it down on paper and keep it private.'],
   ['Transactions are final', 'You check and sign every transaction yourself. Transactions on a blockchain can’t be reversed, so always check the address, network and amount before you send. You pay the network fee. Still adds no fee of its own.'],
   ['Swaps', 'Swaps run through services we don’t run: NEAR Intents for swaps between coins and networks, Exolix for swaps with Monero, and Uniswap for some swaps on the same network. Prices can move between the quote and the swap, and these services can be slow, fail or refuse a swap. NEAR Intents screens every swap and may delay or block a swap it flags. Exolix may pause your swap and ask you to verify your identity or show where your funds came from.'],
