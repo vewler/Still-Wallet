@@ -94,7 +94,7 @@ function AmountField({ label, amount, setAmount, pick, setPick, decimals, balanc
   }
   const none = balance === undefined || balance <= 0n
   return <div className="field">
-    <span className="amount-head"><label htmlFor="transfer-amount">{label}</label>
+    <span className="amount-head"><label key={label} htmlFor="transfer-amount" className="text-fade">{label}</label>
       <span className="amount-picks">
         {([25, 50] as const).map((value) => <button key={value} type="button" className={pick === value ? 'amount-pick amount-pick--on' : 'amount-pick'} disabled={none} onClick={() => choose(value)}>{percent(value)}</button>)}
         <button type="button" className={pick === 'max' ? 'amount-pick amount-pick--on' : 'amount-pick'} disabled={!everything && none} onClick={() => choose('max')}>
@@ -125,6 +125,9 @@ export function Receive({ initial, initialAsset, networks, addresses, hideAddres
   // Hide addresses: each network's address stays dots until its eye is tapped, for as long as the sheet is open.
   const [revealed, setRevealed] = useState<Set<NetworkId>>(() => new Set())
   const [toggled, setToggled] = useState(false)
+  // After a network switch the address, its label and note fade in fresh instead of swapping in place.
+  const [switched, setSwitched] = useState(false)
+  const fresh = switched ? 'text-fade' : undefined
   const visible = !hideAddresses || revealed.has(selected.id)
   const toggleShown = () => {
     setToggled(true)
@@ -167,15 +170,17 @@ export function Receive({ initial, initialAsset, networks, addresses, hideAddres
 
   return <Dialog title={t('Receive')} close={close}>
     <div className="form form--flow">
-      <NetworkField networks={networks} selected={selected} change={(network) => { setSelected(network); setAsset(network.id) }} />
-      <Slot open={tokens.some((token) => token.network === selected.id)}><AssetField label="Asset" network={selected} value={asset} change={setAsset} /></Slot>
-      <div className={visible ? 'qr-wrap' : 'qr-wrap qr-wrap--hidden'}>{qr?.address === address && qr.image ? <img src={qr.image} alt={visible ? t('QR code for your {network} address', { network: selected.name }) : ''} width="196" height="196" /> : <span>{qr?.address === address ? t('QR code unavailable') : t('Preparing QR code…')}</span>}</div>
-      <label className="field">{t('Your {network} address', { network: selected.name })}<span className={hideAddresses ? 'address-input address-input--eye' : 'address-input'}>
+      <NetworkField networks={networks} selected={selected} change={(network) => { setSelected(network); setAsset(network.id); setSwitched(true) }} />
+      <Slot open={tokens.some((token) => token.network === selected.id)}><AssetField label="Asset" network={selected} value={asset} change={(id) => { setAsset(id); setSwitched(true) }} /></Slot>
+      <div className={visible ? 'qr-wrap' : 'qr-wrap qr-wrap--hidden'}>{qr?.address === address && qr.image ? <img key={address} src={qr.image} alt={visible ? t('QR code for your {network} address', { network: selected.name }) : ''} width="196" height="196" />
+        // The old network's code blurs at once (never scannable for the wrong network) and fades out while the new one is drawn.
+        : <>{qr?.image && <img key={qr.address} className="qr-old" src={qr.image} alt="" width="196" height="196" />}<span>{qr?.address === address ? t('QR code unavailable') : t('Preparing QR code…')}</span></>}</div>
+      <label className="field"><span key={selected.id} className={fresh}>{t('Your {network} address', { network: selected.name })}</span><span className={hideAddresses ? 'address-input address-input--eye' : 'address-input'}>
         {/* A block, not a one line field: long addresses wrap so the whole thing can be read and compared. */}
-        <span key={visible ? 'shown' : 'hidden'} className={`address-text ${visible ? 'mono address-field' : 'address-field address-hidden'}${toggled ? ' text-fade' : ''}`}>{visible ? address : t('Hidden')}</span>
+        <span key={visible ? address : 'hidden'} className={`address-text ${visible ? 'mono address-field' : 'address-field address-hidden'}${toggled || switched ? ' text-fade' : ''}`}>{visible ? address : t('Hidden')}</span>
         {hideAddresses && <RevealButton shown={visible} toggle={toggleShown} />}
       </span></label>
-      <Glide><p className="field-note">{selected.chain === 'xrp' ? t('Use the XRP Ledger. This wallet receives XRP without a destination tag. A new address needs the ledger’s current account reserve to activate.') : selected.chain === 'bitcoin' ? t('Send BTC on the Bitcoin network to this native SegWit (bc1) address.') : selected.chain === 'litecoin' ? t('Send LTC on the Litecoin network to this native SegWit (ltc1) address.') : selected.chain === 'dogecoin' ? t('Send DOGE on the Dogecoin network to this address.') : selected.chain === 'bitcoincash' ? t('Send BCH on the Bitcoin Cash network to this CashAddr address.') : selected.chain === 'dash' ? t('Send DASH on the Dash network to this address.') : selected.chain === 'zcash' ? t('Send ZEC to this transparent (t1) address. Shielded wallets can send here too, the coins arrive unshielded.') : selected.chain === 'kaspa' ? t('Send KAS on the Kaspa network to this address.') : selected.chain === 'tron' ? t('Use the Tron network (TRC-20 for tokens) to receive {symbol}. Sending tokens from Still needs some TRX for fees.', { symbol: tokenById(asset)?.symbol ?? 'TRX' }) : selected.chain === 'monero' ? t('Send XMR on the Monero network. Your view key scans new blocks on this device, incoming XMR shows after a refresh and unlocks after 10 blocks, about 20 minutes.') : t('Use {network} to receive {symbol}.', { network: `${selected.name} ${selected.label}`, symbol: tokenById(asset)?.symbol ?? selected.symbol })}</p></Glide>
+      <Glide><p key={`${selected.id}-${asset}`} className={fresh ? 'field-note text-fade' : 'field-note'}>{selected.chain === 'xrp' ? t('Use the XRP Ledger. This wallet receives XRP without a destination tag. A new address needs the ledger’s current account reserve to activate.') : selected.chain === 'bitcoin' ? t('Send BTC on the Bitcoin network to this native SegWit (bc1) address.') : selected.chain === 'litecoin' ? t('Send LTC on the Litecoin network to this native SegWit (ltc1) address.') : selected.chain === 'dogecoin' ? t('Send DOGE on the Dogecoin network to this address.') : selected.chain === 'bitcoincash' ? t('Send BCH on the Bitcoin Cash network to this CashAddr address.') : selected.chain === 'dash' ? t('Send DASH on the Dash network to this address.') : selected.chain === 'zcash' ? t('Send ZEC to this transparent (t1) address. Shielded wallets can send here too, the coins arrive unshielded.') : selected.chain === 'kaspa' ? t('Send KAS on the Kaspa network to this address.') : selected.chain === 'tron' ? t('Use the Tron network (TRC-20 for tokens) to receive {symbol}. Sending tokens from Still needs some TRX for fees.', { symbol: tokenById(asset)?.symbol ?? 'TRX' }) : selected.chain === 'monero' ? t('Send XMR on the Monero network. Your view key scans new blocks on this device, incoming XMR shows after a refresh and unlocks after 10 blocks, about 20 minutes.') : t('Use {network} to receive {symbol}.', { network: `${selected.name} ${selected.label}`, symbol: tokenById(asset)?.symbol ?? selected.symbol })}</p></Glide>
       <button className="button primary wide" onClick={async () => {
         try {
           await copyText(address)

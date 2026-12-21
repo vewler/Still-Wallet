@@ -41,8 +41,8 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; min-height: 100dvh; background: var(--bg); }
-/* Extension popup (popup.html). The browser sizes the popup to the page, 800×600 at most. */
-html[data-popup] { width: 380px; height: 600px; }
+/* Extension popup (popup.html). The browser sizes the popup to the page, 800×600 at most: full height, as wide as other wallet popups. */
+html[data-popup] { width: 360px; height: 600px; }
 /* No text selection in the UI (incl. top-layer sheets). Fields and addresses stay selectable. */
 html, body, dialog, dialog * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 input, textarea, [contenteditable], .mono, dialog :is(input, textarea, [contenteditable], .mono) { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
@@ -484,6 +484,9 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .emoji-grid button { aspect-ratio: 1; border-radius: var(--r); background: var(--card); font-size: 22px; border: 1px solid transparent; }
 
 .attempts-left { color: var(--danger); font-size: 13px; }
+.notes-stack { display: flex; flex-direction: column; gap: 14px; }
+.notes-stack > .error-slot { --slot-gap: 0px; }
+.lock-card .notes-stack { width: 100%; }
 .last-try { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 12px 14px; border-radius: var(--r); background: #ff6b6b1f; color: #ffb3b3; font-size: 13px; line-height: 1.45; text-align: left; }
 .last-try svg { flex: none; margin-top: 1px; color: var(--danger); }
 .last-try strong { display: block; color: var(--danger); font-size: 15px; }
@@ -500,6 +503,9 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 @keyframes pop-in { from { opacity: 0; transform: scale(.96); } }
 .app { animation: fade-in .3s ease-out backwards; }
 .home, .page { animation: rise-in .32s var(--ease-out) backwards; }
+/* Page titles sit on the same line on every page (Activity, Settings, Networks), so on a page switch they only fade: this cancels the page's 8px rise, same time and ease. */
+.page > .page-title { animation: rise-hold .32s var(--ease-out) backwards; }
+@keyframes rise-hold { from { transform: translateY(-8px); } }
 .summary { animation: pop-in .36s var(--ease-out) backwards; }
 .tokens .token-list > *, .home .actions > * { animation: rise-in .34s var(--ease-out) backwards; }
 .tokens .token-list > :nth-child(2) { animation-delay: 40ms; }
@@ -520,7 +526,10 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 /* Long totals shrink to fit on narrow phones */
 .hero-amount .balance-amount { font-size: min(1em, calc((min(100vw, var(--app-width)) - 48px) / (var(--chars) * .6))); }
 .lock-card { animation: rise-in .4s var(--ease-out) backwards; }
-.lock-card .attempts-left, .lock-card .last-try, .lock-card .notice { animation: pop-in .22s var(--ease-out) backwards; }
+/* Tries left and Last try pop in on the lock screen and in the landing unlock sheet alike. */
+.attempts-left, .last-try, .lock-card .notice { animation: pop-in .22s var(--ease-out) backwards; }
+/* A new tries count in the same spot just fades in (the first one pops in with its row). */
+.attempts-left.attempts-left--next { animation: fade-in .2s ease-out backwards; }
 .dialog[open]::backdrop { animation: fade-in .2s ease-out; }
 .password-rules li { transition: color .2s; }
 .emoji-grid button { transition: transform var(--press), border-color .15s, background .15s; }
@@ -613,6 +622,10 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .setup-done strong { font-size: 17px; font-weight: 700; }
 .setup-done p { color: var(--muted); font-size: 15px; }
 .qr-wrap img { animation: fade-in .2s ease-out backwards; }
+/* Network switch: the old code blurs at once and fades, "Preparing" only shows if drawing the new one takes a moment */
+.qr-wrap > * { grid-area: 1 / 1; }
+.qr-wrap img.qr-old { filter: blur(18px); animation: fade-out .2s ease-out forwards; }
+.qr-wrap > span { animation: fade-in .2s ease-out .25s backwards; }
 
 /* Switches animate themselves, no press scale on the row */
 .row:has(> .toggle), .row:has(> .toggle):active { transform: none !important; }
@@ -623,7 +636,8 @@ fieldset.form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .segmented button:active, .emoji-tabs button:active { transform: scale(.96); }
 .segmented button, .emoji-tabs button { transition: background .2s, color .2s, transform var(--press); }
 .text-link, .landing-nav-link, .landing-brand, .landing-community, .landing-footer a { transition: opacity .12s ease, color .15s, background .15s; }
-.text-link:active, .landing-nav-link:active, .landing-brand:active, .landing-community:active, .landing-footer a:active { opacity: .6; }
+/* Mouse only: on touch a tap gives no pressed highlight (project rule). */
+@media (hover: hover) and (pointer: fine) { :is(.text-link, .landing-nav-link, .landing-brand, .landing-community, .landing-footer a):active { opacity: .6; } }
 
 /* Sheets scroll vertically only (slide-ins and focus rings poke out sideways) */
 .dialog { overflow-x: hidden; overscroll-behavior-x: none; }
@@ -663,7 +677,9 @@ button.text-link { padding: 0; }
 .manage-row .coin, .manage-row .coin--token { width: 36px; height: 36px; }
 .manage-row.is-dragging { position: relative; z-index: 1; background: var(--card-hover); box-shadow: 0 10px 30px #0008; }
 .grip { display: grid; place-items: center; width: 28px; height: 40px; color: var(--quiet); cursor: grab; touch-action: none; }
-.grip:active { cursor: grabbing; color: var(--text); }
+.grip:active { cursor: grabbing; }
+/* Mouse only: on touch the handle doesn't light up while held (no pressed highlights on touch). */
+@media (hover: hover) and (pointer: fine) { .grip:active { color: var(--text); } }
 .manage-actions { display: flex; gap: 2px; }
 .manage-remove { color: var(--danger); }
 .manage-add { display: grid; place-items: center; width: 34px; height: 34px; color: var(--muted); }
@@ -701,9 +717,9 @@ button.text-link { padding: 0; }
 .sparkline--up .sparkline-area { fill: #3ddc8414; }
 .sparkline--down .sparkline-line { stroke: var(--danger); }
 .sparkline--down .sparkline-area { fill: #ff6b6b14; }
-.chart-loading { height: 110px; border-radius: 12px; background: linear-gradient(90deg, var(--card), var(--card-hover), var(--card)); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
+.chart-loading { height: 110px; border-radius: 12px; background: linear-gradient(90deg, var(--card), var(--card-hover), var(--card)); background-size: 200% 100%; animation: shimmer 1.2s linear infinite, fade-in .2s ease-out; }
 @keyframes shimmer { to { background-position: -200% 0; } }
-.chart-empty { display: grid; place-items: center; height: 110px; color: var(--muted); font-size: 13px; }
+.chart-empty { display: grid; place-items: center; height: 110px; color: var(--muted); font-size: 13px; animation: fade-in .2s ease-out; }
 /* Whole card opens the full chart */
 .chart-card { position: relative; transition: background .15s, transform var(--press); }
 .chart-hit { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
@@ -821,11 +837,15 @@ button.text-link { padding: 0; }
 .picker--compact .picker-list li { min-height: 38px; }
 
 /* Inline validation message (see main.tsx) */
-.field[data-error] input, .field[data-error] textarea { border-color: var(--danger); }
+.field[data-error]:not([data-error-out]) input, .field[data-error]:not([data-error-out]) textarea { border-color: var(--danger); }
 .field[data-error]::after { content: attr(data-error); display: block; color: #ffb3b3; font-size: 13px; font-weight: 400; animation: shake .4s ease, fade-in .15s ease; }
 /* Same error again: no fade, only the shake replays. */
 .field[data-error].field--shake-a::after { animation: shake-a .4s ease; }
 .field[data-error].field--shake-b::after { animation: shake-b .4s ease; }
+/* Typing clears it: fades out while main.tsx closes its row. 'measure' hides it for one read of the closed height. */
+.field[data-error][data-error-out]::after { animation: field-error-out .15s ease forwards; }
+.field[data-error][data-error-out='measure']::after { display: none; }
+@keyframes field-error-out { to { opacity: 0; } }
 @keyframes shake-a { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
 @keyframes shake-b { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
 /* Touch targets 44px+ on phones */
@@ -843,7 +863,14 @@ button.text-link { padding: 0; }
 /* Lock screen: big mark, name under it */
 .brand--stacked { flex-direction: column; align-items: center; gap: clamp(10px, 2vh, 20px); }
 .brand--stacked { --mark: clamp(72px, 16vh, 168px); }
-.brand--stacked img { width: var(--mark); height: var(--mark); }
+.brand--stacked img, .brand--stacked svg { width: var(--mark); height: var(--mark); }
+/* Extension setup: waves out from the speaker, then the × draws in. */
+.setup-wave { opacity: 0; transform-box: view-box; transform-origin: 300px 256px; animation: setup-wave .9s ease-out .1s forwards; }
+.setup-wave--far { animation-delay: .22s; }
+.setup-x { stroke-dasharray: 1; stroke-dashoffset: 1; animation: setup-draw .24s var(--ease-out) .95s forwards; }
+.setup-x--second { animation-delay: 1.07s; }
+@keyframes setup-wave { 0% { opacity: 0; transform: scale(.85); } 35% { opacity: 1; transform: none; } 70% { opacity: 1; } 100% { opacity: 0; transform: scale(1.04); } }
+@keyframes setup-draw { to { stroke-dashoffset: 0; } }
 /* "Still Wallet" matches the visible mark width (96% of the image box). Inter at this weight/tracking is ~4.62x the font size wide. */
 .brand--stacked strong { font-size: calc(var(--mark) * .2077); font-weight: 720; letter-spacing: -.045em; white-space: nowrap; }
 /* Dragging: dividers follow the live order (Manage.tsx). Line above every row but the top one, none on the lifted row. */
@@ -993,12 +1020,12 @@ div.manage-row:not(.is-sorting) { transition: background .15s, box-shadow .2s; }
 /* Range picker eases in just after the title */
 .charts-page .charts-range { animation: fade-in .15s ease-out 40ms backwards; }
 /* Error fields stay red, no blue focus ring behind */
-.field[data-error] :is(input, textarea):focus, .field.field--wrong :is(input, textarea):focus { border-color: var(--danger); }
+.field[data-error]:not([data-error-out]) :is(input, textarea):focus, .field.field--wrong :is(input, textarea):focus { border-color: var(--danger); }
 .lock-card.lock-card--swap { animation: pane-up .34s var(--ease-out) backwards; }
 /* Steps come up from the bottom both ways, never from the side (user rule). */
 .lock-card.lock-card--back { animation-name: pane-up; }
-/* Every step's title sits on the same line, so it only crossfades: this cancels the card's rise (same time and ease), the card's fade still plays. */
-.lock-card.lock-card--swap > h1 { animation: pane-hold .34s var(--ease-out) backwards; }
+/* Every step's title and intro sit on the same lines, so they only crossfade: this cancels the card's rise (same time and ease), the card's fade still plays. */
+.lock-card.lock-card--swap > :is(h1, .dialog-intro) { animation: pane-hold .34s var(--ease-out) backwards; }
 @keyframes pane-hold { from { transform: translateY(-22px); } }
 /* Lock form <-> forgot menu: no slide. Blue button stays put, everything else just fades. */
 .lock-card.lock-card--quiet { animation: none; }
@@ -1187,6 +1214,13 @@ svg.unlocking { overflow: visible; }
   .charts-actions { gap: 6px; }
   .charts-page .charts-range { grid-template-columns: repeat(4, minmax(36px, auto)); }
   .charts-page .charts-range button { padding: 0 6px; }
+}
+/* 320px phones: the title row fit 9px too wide and pushed the whole page sideways */
+@media (max-width: 359px) {
+  .charts-page .page-title { gap: 8px; }
+  .charts-page .page-title h1 { font-size: 24px; }
+  .charts-page .charts-range { grid-template-columns: repeat(4, minmax(32px, auto)); }
+  .charts-page .charts-range button { padding: 0 4px; }
 }
 /* Refresh button fades gray and back */
 .refresh-button--pulled { transition: transform .14s var(--ease-out), background .15s, color .15s, opacity .2s ease; }

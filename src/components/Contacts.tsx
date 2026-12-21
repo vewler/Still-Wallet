@@ -27,7 +27,9 @@ export function findContact(contacts: Contact[], network: Network, address: stri
 }
 
 export function ContactAvatar({ contact, large = false }: { contact: Pick<Contact, 'name' | 'emoji'>; large?: boolean }) {
-  return <span className={`wallet-emoji contact-avatar${large ? ' wallet-emoji--large' : ''}${contact.emoji ? '' : ' contact-avatar--letter'}`} aria-hidden="true">{contact.emoji ?? (Array.from(contact.name.trim())[0]?.toUpperCase() || '?')}</span>
+  const shown = contact.emoji ?? (Array.from(contact.name.trim())[0]?.toUpperCase() || '?')
+  // Keyed so a new emoji or first letter pops in like the sheet's first one, instead of swapping in place.
+  return <span key={shown} className={`wallet-emoji contact-avatar${large ? ' wallet-emoji--large' : ''}${contact.emoji ? '' : ' contact-avatar--letter'}`} aria-hidden="true">{shown}</span>
 }
 
 const newId = () => crypto.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
@@ -80,6 +82,7 @@ export function Contacts({ contacts, edit, networks, close }: { contacts: Contac
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const current = editing && editing !== 'new' ? editing : undefined
+  const hideAddresses = useAddressesHidden()
 
   function open(contact?: Contact) {
     setValue(contact ? { name: contact.name, emoji: contact.emoji, address: contact.address, network: contact.network } : { name: '', address: '', network: networks[0].id })
@@ -126,7 +129,6 @@ export function Contacts({ contacts, edit, networks, close }: { contacts: Contac
     </form>
   </Dialog>
 
-  const hideAddresses = useAddressesHidden()
   const sorted = [...contacts].sort((a, b) => a.name.localeCompare(b.name))
   return <Dialog title={t('Address book')} step="list" close={close}>
     {sorted.length ? <ul className="wallet-list contact-list">

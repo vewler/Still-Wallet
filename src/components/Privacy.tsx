@@ -21,7 +21,7 @@ function useScrolledHeader() {
 }
 import { t, tx, useLanguage } from '../i18n'
 
-const updated = 'December 9, 2026'
+const updated = 'December 17, 2026'
 
 /** Privacy policy. Keep in sync with what the app does. */
 export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
@@ -70,6 +70,9 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
 
       <h2>Hosting and offline use</h2>
       <p>The server that delivers the Still app files may keep standard access logs (such as IP address and time of request), as almost every website does. Still installs a service worker so it can load offline. It only caches the app’s own files.</p>
+
+      <h2>Browser extension</h2>
+      <p>The Still extension for Chrome, Brave and other Chromium browsers is the same app with every file inside the extension. It keeps the data listed above in the extension’s own storage on your device, and its network requests go to the Still host at stillwallet.net, the same as the website’s. When you move an open wallet from the toolbar popup to the side panel, the popup leaves it in the browser’s session storage for up to ten seconds so the panel opens without your password. That storage is kept in memory only, never written to disk, can only be read by the extension itself and is cleared when the browser closes. The extension has no service worker, doesn’t read the pages you visit and doesn’t see which sites you open.</p>
 
       <h2>Your responsibility and no warranty</h2>
       <p>You alone control your wallet. Keep your recovery phrase safe: anyone who has it can take your funds, and without it lost access can’t be restored. Still is open-source software provided “as is”, without warranty of any kind, under the MIT License. It hasn’t had an independent security audit. ow2 and its contributors aren’t liable for lost funds, mistaken transfers, network fees or third-party services. Still is not a bank or exchange and doesn’t give financial advice.</p>
@@ -184,6 +187,9 @@ const faq: [question: string, answer: string][] = [
   ['Is Still a no KYC wallet?', 'Yes. Still never asks for your name, email or ID, and there is no account to make. There is no buy with card either, because that needs KYC. Swap services are separate: Exolix may ask for ID on a Monero swap.'],
   ['Can Still see my IP address?', 'Balance checks and sends go through the Still server, so it sees your IP address while it passes them on, like any website you open. It doesn’t log or store it, and the chain providers never get it. To hide it from the Still server too, turn on Route through Tor in Settings. With your own RPC under Networks, requests for that network skip the Still server and your RPC sees your IP address instead.'],
   ['Is Still open source?', 'Yes, under the MIT License.'],
+  ['Does Still work with hardware wallets?', 'Yes. Still signs with a Ledger, Trezor (Model T, Safe 3, Safe 5) or BitBox02 plugged into your computer, for Bitcoin, Ethereum and other EVM networks, and Solana (not on BitBox02). Your keys never leave the device. It needs Chrome, Brave, Edge or another Chromium browser on a computer.'],
+  ['Does Still check a transaction before I sign it?', 'Yes. On Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon and a few other EVM networks, Still test-runs the transaction first and shows which coins and tokens would leave or arrive. It also warns you when something would let another address spend your tokens.'],
+  ['Can I check that the extension is built from the open source code?', 'Yes. Extension builds are reproducible: the same commit always gives the exact same zip. Every release on GitHub lists the zip’s SHA-256, so you can build it yourself and compare.'],
 ]
 
 /** FAQ, answers animate open/closed. */

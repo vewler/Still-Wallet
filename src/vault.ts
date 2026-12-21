@@ -644,6 +644,15 @@ export async function unlockVault(password: string) {
   return session
 }
 
+/** The extension's side panel takes over the wallet the popup has open, so moving to the side doesn't ask for the password again.
+ *  The phrase has to be the one of the wallet saved here, same as a recovery phrase. */
+export async function resumeSession(id: string, root: string, slot: number) {
+  assertSecure()
+  const { vault } = readVault()
+  if (vault.id !== id || !validPhrase(root) || !(await phraseMatches(root, vault))) throw new Error('Still could not open this wallet.')
+  return walletSession(id, root, slot, true)
+}
+
 /** Re-encrypt the saved phrase with a new password. The old vault stays in place until the new one is built and checked, then one write swaps it. Same id, so names and activity keep working. */
 export async function changePassword(vaultId: string, current: string, next: string) {
   assertSecure()

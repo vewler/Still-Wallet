@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type InputHTMLAttributes } from 'react'
-import { X } from 'lucide-react'
+import { ShieldAlert, X } from 'lucide-react'
 import { t, tError } from '../i18n'
 import { checkBounce } from '../bounce'
 
@@ -95,6 +95,7 @@ export function resetPageScroll() {
   pageScroll = 0
   if (document.body.style.position === 'fixed') document.body.style.top = '0px'
 }
+const phoneLayout = () => document.documentElement.dataset.layout === 'phone'
 // Step swaps inside a sheet run at the sheet's own speed (--step: .2s desktop, .26s phone).
 const stepTime = (dialog: HTMLElement) => parseFloat(getComputedStyle(dialog).getPropertyValue('--step')) * 1000 || 260
 
@@ -258,7 +259,8 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     // Every step change that doesn't morph: the old step fades out on top while the new one rises in, so the sheet is never blank for a frame.
     const fading = !morphing
     const old = fading ? measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)') : undefined
-    const ghost = old ? ghostOf(old) : undefined
+    // Phone sheets keep their bottom still while they resize (see the size observer), so the old step stays put from the bottom too.
+    const ghost = old ? ghostOf(old, anchorBottom || phoneLayout()) : undefined
     // The old title stays a moment to fade out under the new one.
     swap.current = { key: paneKey, morph: morphing, rects, ghost, title: (morphing || fading) && shownTitle.current !== title ? shownTitle.current : undefined,
       leadIn: !!lead && !shownLead.current, leadOut: !lead ? shownLead.current : undefined }
@@ -267,21 +269,67 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
   const shownFade = useRef(fade)
   if (fade !== shownFade.current && swap.current.key === paneKey && !swap.current.morph) {
     const old = measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)')
-    swap.current = { ...swap.current, ghost: old ? ghostOf(old, anchorBottom) : undefined, title: shownTitle.current !== title ? shownTitle.current : undefined }
+    swap.current = { ...swap.current, ghost: old ? ghostOf(old, anchorBottom || phoneLayout()) : undefined, title: shownTitle.current !== title ? shownTitle.current : undefined }
   }
   shownFade.current = fade
   shownTitle.current = title
   shownLead.current = lead
   lastExitFade.current = exitFade
+  // A step change resizes the sheet once, even by a few pixels: that eases too. Small deltas the rest of the time come from rows that animate themselves.
+  const stepAt = useRef(-Infinity)
+  const stepping = () => performance.now() - stepAt.current < (ref.current ? stepTime(ref.current) : 260)
+  const firstStep = useRef(true)
+  useLayoutEffect(() => {
+    if (firstStep.current) { firstStep.current = false; return }
+    stepAt.current = performance.now()
+  }, [paneKey, fade])
   useLayoutEffect(() => {
     const ghost = swap.current.ghost
     if (!ghost) return
     swap.current.ghost = undefined
     measure.current!.append(ghost)
-    const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: stepTime(ref.current!) * .55, easing: 'ease-out', fill: 'forwards' })
-    animation.onfinish = () => ghost.remove()
-    return () => { animation.cancel(); ghost.remove() }
+    // The new step's height is known now: start keeping the bottom still before reading where its buttons end up.
+    if (size.current) keepBottom(size.current.offsetHeight, measure.current!.offsetHeight)
+    const { holds, kept } = phoneLayout() ? holdSameSpot(ghost) : { holds: [], kept: [] }
+    const fade = { duration: stepTime(ref.current!) * .55, easing: 'ease-out', fill: 'forwards' } as const
+    // A button that is the same in both steps (same spot, same label) stays fully shown in the copy until the new one has faded in over it, so it never dims.
+    const fades: Animation[] = []
+    const fadeAround = (node: Element) => {
+      for (const child of node.children) {
+        if (kept.includes(child as HTMLElement)) continue
+        if (kept.some((element) => child.contains(element))) fadeAround(child)
+        else fades.push(child.animate([{ opacity: 1 }, { opacity: 0 }], fade))
+      }
+    }
+    if (kept.length) fadeAround(ghost)
+    else fades.push(ghost.animate([{ opacity: 1 }, { opacity: 0 }], fade))
+    const timer = window.setTimeout(() => ghost.remove(), kept.length ? stepTime(ref.current!) + 20 : fade.duration + 20)
+    return () => { window.clearTimeout(timer); fades.forEach((animation) => animation.cancel()); ghost.remove(); holds.forEach((hold) => hold.cancel()) }
   }, [paneKey, fade])
+  /**
+   * Phone: a button that ends on the row where the old step had one (Back, Continue, Cancel at the bottom) only crossfades with it.
+   * It cancels the new step's rise (pane-up: 22px, same time and ease), the fade still plays.
+   */
+  function holdSameSpot(ghost: HTMLElement): { holds: Animation[]; kept: HTMLElement[] } {
+    const pane = measure.current?.querySelector<HTMLElement>(':scope > .dialog-pane:not(.dialog-pane--ghost)')
+    if (!pane || pane.classList.contains('dialog-pane--morph')) return { holds: [], kept: [] }
+    pane.style.setProperty('transform', 'none', 'important')
+    const olds = [...ghost.querySelectorAll<HTMLElement>('.button')].map((element) => ({ element, rect: element.getBoundingClientRect() }))
+    const same: HTMLElement[] = []
+    const kept: HTMLElement[] = []
+    for (const element of pane.querySelectorAll<HTMLElement>('.button')) {
+      const rect = element.getBoundingClientRect()
+      // Same row: same top and height, overlapping sideways (Cancel and Continue side by side can become one wide Done).
+      const old = rect.height > 0 && olds.find(({ rect: was }) => Math.abs(was.top - rect.top) < 2 && Math.abs(was.height - rect.height) < 2 && was.left < rect.right && rect.left < was.right)
+      if (!old) continue
+      same.push(element)
+      const match = Math.abs(old.rect.left - rect.left) < 3 && Math.abs(old.rect.width - rect.width) < 3
+      if (match && old.element.className === element.className && old.element.textContent === element.textContent) kept.push(old.element)
+    }
+    pane.style.removeProperty('transform')
+    const ease = getComputedStyle(document.documentElement).getPropertyValue('--ease-out').trim() || 'cubic-bezier(.2, .8, .2, 1)'
+    return { holds: same.map((element) => element.animate([{ transform: 'translateY(-22px)' }, { transform: 'none' }], { duration: stepTime(ref.current!), easing: ease })), kept }
+  }
   /** A copy of the old step, laid over the new one where the old one was (from the bottom when the sheet keeps its bottom still). */
   function ghostOf(old: HTMLElement, fromBottom = false) {
     const ghost = old.cloneNode(true) as HTMLElement
@@ -297,6 +345,8 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     const rects = swap.current.rects
     if (!rects) return
     swap.current.rects = undefined
+    // Phone: keep the bottom still before reading where the rows end up, else they jump by the height change once the sheet starts resizing.
+    if (size.current) keepBottom(size.current.offsetHeight, measure.current!.offsetHeight)
     const animations: Animation[] = []
     for (const element of measure.current!.querySelectorAll<HTMLElement>('[data-morph]')) {
       const from = rects.get(element.dataset.morph!)
@@ -480,6 +530,20 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     }
   }
 
+  // Phone sheets sit on the bottom edge: while the height eases, the content keeps its bottom still, so the main button stays put and the sheet grows or shrinks above it.
+  // Not when the new content is taller than the sheet can get (it scrolls from its top then).
+  const settle = useRef(0)
+  function keepBottom(from: number, to: number) {
+    const box = size.current
+    const dialog = ref.current
+    if (!box || !dialog || anchorBottom || !phoneLayout() || from === 0 || (!stepping() && Math.abs(to - from) < 24)) return
+    const room = parseFloat(getComputedStyle(dialog).maxHeight) - (dialog.offsetHeight - box.offsetHeight)
+    if (to > room) return
+    box.classList.add('dialog-size--end')
+    window.clearTimeout(settle.current)
+    settle.current = window.setTimeout(() => box.classList.remove('dialog-size--end'), stepTime(dialog) + 60)
+  }
+
   // Track content height so the sheet resizes smoothly. Set inside the observer (before paint) so no frame shows the old height.
   useLayoutEffect(() => {
     const element = measure.current!
@@ -494,12 +558,14 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       // else on a phone its first frames are big steps, the sheet eased after them and left a gap or cut the content.
       const growing = element.getAnimations({ subtree: true }).some((animation) => !(animation instanceof CSSAnimation) && !(animation instanceof CSSTransition) && animation.playState === 'running'
         && !!(animation.effect as KeyframeEffect | null)?.getKeyframes?.().some((frame) => 'height' in frame))
-      box.style.transition = current === 0 || growing || Math.abs(next - current) < 24 ? 'none' : ''
+      const instant = current === 0 || growing || (!stepping() && Math.abs(next - current) < 24)
+      box.style.transition = instant ? 'none' : ''
+      if (!instant) keepBottom(current, next)
       box.style.height = `${next}px`
       current = next
     })
     observer.observe(element)
-    return () => observer.disconnect()
+    return () => { observer.disconnect(); window.clearTimeout(settle.current) }
   }, [])
 
   return <dialog ref={ref} className={className ? `dialog ${className}` : 'dialog'} tabIndex={-1} aria-labelledby={titleId}
@@ -537,7 +603,10 @@ export function Slot({ open, children, className = '' }: { open: boolean; childr
   useLayoutEffect(() => {
     if (!mounted.current) { mounted.current = true; return }
     const element = ref.current!
-    const full = { height: `${(element.firstElementChild as HTMLElement).offsetHeight}px`, marginTop: '0px', opacity: 1 }
+    // The row's own height with its content, not the inner box: a negative margin inside (the lock screen error) made it grow 4px too far, then snap back.
+    element.style.height = 'auto'
+    const full = { height: `${element.offsetHeight}px`, marginTop: '0px', opacity: 1 }
+    element.style.height = ''
     const empty = { height: '0px', marginTop: 'var(--slot-gap, -14px)', opacity: 0 }
     const animation = element.animate(open ? [empty, full] : [full, empty], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
     return () => animation.cancel()
@@ -562,6 +631,25 @@ export function Glide({ children }: { children: ReactNode }) {
     return () => observer.disconnect()
   }, [])
   return <div ref={ref} className="glide"><div>{children}</div></div>
+}
+
+/** Lock screen with account protection: tries left after a wrong password. Opens its height and glides between the line and the Last try box, so the button below never snaps. */
+export function TriesLeft({ left }: { left: number | undefined }) {
+  const shown = left !== undefined && left > 0
+  // Keyed so each change mounts fresh: the Last try box pops in, a new count fades in place.
+  const last = useRef<{ left?: number; next: boolean }>({ left, next: false })
+  if (last.current.left !== left) last.current = { left, next: last.current.left !== undefined && last.current.left > 1 && left !== undefined }
+  return <Slot open={shown} className="tries-slot"><Glide>{shown && (left === 1
+    ? <p key="last" className="last-try" role="alert"><ShieldAlert size={18} /><span><strong>{t('Last try')}</strong>{t('One more wrong password erases this wallet.')}</span></p>
+    : <p key={left} className={last.current.next ? 'attempts-left attempts-left--next' : 'attempts-left'}>{t('{count} tries left before this wallet is erased', { count: left })}</p>)}</Glide></Slot>
+}
+
+/**
+ * Unlock form notes: tries left, then the error. One grid row (a closed row in a grid still keeps its gap), a flex column inside:
+ * a closed tries row takes its gap back, so the form looks exactly as before until a wrong password, then it opens smoothly.
+ */
+export function UnlockNotes({ left, error, attempt }: { left: number | undefined; error: string; attempt: number }) {
+  return <div className="notes-stack"><TriesLeft left={left} /><ErrorSlot error={error} attempt={attempt} /></div>
 }
 
 /** Animated error message. */

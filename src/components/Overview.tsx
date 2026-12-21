@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { ArrowUp, QrCode, ShieldCheck, Shuffle, SlidersHorizontal } from 'lucide-react'
 import { activeNetworks, formatAmount, type Network, type NetworkId } from '../networks'
 import type { Prices } from '../rpc'
@@ -10,6 +10,7 @@ import type { Token } from '../tokens'
 import { arrangeAssets, type Asset, type AssetLayout } from '../assets'
 import { Rolling, useRolling } from './Charts'
 import { t } from '../i18n'
+import { useListFade } from '../listFade'
 
 export type Balance = { amount?: bigint; unavailable?: boolean }
 type Props = {
@@ -32,6 +33,38 @@ type Props = {
   manage: () => void
 }
 
+/**
+ * Home token list when coins are added or removed (Manage tokens, also seen behind the sheet on desktop):
+ * leaving rows fade out where they were, new rows rise in (their own entry animation), rows that stay and the note below glide to their new spot.
+ */
+function useListMotion(root: RefObject<HTMLElement | null>, key: string) {
+  const shown = useRef<{ key: string; tops?: Map<string, number> }>({ key })
+  if (shown.current.key !== key) {
+    const element = root.current
+    let tops: Map<string, number> | undefined
+    if (element?.getClientRects().length) {
+      tops = new Map([...element.querySelectorAll<HTMLElement>('.token-list > .token[data-asset], :scope > .trust-note')].map((row) => [row.dataset.asset ?? 'note', row.getBoundingClientRect().top]))
+    }
+    shown.current = { key, tops }
+  }
+  useListFade(root, key, '.token-list > .token', false)
+  useLayoutEffect(() => {
+    const tops = shown.current.tops
+    shown.current.tops = undefined
+    const element = root.current
+    if (!tops || !element) return
+    const animations: Animation[] = []
+    for (const row of element.querySelectorAll<HTMLElement>('.token-list > .token[data-asset], :scope > .trust-note')) {
+      const before = tops.get(row.dataset.asset ?? 'note')
+      if (before === undefined) continue
+      const shift = before - row.getBoundingClientRect().top
+      if (Math.abs(shift) < 1) continue
+      animations.push(row.animate([{ transform: `translateY(${shift}px)` }, { transform: 'none' }], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' }))
+    }
+    return () => animations.forEach((animation) => animation.cancel())
+  }, [key])
+}
+
 export function Overview({ mode, preferences, balances, refreshing, pulled, refresh, prices, changes, swap, openTransfer, openAsset, tokenBalances, openToken, layout, manage }: Props) {
   const hidden = preferences.hide
   // Only animate amounts right after the eye toggle, not on first load.
@@ -47,6 +80,8 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
   const sideNetworks = networks.filter((network) => shown.some((asset) => asset.network === network.id))
     .sort((a, b) => shown.findIndex((asset) => asset.network === a.id) - shown.findIndex((asset) => asset.network === b.id))
   const balanceOf = (asset: Asset) => asset.token ? tokenBalances[asset.id] : balances[asset.network]
+  const home = useRef<HTMLDivElement>(null)
+  useListMotion(home, shown.map((asset) => asset.id).join('|'))
   const fiat = (asset: Asset) => {
     const amount = balanceOf(asset)?.amount ?? 0n
     if (amount === 0n) return 0
@@ -72,7 +107,7 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
     return () => clearTimeout(timer)
   }, [toggleCount, settled, shown.length])
 
-  return <div className={toggleCount !== settled ? 'home home--mask-anim' : 'home'}>
+  return <div ref={home} className={toggleCount !== settled ? 'home home--mask-anim' : 'home'}>
     <div className="summary">
     <section className="hero" aria-label={t('Portfolio balance')}>
       <div className="hero-amount"><span key={String(hidden)} className="mask-swap mask-swap--hero">{hidden ? <span className="redacted">••••••</span> : total === undefined ? <span className="hero-amount--empty">{t('Prices unavailable')}</span> : <BalanceAmount value={total} currency={preferences.currency} />}</span></div>
@@ -112,7 +147,7 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
           const value = values[index]
           const where = asset.token ? network.name : network.label
           const notice = state?.unavailable ? t('RPC unavailable') : preferences.offline && mode === 'wallet' ? t('Requests paused') : asset.chain === 'monero' && !state && mode === 'wallet' ? t('Scanning blocks…') : undefined
-          return <button key={asset.id} className="token" onClick={() => asset.token ? openToken(asset.token) : openAsset(network)}>
+          return <button key={asset.id} data-asset={asset.id} className="token" onClick={() => asset.token ? openToken(asset.token) : openAsset(network)}>
             {asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} />}
             <span className="token-name"><strong>{asset.token ? asset.symbol : asset.name}</strong><small>{notice && !hidden ? notice : <><span className={asset.token ? undefined : 'token-where'}>{where} · </span><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? <span className="dots">••••</span> : quantity}</span></>}</small></span>
             <span className="token-value">

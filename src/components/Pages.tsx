@@ -128,7 +128,7 @@ export function NetworksPage({ preferences, layout, edit }: {
             <strong>{network.name}</strong>
             <small>{custom ? `${t('Custom')} · ${new URL(custom).host}` : t('Still gateway')}</small>
           </span>
-          <span className={`network-status network-status--${status.state}`}>
+          <span key={status.state} className={`network-status network-status--${status.state} text-fade`}>
             {status.state === 'ok' ? `${status.ms} ms` : status.state === 'down' ? t('Offline') : status.state === 'paused' ? t('Paused') : t('Checking')}
           </span>
           <ChevronRight size={18} className="row-chevron" />
@@ -193,7 +193,7 @@ function Setting({ title, detail, live, children }: { title: string; detail?: st
 
 /** A row that opens something. The value, when there is one, sits on the right. */
 function Link({ title, value, detail, danger, external, href, open }: { title: string; value?: string; detail?: string; danger?: boolean; external?: boolean; href?: string; open?: () => void }) {
-  const body = <><span className="row-text"><strong className={danger ? 'danger-text' : undefined}>{title}</strong>{detail && <small>{detail}</small>}</span>{value && <span className="row-value">{value}</span>}{external ? <ExternalLink size={16} className="row-chevron" /> : <ChevronRight size={18} className="row-chevron" />}</>
+  const body = <><span className="row-text"><strong className={danger ? 'danger-text' : undefined}>{title}</strong>{detail && <small>{detail}</small>}</span>{value && <span key={value} className="row-value text-fade">{value}</span>}{external ? <ExternalLink size={16} className="row-chevron" /> : <ChevronRight size={18} className="row-chevron" />}</>
   return href ? <a className="row" href={href}>{body}</a> : <button className="row" onClick={open}>{body}</button>
 }
 

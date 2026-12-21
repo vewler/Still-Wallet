@@ -10,6 +10,15 @@ import { watchBounce } from './bounce'
 // Before anything can make a request: with Tor on, every request goes through it.
 installTor()
 
+// Tab icon: rounded corners like the app icon. The HTML keeps the full black squares, Google's search result circle crop needs those (no swap for bots).
+if (!/bot|crawl|spider|google|lighthouse/i.test(navigator.userAgent)) {
+  for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="icon"]')) {
+    const size = link.getAttribute('sizes')?.split('x')[0] ?? '48'
+    link.type = 'image/png'
+    link.href = `/icons/still-tab-${size === '48' || size === '96' || size === '192' ? size : '48'}.png`
+  }
+}
+
 // Phones = phone layout. Mouse/trackpad = desktop at 590px+, phone below that (switches live on resize).
 // Tablets (touch, 700px+ wide and 600px+ tall) get the desktop layout too, a stretched phone column looked empty there. data-touch keeps hover effects off on them.
 // ?view=phone or ?view=desktop forces one.
@@ -46,6 +55,26 @@ document.addEventListener('contextmenu', (event) => {
 })
 
 // Swap native "Please fill out this field" bubbles for our inline error.
+// The message (.field[data-error]::after) opens and closes its own height, so the rows below and the sheet glide instead of snapping.
+const errorMotion = new WeakMap<HTMLElement, () => void>()
+// Height of the field as shown now (mid motion too), then stop any running motion.
+function shownHeight(box: HTMLElement) {
+  const height = box.getBoundingClientRect().height
+  errorMotion.get(box)?.()
+  errorMotion.delete(box)
+  return height
+}
+// Same height motion as the animated rows in sheets (Slot), so the sheet follows it frame by frame.
+function glideField(box: HTMLElement, from: number, to: number, done?: () => void) {
+  if (Math.abs(from - to) < 1) { done?.(); return }
+  // Clipped up and down only: the message's sideways shake and the field's focus ring stay whole.
+  box.style.overflowY = 'clip'
+  box.style.setProperty('overflow-clip-margin', '4px')
+  const motion = box.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
+  const clean = () => { box.style.overflowY = ''; box.style.removeProperty('overflow-clip-margin') }
+  errorMotion.set(box, () => { motion.onfinish = null; motion.cancel(); clean() })
+  motion.onfinish = () => { errorMotion.delete(box); clean(); done?.() }
+}
 document.addEventListener('invalid', (event) => {
   const field = event.target as HTMLInputElement
   event.preventDefault()
@@ -54,23 +83,31 @@ document.addEventListener('invalid', (event) => {
   const message = field.validity.valueMissing ? t('This field is required.') : field.validity.tooShort ? t('Enter at least {count} characters.', { count: field.minLength }) : field.validationMessage
   // Same message again: it stays fully visible and only shakes again (two shake copies, swapping restarts it).
   // A new message fades in like the first one.
-  if (box.getAttribute('data-error') === message) {
+  if (!box.hasAttribute('data-error-out') && box.getAttribute('data-error') === message) {
     const again = box.classList.contains('field--shake-a') ? 'field--shake-b' : 'field--shake-a'
     box.classList.remove('field--shake-a', 'field--shake-b')
     box.classList.add(again)
   } else {
+    const from = shownHeight(box)
+    box.removeAttribute('data-error-out')
     box.classList.remove('field--shake-a', 'field--shake-b')
     box.removeAttribute('data-error')
     void box.offsetWidth
     box.setAttribute('data-error', message)
+    glideField(box, from, box.offsetHeight)
   }
   if (!field.form?.querySelector('.field[data-error] :is(input, textarea):focus')) field.focus()
 }, true)
+// Typing hides the message: it fades out while its row closes, then it's gone.
 document.addEventListener('input', (event) => {
-  const box = (event.target as HTMLElement).closest?.('.field[data-error]')
+  const box = (event.target as HTMLElement).closest?.('.field[data-error]:not([data-error-out])') as HTMLElement | null
   if (!box) return
-  box.removeAttribute('data-error')
   box.classList.remove('field--shake-a', 'field--shake-b')
+  const from = shownHeight(box)
+  box.setAttribute('data-error-out', 'measure')
+  const to = box.offsetHeight
+  box.setAttribute('data-error-out', '')
+  glideField(box, from, to, () => { box.removeAttribute('data-error-out'); box.removeAttribute('data-error') })
 }, true)
 
 // Touch: the keyboard only opens on a real tap. Programmatic focus (autofocus, jump to error) is dropped.

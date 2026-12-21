@@ -905,7 +905,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
           ...networkList.filter((_, index) => result[index].status === 'rejected').map((network) => network.id),
           ...Object.entries(loaded).filter(([, balance]) => balance.unavailable).map(([id]) => id),
         ]
-        if (failedIds.length) console.warn('Still: balances unavailable for', failedIds.join(', '))
+        if (failedIds.length) console.info('Still: balances unavailable for', failedIds.join(', '))
         const failed = failedIds.some((id) => shown.has(id))
         // Background loads stay silent. Coins that failed show as unavailable.
         if (!quiet) notify(failed ? 'Some RPCs could not load balances.' : 'Balances refreshed')

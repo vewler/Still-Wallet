@@ -1,0 +1,28 @@
+# Still Wallet
+
+> Still Wallet (stillwallet.net) is a free, privacy first, open source, self-custody crypto wallet that runs in the browser, installs as an app and comes as a Chrome, Brave and Edge extension. No sign up, no KYC, no tracking.
+
+Still is made by ow2. The wallet is at https://stillwallet.net/wallet.
+
+## Features
+
+- Self-custody: the recovery phrase is made and kept on your device, there is no account or email.
+- The recovery phrase is encrypted with AES-256-GCM. The key comes from your password with Argon2id (64 MiB of memory, 3 passes).
+- More than 40 networks, all mainnet: Bitcoin, Ethereum, Solana, Litecoin, Monero, XRP Ledger, BNB Chain, Tron, Dogecoin, TON and more, plus tokens.
+- Hardware wallets: Ledger, Trezor (Model T, Safe 3, Safe 5) and BitBox02, on Chrome, Brave or Edge on a computer.
+- Transaction simulation: on Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon and a few other EVM networks, every transaction is test-run before you sign and shows what coins and tokens move. Risky token approvals get a warning.
+- Tor mode: one switch in Settings routes every request through Tor, so the Still server and the node providers never see your IP address.
+- Swaps across networks through NEAR Intents, Monero swaps through Exolix. Still adds no fee of its own.
+- Connected apps through WalletConnect, your own RPC for any network, address book, auto-lock.
+- Browser extension with reproducible builds: the same commit gives the exact same zip, and every release lists its SHA-256.
+- Open source under the MIT License. No analytics, ads or trackers. No buy with card.
+- No independent audit yet.
+
+## Links
+
+- [Home](https://stillwallet.net/)
+- [FAQ](https://stillwallet.net/faq)
+- [Privacy Policy](https://stillwallet.net/privacy)
+- [Terms of Service](https://stillwallet.net/terms)
+- [Source code](https://github.com/vewler/Still-Wallet)
+- [Browser extension](https://github.com/vewler/Still-Wallet-Extension)

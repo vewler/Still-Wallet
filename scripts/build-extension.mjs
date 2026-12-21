@@ -1,5 +1,7 @@
 // Builds the browser extension (Chrome, Brave, Edge and other Chromium browsers) from this code:
 // dist-extension/ is the unpacked extension, release/still-wallet-extension-<version>.zip the download.
+// `--store` makes the Chrome Web Store upload instead: no "key" in the manifest (the store gives the extension its own ID),
+// zipped as release/store/still-wallet-chrome-web-store-<version>.zip so the GitHub release job never picks it up.
 // Every file is inside the extension, nothing is loaded from a server. Network calls go to the stillwallet.net gateway like the site.
 // Same commit, same zip: the build time is the commit time and zip entries are sorted with fixed dates.
 import { execFileSync } from 'node:child_process'
@@ -8,6 +10,7 @@ import { join, relative, sep } from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
 
 const root = new URL('..', import.meta.url).pathname
+const store = process.argv.includes('--store')
 const out = join(root, 'dist-extension')
 
 let epoch = process.env.SOURCE_DATE_EPOCH
@@ -22,20 +25,26 @@ execFileSync(process.execPath, [join(root, 'node_modules/vite/bin/vite.js'), 'bu
 })
 
 // Website-only files. Chrome also refuses any name that starts with "_" (except _locales).
-for (const file of ['_headers', 'robots.txt', 'sitemap.xml']) rmSync(join(out, file), { force: true })
+for (const file of ['_headers', 'robots.txt', 'sitemap.xml', 'llms.txt']) rmSync(join(out, file), { force: true })
 
 const manifest = JSON.parse(readFileSync(join(root, 'extension/manifest.json'), 'utf8'))
 manifest.version = version
+if (store) delete manifest.key
 // STILL_GATEWAY (tests only) points the build at another gateway, like a local `npm start`.
 if (process.env.STILL_GATEWAY) manifest.host_permissions = [`${new URL(process.env.STILL_GATEWAY).origin}/*`]
 writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
 cpSync(join(root, 'extension/_locales'), join(out, '_locales'), { recursive: true })
 cpSync(join(root, 'extension/icons'), join(out, 'icons'), { recursive: true })
 
-// The toolbar popup is the same page, marked so it gets a fixed popup size and the "Open in a tab" button.
-const page = readFileSync(join(out, 'index.html'), 'utf8')
+// The toolbar popup is the same page, marked so it gets a fixed popup size and the side panel button.
+// The site preloads its logo for the landing page. Extension pages often show no logo (an open wallet), and Chrome lists an unused preload as an error.
+const page = readFileSync(join(out, 'index.html'), 'utf8').replace(/\s*<link rel="preload" as="image" href="\/icons\/brand\.svg"[^>]*>/, '')
 if (!page.includes('<html lang="en" ')) throw new Error('index.html has no <html lang="en"> tag to mark.')
+if (page.includes('as="image"')) throw new Error('The logo preload is still in the extension pages.')
+writeFileSync(join(out, 'index.html'), page)
 writeFileSync(join(out, 'popup.html'), page.replace('<html lang="en" ', '<html lang="en" data-popup '))
+// Chrome's side panel: same page again, it fills whatever width the user drags the panel to.
+writeFileSync(join(out, 'sidepanel.html'), page.replace('<html lang="en" ', '<html lang="en" data-side-panel '))
 
 const files = []
 const walk = (dir) => {
@@ -75,8 +84,9 @@ const directory = Buffer.concat(central)
 const end = Buffer.alloc(22)
 end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10)
 end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16)
-mkdirSync(join(root, 'release'), { recursive: true })
-const zip = join(root, 'release', `still-wallet-extension-${version}.zip`)
+const folder = store ? join(root, 'release', 'store') : join(root, 'release')
+mkdirSync(folder, { recursive: true })
+const zip = join(folder, store ? `still-wallet-chrome-web-store-${version}.zip` : `still-wallet-extension-${version}.zip`)
 writeFileSync(zip, Buffer.concat([...local, directory, end]))
 const sha = execFileSync('sha256sum', [zip]).toString().split(' ')[0]
 console.log(`\n${relative(root, zip)}  ${files.length} files  sha256 ${sha}`)

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowLeft, ArrowRight, Check, ChevronRight, Download, KeyRound, LoaderCircle, LockKeyhole, ShieldAlert, Trash2, Wallet, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, ChevronRight, Download, KeyRound, LoaderCircle, LockKeyhole, Trash2, Wallet, X } from 'lucide-react'
 import type { Session } from '../vault'
 import { passwordRules } from '../passwords'
 import { failedUnlocks, forgetVault, maxUnlockAttempts, saveFailedUnlocks, savedVaultId } from '../storage'
-import { Dialog, ErrorSlot, PasswordInput, closeAnimated } from './Dialog'
+import { Dialog, ErrorSlot, PasswordInput, UnlockNotes, closeAnimated } from './Dialog'
 import { t } from '../i18n'
 
 // Crypto code is lazy loaded (prewarmed after first paint) to keep it out of the main bundle.
@@ -15,13 +15,15 @@ const randomWord = () => Math.floor(crypto.getRandomValues(new Uint32Array(1))[0
 type AccessStep = 'choose' | 'create' | 'verify' | 'import' | 'password' | 'unlock' | 'forgot' | 'recover' | 'reset' | 'erase' | 'done'
 const order: AccessStep[] = ['choose', 'create', 'import', 'verify', 'password', 'unlock', 'forgot', 'recover', 'reset', 'erase', 'done']
 
-export function Access({ locked, protect, intent, close, onSession, erased }: {
+export function Access({ locked, protect, intent, start, close, onSession, erased }: {
   locked: boolean; protect: boolean; intent?: 'send' | 'receive' | 'swap'; close: () => void; onSession: (session: Session) => void
+  /** Opened from the extension's setup screen, which already asked create or import: starts there, and going back closes the sheet. */
+  start?: { step: 'create' | 'import'; phrase?: string }
   /** Account protection erased the wallet after too many wrong passwords. */
   erased: (message: string) => void
 }) {
-  const [step, setStep] = useState<AccessStep>(locked ? 'unlock' : 'choose')
-  const [phrase, setPhrase] = useState('')
+  const [step, setStep] = useState<AccessStep>(locked ? 'unlock' : start?.step ?? 'choose')
+  const [phrase, setPhrase] = useState(start?.phrase ?? '')
   const [answer, setAnswer] = useState('')
   const [wordIndex, setWordIndex] = useState(randomWord)
   const asked = useRef([wordIndex])
@@ -75,7 +77,8 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
       setWordIndex(other)
       setAnswer('')
     }
-    changeStep(next)
+    if (next === 'choose' && start) closeAnimated(close)
+    else changeStep(next)
   }
 
   // Errors stay until replaced, so a repeat shakes instead of reopening.
@@ -218,7 +221,7 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
       <p className="dialog-intro">{t('Write down these words in order and keep them somewhere private. Anyone with the phrase can access your funds.')}</p>
       <ol className="phrase-grid" aria-label={t('Recovery phrase')}>{phrase.split(' ').map((word, index) => <li key={index}><span>{index + 1}</span>{word}</li>)}</ol>
       <button type="button" className="button primary wide" onClick={() => changeStep('verify')}>{t('I’ve written it down')} <ArrowRight size={17} /></button>
-      <button type="button" className="button text-button wide" onClick={() => { setPhrase(''); changeStep('choose') }}><ArrowLeft size={16} /> {t('Back to setup')}</button>
+      <button type="button" className="button text-button wide" onClick={() => { if (start) closeAnimated(close); else { setPhrase(''); changeStep('choose') } }}><ArrowLeft size={16} /> {t('Back to setup')}</button>
     </>}
     {step !== 'choose' && step !== 'create' && step !== 'done' && step !== 'forgot' && step !== 'erase' && <form className={step === 'unlock' || step === 'recover' ? swapClass : 'form'} autoComplete="off" onSubmit={submit}>
       {step === 'recover' && <>
@@ -243,15 +246,12 @@ export function Access({ locked, protect, intent, close, onSession, erased }: {
       {(step === 'password' || step === 'unlock') && <>
         <p className="dialog-intro">{step === 'unlock' ? t('Enter your password to open the encrypted vault on this device.') : t('Your password encrypts this wallet in your browser.')}</p>
         <label className={step === 'unlock' && error ? 'field field--wrong' : 'field'}>{t('Pass⁠word')}<PasswordInput value={password} onChange={(event) => setPassword(event.target.value)} autoFocus required maxLength={256} aria-describedby={step === 'password' ? 'password-rules' : undefined} /></label>
-        {step === 'unlock' && protect && failures > 0 && (maxUnlockAttempts - failures === 1
-          ? <p className="last-try" role="alert"><ShieldAlert size={18} /><span><strong>{t('Last try')}</strong>{t('One more wrong password erases this wallet.')}</span></p>
-          : <p className="attempts-left">{t('{count} tries left before this wallet is erased', { count: maxUnlockAttempts - failures })}</p>)}
         {step === 'password' && <ul className="password-rules" id="password-rules" aria-live="polite">
           {passwordRules.map((rule) => { const met = rule.test(password); return <li key={rule.label} className={met ? 'met' : ''}>{met ? <Check size={14} /> : <X size={14} />}{t(rule.label)}</li> })}
         </ul>}
         {step === 'password' && <label className="field">{t('Confirm pass⁠word')}<PasswordInput value={confirmation} onChange={(event) => setConfirmation(event.target.value)} required maxLength={256} /></label>}
       </>}
-      <ErrorSlot error={error} attempt={tries} />
+      <UnlockNotes left={step === 'unlock' && protect && failures > 0 ? maxUnlockAttempts - failures : undefined} error={error} attempt={tries} />
       <button type="submit" className="button primary wide" disabled={busy || unlocked}>
         {unlocked ? <span key="open" className="label-swap"><LockKeyhole size={17} className="unlocking" />{t('Unlocked')}</span> : step === 'recover' || step === 'reset' ? <span key={String(busy)} className={fadeLabel.current && step === 'recover' && !busy ? 'label-swap label-fade' : 'label-swap'}>
           {busy ? <LoaderCircle size={17} className="spin" /> : step === 'reset' && <LockKeyhole size={17} />}

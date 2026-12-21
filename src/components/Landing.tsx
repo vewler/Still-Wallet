@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUp, Check, Copy, QrCode, RefreshCw, ShieldCheck, Shuffle } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
+import { Activity, ArrowLeft, ArrowRight, ArrowUp, ChartLine, Check, ChevronDown, Copy, Eye, House, LockKeyhole, QrCode, RefreshCw, Settings, ShieldCheck, Shuffle, SlidersHorizontal, X } from 'lucide-react'
 import { Brand, Coin, TokenIcon } from './Icons'
 import { CrossFade, MorphLine } from './Charts'
 import { api } from '../api'
@@ -208,6 +208,23 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     return () => observer.disconnect()
   }, [])
 
+  // Footer: in the page while scrolling, fixed once at the very end (same spot) so the end-of-page bounce moves the page, not the footer. The page keeps a gap the footer's height so the layout is the same as before.
+  useEffect(() => {
+    const page = root.current
+    const footer = page?.querySelector<HTMLElement>('.landing-footer')
+    if (!page || !footer) return
+    const doc = document.documentElement
+    const pin = () => footer.classList.toggle('is-pinned', scrollY >= doc.scrollHeight - doc.clientHeight - 1)
+    const size = () => { page.style.setProperty('--landing-foot', `${footer.offsetHeight}px`); pin() }
+    size()
+    const sizes = new ResizeObserver(size)
+    sizes.observe(footer)
+    sizes.observe(page)
+    addEventListener('scroll', pin, { passive: true })
+    addEventListener('resize', pin)
+    return () => { sizes.disconnect(); removeEventListener('scroll', pin); removeEventListener('resize', pin) }
+  }, [])
+
   // Extension popup without a wallet: just the top part, not the whole homepage in a 600px window.
   return <div className={popup && mode === 'none' ? 'landing landing--popup' : 'landing'} ref={root}>
     <header className={`landing-header${scrolled ? ' is-scrolled' : ''}`}>
@@ -249,14 +266,14 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
       <section id="features" tabIndex={-1} className="landing-section landing-container does" aria-label={t('Features')}>
         <div>
           <h2>{t('What it does')}</h2>
-          <ul className="plain-list">
-            {does.map((text) => <li key={text}>{t(text, { count: Object.keys(networks).length })}</li>)}
+          <ul className="plain-list plain-list--yes">
+            {does.map((text) => <li key={text}><Check size={18} aria-hidden="true" />{t(text, { count: Object.keys(networks).length })}</li>)}
           </ul>
         </div>
         <div>
           <h2>{t('What it doesn’t do')}</h2>
-          <ul className="plain-list">
-            {doesnt.map((text) => <li key={text}>{t(text)}</li>)}
+          <ul className="plain-list plain-list--no">
+            {doesnt.map((text) => <li key={text}><X size={18} aria-hidden="true" />{t(text)}</li>)}
           </ul>
         </div>
       </section>
@@ -348,22 +365,38 @@ function PhoneMockup() {
     addEventListener('pointermove', move, { passive: true })
     return () => { cancelAnimationFrame(frame); removeEventListener('pointermove', move) }
   }, [])
+  // The screen is drawn at the app's real 390px width, scaled down to the phone's screen.
+  const screen = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const element = screen.current
+    if (!element) return
+    const fit = () => element.style.setProperty('--s', String(element.clientWidth / 390))
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
   return <div className="phone-wrap" aria-hidden="true" ref={wrap}>
     <div className="phone-tilt"><div className="phone">
       <div className="phone-notch" />
-      <div className="phone-screen">
-        <div className="phone-top"><span className="phone-avatar">👁️</span><span><b>{t('Wallet {number}', { number: 1 })}</b><small>Mainnet</small></span></div>
-        <div className="phone-balance">$24,680<span>.42</span></div>
-        <div className="phone-change"><span>+$1,135.70</span><i>+4.82%</i></div>
-        <div className="phone-actions">
-          <span><QrCode size={15} />{t('Receive')}</span><span><ArrowUp size={15} />{t('Send')}</span><span><Shuffle size={15} />{t('Swap')}</span><span><RefreshCw size={14} />{t('Refresh')}</span>
+      <div className="phone-screen" ref={screen}><div className="phone-app">
+        <div className="phone-top">
+          <span className="phone-account"><span className="phone-avatar">👁️</span><b>{t('Wallet {number}', { number: 1 })}<ChevronDown /></b></span>
+          <span className="phone-icons"><Eye /><LockKeyhole /></span>
         </div>
+        <div className="phone-balance">$24,680<span>.42</span></div>
+        <div className="phone-change"><span>+$1,135.70</span><i>+4.82%</i><span>{t('today')}</span></div>
+        <div className="phone-actions">
+          <span><QrCode />{t('Receive')}</span><span><ArrowUp />{t('Send')}</span><span><Shuffle />{t('Swap')}</span>
+        </div>
+        <div className="phone-list-head"><span>{t('Tokens')}</span><RefreshCw /><SlidersHorizontal /></div>
         <div className="phone-tokens">
-          {([['ethereum', 'Ethereum', '6.32 ETH', '$15,836'], ['solana', 'Solana', '48 SOL', '$5,952'], ['base', 'Base', '1.15 ETH', '$2,891']] as const).map(([chain, name, amount, usd]) => <div key={chain}>
-            <Coin chain={chain} /><span><b>{name}</b><small>{amount}</small></span><strong>{usd}</strong>
+          {([['bitcoin', 'Bitcoin', '0.1154 BTC', '$10,734.20', '+5.38%'], ['ethereum', 'Ethereum', '2.84 ETH', '$8,912.64', '+5.60%'], ['solana', 'Solana', '24 SOL', '$2,976.00', '+3.87%'], ['litecoin', 'Litecoin', '9.6 LTC', '$885.48', '−0.84%'], ['bnb', 'BNB Chain', '1.3 BNB', '$1,172.10', '+1.12%']] as const).map(([chain, name, amount, usd, change]) => <div key={chain}>
+            <Coin chain={chain} /><span><b>{name}</b><small>Mainnet · {amount}</small></span><span><strong>{usd}</strong><small className={change.startsWith('−') ? 'down' : undefined}>{change}</small></span>
           </div>)}
         </div>
-      </div>
+        <div className="phone-tabbar"><i /><House /><Activity /><ChartLine /><Settings /></div>
+      </div></div>
     </div></div>
     <div className="float-card float-card--one hover-card"><ShieldCheck size={18} /><span><b>{t('Vault locked')}</b><small>{t('Encrypted on device')}</small></span></div>
     <div className="float-card float-card--two hover-card"><span className="float-dot" /><span><b>{t('Sent {amount}', { amount: '0.25 ETH' })}</b><small>{t('Confirmed')}</small></span></div>

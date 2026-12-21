@@ -14,7 +14,6 @@
   padding-bottom: env(safe-area-inset-bottom);
   background: #050505;
   overflow-x: clip;
-  animation: page-fade-in .2s ease-out backwards;
   /* Room for the fixed header (bar height + its 1px line) */
   --landing-head: 72px;
   padding-top: calc(var(--landing-head) + 1px + env(safe-area-inset-top));
@@ -24,6 +23,9 @@
   width: min(1240px, calc(100% - max(var(--landing-gutter), env(safe-area-inset-left)) - max(var(--landing-gutter), env(safe-area-inset-right))));
   margin: 0 auto;
 }
+
+/* Page switch (home <-> FAQ, Privacy, Terms): the page fades in, the header bar and Still logo stay put (same spot on every page), only what changes in the header fades. */
+.landing > :not(.landing-header), .landing-header-inner > :not(.landing-brand) { animation: page-fade-in .2s ease-out backwards; }
 
 /* Header: fixed, not sticky, so it stays put while the page bounces at the ends (sticky moves with the bounce) */
 .landing-header {
@@ -49,6 +51,11 @@
 .landing .landing-button.secondary { background: #ffffff0a; border-color: #ffffff1f; }
 
 .landing-main { flex: 1; outline: none; }
+/* Footer scrolls with the page like normal, but once you're at the very end it switches to fixed (same spot, so nothing moves) and the end-of-page bounce moves the page but not the footer. Fixed, not sticky (sticky moves with the bounce). */
+.landing:has(> .landing-footer) { position: relative; }
+.landing:has(> .landing-footer) > .landing-main { margin-bottom: var(--landing-foot, 74px); }
+.landing > .landing-footer { position: absolute; left: 0; right: 0; bottom: env(safe-area-inset-bottom); }
+.landing > .landing-footer.is-pinned { position: fixed; }
 /* Hero. Title never shrinks as the window grows: 100px where the single column tops out, same in two columns */
 .landing-hero { padding-block: clamp(24px, 4vw, 64px) clamp(48px, 7vw, 100px); }
 .landing-hero-inner { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); align-items: start; gap: clamp(32px, 5vw, 80px); }
@@ -67,24 +74,40 @@
 }
 @keyframes float { 50% { transform: translateY(-10px); } }
 .phone-notch { position: absolute; z-index: 1; top: 22px; left: 50%; width: 92px; height: 26px; border-radius: 20px; background: #000; transform: translateX(-50%); }
-.phone-screen { height: 100%; overflow: hidden; padding: 58px 16px 16px; border-radius: 41px; background: #050505; font-size: 12px; }
-.phone-top { display: flex; align-items: center; gap: 8px; }
-.phone-top b, .phone-tokens b { display: block; font-size: 12.5px; font-weight: 650; }
-.phone-top small, .phone-tokens small { color: #92929c; font-size: 10.5px; }
-.phone-avatar { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #17171b; border: 1px solid #25252c; font-size: 14px; }
-.phone-balance { margin-top: 26px; font-size: 36px; font-weight: 740; letter-spacing: -.05em; text-align: center; }
-.phone-balance span { color: #92929c; }
-.phone-change { display: flex; justify-content: center; gap: 6px; margin-top: 4px; color: var(--green); font-weight: 600; }
-.phone-change i { padding: 1px 6px; border-radius: 6px; background: #3ddc8419; font-style: normal; }
-.phone-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 20px; }
-.phone-actions span { display: grid; justify-items: center; gap: 5px; padding: 10px 2px 8px; border-radius: 12px; background: #17171b; color: #92929c; font-size: 9.5px; font-weight: 600; }
-.phone-actions svg { color: var(--blue); }
-.phone-tokens { display: grid; gap: 6px; margin-top: 16px; }
-.phone-tokens > div { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-radius: 13px; background: #17171b; }
-.phone-tokens .coin { width: 30px; height: 30px; }
-.phone-tokens .coin svg { width: 17px; height: 17px; }
-.phone-tokens > div > span:not(.coin) { flex: 1; min-width: 0; }
-.phone-tokens strong { font-size: 12px; font-weight: 640; }
+/* The screen is the real phone Home, drawn at 390px wide in real px and scaled to fit (--s is set from the screen width), so a browser minimum font size can't break it. */
+.phone-screen { position: relative; height: 100%; overflow: hidden; border-radius: 41px; background: #050505; }
+.phone-app { --muted: #92929c; width: 390px; height: calc(100% / var(--s, .785)); transform: scale(var(--s, .785)); transform-origin: 0 0; padding: 50px 16px 0; font-size: 16px; }
+.phone-app svg { flex: none; width: 1em; height: 1em; }
+.phone-top { display: flex; align-items: center; justify-content: space-between; height: 64px; margin-inline: -16px; padding-inline: 20px 16px; }
+.phone-account { display: flex; align-items: center; gap: 10px; }
+.phone-account b { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 550; }
+.phone-account b svg { color: var(--quiet); font-size: 14px; }
+.phone-avatar { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: #17171b; font-size: 20px; line-height: 1; }
+.phone-icons { display: flex; gap: 25px; padding-right: 12px; color: #9a9aa3; font-size: 21px; }
+.phone-balance { margin-top: 30px; font-size: 57px; font-weight: 720; line-height: 1.05; letter-spacing: -.049em; text-align: center; font-variant-numeric: tabular-nums; }
+.phone-balance span { color: var(--muted); }
+.phone-change { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 9px; color: var(--muted); font-size: 15px; font-weight: 560; }
+.phone-change span:first-child { color: var(--green); }
+.phone-change i { padding: 2px 8px; border-radius: 7px; background: #3ddc8419; color: var(--green); font-size: 14px; font-style: normal; }
+.phone-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 26px; }
+.phone-actions span { display: grid; justify-items: center; gap: 8px; padding: 14px 4px 12px; border-radius: 16px; background: #17171b; color: var(--muted); font-size: 13px; font-weight: 580; }
+.phone-actions svg { color: var(--blue); font-size: 22px; }
+.phone-list-head { display: flex; align-items: center; gap: 30px; height: 44px; margin: 22px 0 6px; padding: 0 14px 0 4px; color: var(--muted); }
+.phone-list-head span { flex: 1; font-size: 14px; font-weight: 620; }
+.phone-tokens { display: grid; gap: 8px; }
+.phone-tokens > div { display: flex; align-items: center; gap: 12px; height: 72px; padding: 0 14px; border-radius: 16px; background: #17171b; }
+.phone-tokens .coin { width: 44px; height: 44px; }
+.phone-tokens .coin svg { width: 25px; height: 25px; }
+.phone-tokens > div > span:not(.coin) { display: grid; gap: 3px; white-space: nowrap; }
+.phone-tokens > div > span:nth-child(2) { flex: 1; min-width: 0; }
+.phone-tokens > div > span:last-child { justify-items: end; }
+.phone-tokens :is(b, strong) { font-size: 16px; font-weight: 620; font-variant-numeric: tabular-nums; }
+.phone-tokens small { color: var(--muted); font-size: 13px; }
+.phone-tokens span:last-child small { color: var(--green); font-weight: 600; }
+.phone-tokens span:last-child small.down { color: #ff6b6b; }
+.phone-tabbar { position: absolute; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: repeat(4, 1fr); place-items: center; height: 80px; padding-bottom: 24px; background: #101013; border-top: 1px solid #25252c; color: var(--quiet); font-size: 21px; }
+.phone-tabbar i { position: absolute; top: 6px; left: 8px; width: calc(25% - 16px); height: 43px; border-radius: 999px; background: #17171b; }
+.phone-tabbar svg:first-of-type { position: relative; color: #fff; scale: 1.08; }
 .float-card {
   position: absolute; display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 16px;
   background: linear-gradient(#00000040, #00000040), color-mix(in srgb, #050505 60%, transparent); backdrop-filter: saturate(180%) blur(2px); border: 1px solid #ffffff14;
@@ -143,6 +166,11 @@
 .does h2 { margin-bottom: clamp(18px, 2.2vw, 28px); }
 .plain-list { margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--landing-line); }
 .plain-list > li { padding-block: 18px; border-top: 1px solid var(--landing-line); color: #d8d8de; font-size: 16px; line-height: 1.5; }
+/* Color says which list it is: green check for what it does, red cross for what it won't */
+.plain-list > li { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 14px; }
+.plain-list > li > svg { margin-top: 3px; }
+.plain-list--yes > li > svg { color: var(--green); }
+.plain-list--no > li > svg { color: var(--danger); }
 
 /* Open source: text left, the commands to build it yourself right */
 .open-source { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: clamp(32px, 6vw, 96px); }
@@ -160,12 +188,13 @@
 .build-steps button:has(.lucide-check) { color: #fff; }
 
 /* Keys: text left, spec sheet right */
-.landing-security { padding-block: clamp(48px, 6.5vw, 96px); background: #0a0a0c; border-block: 1px solid var(--landing-line); }
+/* Keys part: dark royal blue band, its lines and text tinted to match */
+.landing-security { --landing-line: #1d2c55; padding-block: clamp(48px, 6.5vw, 96px); background: #0b1430; border-block: 1px solid #1d2c55; }
 .security-inner { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: clamp(32px, 6vw, 96px); }
-.landing-security p { max-width: 46ch; margin-top: 18px; color: #b9b9c4; font-size: 17px; line-height: 1.6; }
+.landing-security p { max-width: 46ch; margin-top: 18px; color: #b8c3e0; font-size: 17px; line-height: 1.6; }
 .spec { margin: 0; border-bottom: 1px solid var(--landing-line); }
 .spec > div { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; padding-block: 13px; border-top: 1px solid var(--landing-line); }
-.spec dt { color: #92929c; font-size: 15px; line-height: 1.45; }
+.spec dt { color: #8e9bc2; font-size: 15px; line-height: 1.45; }
 .spec dd { flex: none; max-width: 55%; color: #fff; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 14px; line-height: 1.45; text-align: right; font-variant-numeric: tabular-nums; }
 
 .landing-about { display: grid; grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr); gap: 25px; padding-block: clamp(40px, 5vw, 72px); outline: none; scroll-margin-top: 90px; }
@@ -280,7 +309,9 @@
 .market-tabs button[aria-pressed='true'] { color: #fff; }
 .market-arrows { display: flex; gap: 8px; }
 .market-arrows button { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--landing-line); color: #fff; transition: transform var(--press), background .15s; }
-.market-arrows button:active { transform: scale(.92); background: #ffffff10; }
+.market-arrows button:active { transform: scale(.92); }
+/* Mouse only: on touch the tap only scales, no gray fill. */
+@media (hover: hover) and (pointer: fine) { .market-arrows button:active { background: #ffffff10; } }
 .market-row { display: grid; grid-auto-flow: column; grid-auto-columns: calc((100% - (var(--per) - 1) * 16px) / var(--per)); gap: 16px; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; padding-bottom: 4px; overscroll-behavior-x: contain; }
 .market-row::-webkit-scrollbar { display: none; }
 .market-card { display: grid; gap: 14px; padding: 20px; border-radius: 22px; border: 1px solid var(--landing-line); background: #ffffff05; scroll-snap-align: start; }
