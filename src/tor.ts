@@ -1,5 +1,6 @@
 import type { TorEngine } from './torEngine'
 import { torState } from './torState'
+import { scoped } from './scope'
 
 /**
  * Tor mode (Settings > Privacy). Off by default.
@@ -21,7 +22,7 @@ const gatewayOrigin = localHost.test(location.hostname) || /^192\.168\./.test(lo
 
 export type TorStatus = 'off' | 'connecting' | 'on' | 'failed'
 
-const TOR_KEY = 'still.tor.v1'
+export const TOR_KEY = 'still.tor.v1'
 let enabled = false
 let status: TorStatus = 'off'
 let client: Promise<TorEngine> | undefined
@@ -140,11 +141,11 @@ function applyTor() {
 
 /** What's saved, which another tab or something outside the app may have changed since this page loaded. */
 export function torSaved() {
-  try { return localStorage.getItem(TOR_KEY) === '1' } catch { return enabled }
+  try { return localStorage.getItem(scoped(TOR_KEY)) === '1' } catch { return enabled }
 }
 
 export function setTor(on: boolean) {
-  try { if (on) localStorage.setItem(TOR_KEY, '1'); else localStorage.removeItem(TOR_KEY) } catch { return false }
+  try { if (on) localStorage.setItem(scoped(TOR_KEY), '1'); else localStorage.removeItem(scoped(TOR_KEY)) } catch { return false }
   if (on === enabled) return true
   enabled = on
   torState.on = on

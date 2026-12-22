@@ -1,46 +1,42 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { activeNetworks, addressFor, defaultEndpoint, formatAmount, holdOnly, networks, parseAmount, tokenExplorers, type Network, type NetworkId } from './networks'
 import { afterDevice, deviceOpen, firstHardwareSlot, hardwareHolds, hardwareNames, type Hardware } from './hw/hardware'
-import { contractKey, setUserTokens, tokenById, tokens, tokensFor, userTokenId, type UserToken } from './tokens'
+import { contractKey, setUserTokens, showsItself, tokenById, tokens, tokensFor, userTokenId, type UserToken } from './tokens'
 import { bigFeeValue, sendAll, sendEverything } from './fees'
 import { allAssets, defaultLayout, type AssetLayout } from './assets'
-import { VAULT_KEY, SETTINGS_KEY, activitySaved, forgetActivity, forgetWalletData, openWalletData, loadActivity, readActivity, readAssetLayout, readHeld, readUserTokens, saveHeld, saveAssetLayout, saveUserTokens, savedVaultId, saveAccounts, forgetWallet, nextAccount, nextOwnPhraseSlot, nextHardwareSlot, saveWalletEmoji, saveWalletName, walletEmoji, walletIds, walletName, readPreferences, refreshPreferences, saveActivity, savePreferences, openGuard, sealGuard, sameSettings, isGuardKey, walletDataSaved, forgetContacts, loadContacts, saveContacts, type ActivityItem, type Contact, type GuardedSettings, type Preferences } from './storage'
+import { VAULT_KEY, SETTINGS_KEY, activitySaved, forgetActivity, forgetWalletData, openWalletData, loadActivity, readBitcoinList, saveBitcoinList, readActivity, readAssetLayout, readHeld, readUserTokens, saveHeld, saveAssetLayout, saveUserTokens, savedVaultId, walletSaved, mayHaveDecoy, saveAccounts, forgetWallet, nextAccount, nextOwnPhraseSlot, nextHardwareSlot, saveWalletEmoji, saveWalletName, walletEmoji, walletIds, walletName, readPreferences, refreshPreferences, saveActivity, changeActivity, followActivity, isActivityKey, savePreferences, openGuard, sealGuard, sameSettings, isGuardKey, walletDataSaved, forgetContacts, loadContacts, saveContacts, type ActivityItem, type Try, type Contact, type GuardedSettings, type Preferences, saveGiven, type GivenPermission } from './storage'
 import type { Session } from './vault'
 import { deriveSession, stopDeriving } from './derive'
-import type { Prices, Quote } from './rpc'
+import type { Found, Prices, Quote } from './rpc'
+import type { Permission } from './permissions'
+import type { Options, Replacement } from './replace'
+import { cancelSent, isOpen, isWaiting, placeTaken } from './pending'
 import type { Balance } from './components/Overview'
 import { t } from './i18n'
-import { setTor, torOn, torSaved } from './tor'
+import { TOR_KEY, setTor, torOn, torSaved } from './tor'
 import { afterPrompts, prompting } from './prompts'
-import { closeDebug, debugOn, debugReceive, debugSend, debugState, debugSubmit, debugSwap, debugWallet, isDebugQuote, openDebug, setDebug, setDebugBalance, setDebugHidden, setDebugWallet, subscribeDebug } from './debug'
+import { closeDebug, debugOn, debugOptions, debugReceive, debugReplace, debugRevoke, debugSend, debugStuck, debugState, debugSubmit, debugSwap, debugWallet, isDebugQuote, isDebugReplacement, openDebug, setDebug, setDebugBalance, setDebugHidden, setDebugStuck, setDebugWallet, subscribeDebug } from './debug'
+import { onLayoutChange } from './layout'
 import { checkDebugPasscode, validDebugToken } from './debugAccess'
+import { bitcoinReceiveAddress, checkBitcoinReceive, closeBitcoin, nextBitcoinAddress, openBitcoin, ownBitcoinAddress, subscribeBitcoin } from './bitcoin'
+import { SPARE_KEY, isSpare, scoped, settingsOf } from './scope'
+import { showApps } from './walletconnect'
 
+type Quotes = { currency: string; prices: Prices; changes: Prices; failed?: boolean }
+const noPrices: { prices: Prices; changes: Prices } = { prices: {}, changes: {} }
 const PRICE_CACHE = 'still.prices.v1'
 function readPriceCache(currency: string): { prices: Prices; changes: Prices } {
   try {
     const value = JSON.parse(localStorage.getItem(PRICE_CACHE) ?? 'null') as { currency?: string; prices?: Prices; changes?: Prices } | null
     if (value && value.currency === currency && value.prices && value.changes) return { prices: value.prices, changes: value.changes }
   } catch { /* Start empty. */ }
-  return { prices: {}, changes: {} }
+  return noPrices
 }
 
 const monero = 'monero-main'
+const bitcoin = 'bitcoin-main'
 let moneroUsed = false
 
-/**
- * A found token that may put itself on Home: CoinGecko lists its contract, and it doesn't carry the symbol or name of a coin
- * or token Still has built in. Anyone can make a token called "USDC", give it a small pool so it has a price, and send it over.
- * The rest waits in Manage tokens, where it says Unverified.
- */
-function showsItself(token: { symbol: string; name: string; verified?: boolean }) {
-  if (!token.verified) return false
-  const taken = new Set([...Object.values(networks).flatMap((network) => [network.symbol, network.name]), ...tokens.filter((entry) => !entry.user).flatMap((entry) => [entry.symbol, entry.name])].map((text) => text.trim().toUpperCase()))
-  return !taken.has(token.symbol.trim().toUpperCase()) && !taken.has(token.name.trim().toUpperCase())
-}
-
-function hasVault() {
-  try { return localStorage.getItem(VAULT_KEY) !== null } catch { return false }
-}
 
 const putBackNote = 'Settings were changed outside Still, so they were put back.'
 /** Set and removed at once: only the storage event it makes in the other tabs matters. */
@@ -50,7 +46,7 @@ const lockedNote = 'Still locked before the hardware wallet answered. Nothing wa
 
 export function useWallet(close: () => void, notify: (message: string, warn?: boolean) => void) {
   const [preferences, setPreferences] = useState(readPreferences)
-  const [saved, setSaved] = useState(hasVault)
+  const [saved, setSaved] = useState(walletSaved)
   const [session, setSession] = useState<Session>()
   const [name, setName] = useState(() => { const id = savedVaultId(); return id ? walletName(id) : '' })
   const [wallets, setWallets] = useState<{ id: string; account: number; name: string; emoji: string }[]>([])
@@ -58,9 +54,18 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   const [items, setItems] = useState<ActivityItem[]>([])
   const [layout, setLayout] = useState<AssetLayout>(defaultLayout)
   const [refreshing, setRefreshing] = useState(false)
+  /** The transaction whose speed up / cancel sheet is open: it shows the outcome itself, no toast on top. */
+  const watched = useRef<string | undefined>(undefined)
+  /** Sped up or cancelled transactions Still is looking after right now. */
+  const [chasing, setChasing] = useState<string[]>([])
+  const chased = useRef(new Set<string>())
   // Last prices are cached locally so totals show instantly on open.
-  const [prices, setPrices] = useState<Prices>(() => readPriceCache(readPreferences().currency).prices)
-  const [changes, setChanges] = useState<Prices>(() => readPriceCache(readPreferences().currency).changes)
+  const [quotes, setQuotes] = useState<Quotes>(() => { const { currency } = readPreferences(); return { currency, ...readPriceCache(currency) } })
+  const quoted = quotes.currency === preferences.currency
+  const prices = quoted ? quotes.prices : noPrices.prices
+  /** On their way for this currency. Home keeps the ones in the old currency until then, they never mix. */
+  const pricesLoading = !preferences.offline && (quoted ? !quotes.failed && !Object.keys(quotes.prices).length : true)
+  const homeQuotes: Quotes = quoted || pricesLoading ? quotes : { currency: preferences.currency, ...noPrices }
   const [tokenBalances, setTokenBalances] = useState<Record<string, Balance>>({})
   const [userTokens, setUserTokenState] = useState<UserToken[]>([])
   const [contacts, setContacts] = useState<Contact[]>([])
@@ -102,6 +107,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   const following = useRef(0)
   // Debug mode swaps in made up balances and activity, each wallet its own. The real ones stay untouched underneath.
   const debug = useSyncExternalStore(subscribeDebug, debugState)
+  const bitcoinAccount = session?.addresses.bitcoinAccount
+  const bitcoinAddress = useSyncExternalStore(subscribeBitcoin, () => bitcoinAccount ? bitcoinReceiveAddress(bitcoinAccount) : '')
   const fakeMoney = debug && session ? debugWallet(session.id) : undefined
   const shown = useMemo(() => {
     if (!fakeMoney) return { balances, tokenBalances, items }
@@ -137,6 +144,36 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fakeExtras])
 
+  // A made up cancel tells how it ended like a real one does (see settle).
+  const fakeCancels = useRef<string[]>([])
+  useEffect(() => {
+    const open = (fakeMoney?.activity ?? []).filter((item) => isWaiting(item) && cancelSent(item)).map((item) => item.hash)
+    const ended = fakeMoney?.activity.find((item) => fakeCancels.current.includes(item.hash) && item.status === 'cancelled')
+    fakeCancels.current = open
+    if (ended && watched.current !== ended.hash) notify(t('Transaction cancelled'), false)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fakeMoney])
+
+  /** Another vault's settings are in use now: a decoy opened, or closed again. Each vault has its own, the lock screen goes by the first one's. */
+  const takeSettings = useCallback(() => {
+    const previous = currentPreferences.current
+    const next = readPreferences()
+    currentPreferences.current = next
+    setTor(torSaved())
+    if (next.currency !== previous.currency) {
+      pricesAt.current = 0
+      // Another vault's wallet never shows a total in this one's currency, not even until its own prices are in.
+      setQuotes({ currency: next.currency, ...readPriceCache(next.currency) })
+    }
+    setPreferences(next)
+  }, [])
+
+  /** Before anything of a wallet is read or requested: use its vault's settings and connected apps. */
+  function enter(value: Session) {
+    showApps(value.vault)
+    if (settingsOf(value.vault)) takeSettings()
+  }
+
   const resetRequests = useCallback(() => {
     connection.current?.abort()
     connection.current = new AbortController()
@@ -153,6 +190,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     debugOpened.current = undefined
     setSettingsNotice(undefined)
     following.current++
+    if (settingsOf()) { held.current = undefined; takeSettings() }
     if (held.current) {
       // The question was never answered: nothing was saved, so the next unlock asks again.
       held.current = undefined
@@ -167,6 +205,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     setSwitching(undefined)
     forgetActivity()
     forgetWalletData()
+    closeBitcoin()
     forgetContacts()
     setContacts([])
     resetRequests()
@@ -176,7 +215,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     applyTokens([])
     setItems([])
     close()
-  }, [close, resetRequests])
+  }, [close, resetRequests, takeSettings])
 
   useEffect(refreshPreferences, [])
 
@@ -184,12 +223,22 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const syncVault = (event: StorageEvent) => {
       // Settings changed in another tab (pause requests, hide balances, a custom node): this tab follows, so it doesn't keep going on the old ones or write them back later.
       // While unlocked a change only counts once the tab that made it has sealed it, see followSettings.
-      if (event.key === SETTINGS_KEY || (active.current && isGuardKey(event.key, active.current.vault))) { void followSettings(); return }
+      if (event.key === scoped(SETTINGS_KEY) || (active.current && isGuardKey(event.key, active.current.vault))) { void followSettings(); return }
       // Another tab put settings back after a change from outside: the note shows here too, whichever tab the user is looking at.
-      if (event.key === PUT_BACK_KEY) { if (event.newValue && active.current) notify(putBackNote); return }
+      if (event.key === scoped(PUT_BACK_KEY)) { if (event.newValue && active.current) notify(putBackNote); return }
+      const wallet = active.current
+      if (wallet && isActivityKey(event.key, wallet.id)) { followActivity(wallet.id, (items) => { if (active.current === wallet) setItems(items) }); return }
+      // A decoy that's open here was deleted in another tab. A change to one that isn't open is none of this tab's business.
+      if (event.key === SPARE_KEY && active.current && isSpare(active.current.vault)) {
+        const open = active.current.vault
+        void import('./vault').then((vault) => { if (active.current?.vault === open && !vault.vaultSaved(open)) lock() })
+        return
+      }
       if (event.key !== VAULT_KEY && event.key !== null) return
+      // The first vault changed, which says nothing about an open decoy.
+      if (event.key === VAULT_KEY && event.newValue && active.current && isSpare(active.current.vault)) return
       lock()
-      setSaved(hasVault())
+      setSaved(walletSaved())
     }
     window.addEventListener('storage', syncVault)
     return () => window.removeEventListener('storage', syncVault)
@@ -263,6 +312,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   /** Load balances behind the lock screen, so the wallet opens with them already there. */
   async function preload(value: Session) {
     active.current = value
+    enter(value)
     scope(value)
     setDebugWallet(value.id)
     resetRequests()
@@ -271,6 +321,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     await openWalletData(value.id, value.activityKey).catch(() => {})
     if (active.current !== value) return
     applyTokens(readUserTokens(value.id))
+    openAddresses(value)
     // Settings put back: start() loads balances again over the right route.
     if (await checkSettings(value).catch(() => false) || active.current !== value || currentPreferences.current.offline) return
     preloaded.current = value
@@ -282,6 +333,32 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     if (session) seen.current.set(session.id, { balances, tokens: tokenBalances })
   }, [session, balances, tokenBalances])
 
+  /** Bitcoin goes on with the addresses this device knows about. A hardware wallet has just the one. */
+  function openAddresses(value: Session) {
+    openBitcoin(value.addresses.bitcoinAccount, readBitcoinList(value.id), (state) => saveBitcoinList(value.id, structuredClone(state)))
+  }
+
+  /** Makes sure the Bitcoin address in use was never paid. Offline or without an answer it stays the last known one, which still works. */
+  async function checkBitcoinAddress(stop?: AbortSignal) {
+    const wallet = active.current
+    const prefs = currentPreferences.current
+    const signal = connection.current?.signal
+    if (!wallet?.addresses.bitcoinAccount || !signal || prefs.offline) return
+    const request = stop ? AbortSignal.any([signal, stop]) : signal
+    const network = networks[bitcoin]
+    try {
+      await checkBitcoinReceive(wallet.addresses.bitcoinAccount, prefs.rpc[bitcoin] ?? defaultEndpoint(network), (await import('./rpc')).privateFetch(request), request)
+    } catch { /* The last known one is shown. */ }
+  }
+
+  /** This wallet's addresses for a swap: Bitcoin that arrives or comes back lands on an address that was never paid. */
+  async function swapAddresses(wallet: Session, signal: AbortSignal, ...assets: string[]) {
+    const account = wallet.addresses.bitcoinAccount
+    if (!account || !assets.includes(bitcoin)) return wallet.addresses
+    await checkBitcoinAddress(signal)
+    return { ...wallet.addresses, bitcoin: bitcoinReceiveAddress(account) }
+  }
+
   /** A hardware wallet's lists only have the networks its device was read for. */
   function scope(value: Session) {
     const hardware = value.hardware
@@ -292,6 +369,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const ready = preloaded.current === value
     preloaded.current = undefined
     active.current = value
+    enter(value)
     if (cutShort.current) { cutShort.current = false; notify(lockedNote) }
     scope(value)
     setDebugWallet(value.id)
@@ -308,13 +386,23 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const opened = openWalletData(value.id, value.activityKey).catch(() => {}).then(() => checkSettings(value).catch(() => false)).then(() => {
       if (active.current !== value) return false
       applyTokens(readUserTokens(value.id))
+      openAddresses(value)
       setLayout(readAssetLayout(value.id, defaultLayout))
       return true
     })
-    void loadActivity(value.id, value.activityKey).then((items) => { if (active.current === value) setItems(items) }, () => {})
+    const history = loadActivity(value.id, value.activityKey).then((items) => {
+      if (active.current !== value) return
+      setItems(items)
+      // Saved by another tab while this one was reading.
+      followActivity(value.id, (items) => { if (active.current === value) setItems(items) })
+    }, () => {})
     void loadContacts(value.vault, value.activityKey).then((items) => { if (active.current === value) setContacts(items) }, () => {})
     setLayout(readAssetLayout(value.id, defaultLayout))
     loadWallets(value.vault)
+    // A speed up or cancel from before the lock that hadn't settled: keep looking, once the network settings are checked.
+    void Promise.all([opened, history]).then(([current]) => {
+      if (current && !currentPreferences.current.offline && !debugOn()) for (const item of readActivity(value.id)) if (isWaiting(item) && item.tries?.length) void follow(value, item)
+    })
     if (ready) return
     // A wallet opened before shows its last balances while new ones load.
     const last = seen.current.get(value.id)
@@ -329,8 +417,9 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const wallet = active.current
     // Coins that are on Home only for fake money aren't saved to the real list. Hiding one is kept with the fake money.
     if (fakeMoney) {
-      const fake = Object.keys(fakeMoney.balances).filter((id) => BigInt(fakeMoney.balances[id]) > 0n && !layout.shown.includes(id))
-      setDebugHidden(fake.filter((id) => !next.shown.includes(id)))
+      const funded = Object.keys(fakeMoney.balances).filter((id) => BigInt(fakeMoney.balances[id]) > 0n)
+      const fake = funded.filter((id) => !layout.shown.includes(id))
+      setDebugHidden(funded.filter((id) => !next.shown.includes(id)))
       next = { order: next.order, shown: next.shown.filter((id) => !fake.includes(id)) }
     }
     if (next.shown.includes(monero) && !layout.shown.includes(monero) && wallet && !currentPreferences.current.offline) loadMonero(wallet, connection.current?.signal)
@@ -340,6 +429,19 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const added = next.shown.filter((id) => !layout.shown.includes(id))
     if (wallet && added.length) void loadTokens(wallet, added)
   }
+
+  // Phone and desktop keep separate Homes. A window dragged across the phone width switches the layout live, and Home with it.
+  const relayout = useRef(() => {})
+  relayout.current = () => {
+    const wallet = active.current
+    if (!wallet) return
+    const next = readAssetLayout(wallet.id, defaultLayout)
+    const added = next.shown.filter((id) => !layout.shown.includes(id))
+    if (added.includes(monero) && !currentPreferences.current.offline) loadMonero(wallet, connection.current?.signal)
+    setLayout(next)
+    if (added.length) void loadTokens(wallet, added)
+  }
+  useEffect(() => onLayoutChange(() => relayout.current()), [])
 
   async function loadTokens(wallet: Session, ids: string[]) {
     const prefs = currentPreferences.current
@@ -619,6 +721,13 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     return { rpc: prefs.rpc, offline: prefs.offline, tor: torOn(), slippage: prefs.slippage ?? 0, autoLock: prefs.autoLock, protect: prefs.protect, hide: prefs.hide, hideAddresses: prefs.hideAddresses, debug: debugSealed.current, debugToken: debugToken.current }
   }
 
+  /** Makes a decoy with today's settings, see vault.createDecoy. Returns its words. */
+  async function createDecoy(current: string, password: string) {
+    const wallet = active.current
+    if (!wallet) throw new Error('The saved wallet changed. Try again.')
+    return (await import('./vault')).createDecoy(wallet, current, password, { preferences: currentPreferences.current, settings: guarded(), torKey: TOR_KEY })
+  }
+
   /** Makes this tab and the saved settings match `value`. */
   function applySettings(value: GuardedSettings) {
     const { tor, debug: _debug, debugToken: _token, slippage, ...rest } = value
@@ -765,6 +874,10 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     try { savePreferences(next) } catch { notify('This browser could not save your preferences.'); return false }
     currentPreferences.current = next
     if (active.current) sealGuard(active.current.vault, guarded())
+    if (active.current && next.protect !== previous.protect && mayHaveDecoy(active.current.vault)) {
+      const wallet = active.current
+      void import('./vault').then((vault) => vault.matchProtection(wallet)).catch(() => undefined)
+    }
     // Pausing network requests stops the XMR scan too.
     if (change.offline && !previous.offline && moneroUsed) void import('./moneroWallet').then((xmr) => xmr.closeMonero())
     if (change.environment || change.rpc || change.offline !== undefined) {
@@ -775,11 +888,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       // Load them again with the new settings, or Home sits at zero until a manual refresh.
       if (reload && !next.offline && active.current) void refresh('balances', true)
     }
-    if (change.currency && change.currency !== previous.currency) {
-      pricesAt.current = 0
-      setPrices({})
-      setChanges({})
-    }
+    if (change.currency && change.currency !== previous.currency) pricesAt.current = 0
     setPreferences(next)
     return true
   }
@@ -797,10 +906,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       setTokenBalances({})
       if (!next.offline && active.current) void refresh('balances', true)
     }
-    if (next.currency !== previous.currency) {
-      setPrices({})
-      setChanges({})
-    }
+    if (next.currency !== previous.currency) pricesAt.current = 0
     setPreferences(next)
   }
 
@@ -840,7 +946,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     setTor(torOn())
     sealGuard(wallet.vault, guarded())
     notify(putBackNote)
-    try { localStorage.setItem(PUT_BACK_KEY, '1'); localStorage.removeItem(PUT_BACK_KEY) } catch { /* The other tabs go without the note. */ }
+    try { localStorage.setItem(scoped(PUT_BACK_KEY), '1'); localStorage.removeItem(scoped(PUT_BACK_KEY)) } catch { /* The other tabs go without the note. */ }
   }
 
   /** Tor turned on or off: drop what's in flight and load again over the new route. */
@@ -916,13 +1022,13 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
           ((item.status === 'expired' || item.status === 'failed') && networks[item.network].chainId !== undefined && Date.now() - item.created < 86_400_000)).slice(0, 30)
         const result = await Promise.allSettled(pending.map((item) => {
           const network = networks[item.network]
-          return rpc.checkTransaction(item, network, prefs.rpc[network.id] ?? defaultEndpoint(network), request.signal)
+          const endpoint = prefs.rpc[network.id] ?? defaultEndpoint(network)
+          return network.chainId !== undefined ? rpc.checkEvm(item, network, endpoint, request.signal)
+            : rpc.checkTransaction(item, network, endpoint, request.signal).then((status) => ({ status }))
         }))
         if (request.signal.aborted) return
-        result.forEach((entry, index) => {
-          const item = pending[index]
-          if (entry.status === 'fulfilled' && entry.value !== item.status) saveActivity(wallet.id, { ...item, status: entry.value })
-        })
+        let told = false
+        result.forEach((entry, index) => { if (entry.status === 'fulfilled' && settle(wallet, pending[index], entry.value)) told = true })
         // Swaps between networks: the deposit landing is half of it. Ask the swap service how the other half went.
         const swaps = readActivity(wallet.id).filter((item) => item.kind === 'swap' && item.swap?.state === 'pending' && item.status === 'confirmed' && Date.now() - item.created < 3 * 86_400_000).slice(0, 20)
         const progress = swaps.length ? await import('./swap').then(({ swapProgress, moneroSwapProgress }) => Promise.allSettled(swaps.map((item) => item.swap?.trade
@@ -930,10 +1036,11 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
         if (request.signal.aborted) return
         progress.forEach((entry, index) => {
           const item = swaps[index]
-          if (entry.status === 'fulfilled' && entry.value !== 'pending') saveActivity(wallet.id, { ...item, swap: { ...item.swap, state: entry.value } })
+          if (entry.status === 'fulfilled' && entry.value !== 'pending') { const state = entry.value; changeActivity(wallet.id, item, (current) => ({ ...current, swap: { ...current.swap, state } })) }
         })
         setItems(readActivity(wallet.id))
-        notify([...result, ...progress].some((entry) => entry.status === 'rejected') ? 'Some transaction statuses could not be checked.' : 'Activity refreshed')
+        // The outcome of a cancel is the news, it doesn't get replaced by the usual line.
+        if (!told) notify([...result, ...progress].some((entry) => entry.status === 'rejected') ? 'Some transaction statuses could not be checked.' : 'Activity refreshed')
       }
     } catch {
       if (!request.signal.aborted) notify('Still could not refresh. Try again.')
@@ -962,13 +1069,15 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       const next = { prices: { ...base.prices, ...extra.prices }, changes: { ...base.changes, ...extra.changes } }
       if (!signal.aborted && currentPreferences.current.currency === currency) {
         pricesAt.current = Date.now()
-        setPrices(next.prices)
-        setChanges(next.changes)
+        setQuotes({ currency, ...next, failed: !Object.keys(next.prices).length })
         // Imported tokens are left out: their price ids name the contracts the wallet holds.
         const general = (list: Prices) => Object.fromEntries(Object.entries(list).filter(([id]) => !id.startsWith('contract:')))
         try { localStorage.setItem(PRICE_CACHE, JSON.stringify({ currency, prices: general(next.prices), changes: general(next.changes) })) } catch { /* Live prices still show. */ }
       }
-    } catch { /* Fiat values fall back to token amounts. */ }
+    } catch {
+      // Fiat values fall back to token amounts, unless there are older prices in this currency.
+      if (!signal.aborted && currentPreferences.current.currency === currency) setQuotes((now) => now.currency === currency && Object.keys(now.prices).length ? now : { currency, ...noPrices, failed: true })
+    }
   }
 
   // Prices load on open (and again on unlock, since locking aborts requests),
@@ -1022,7 +1131,10 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
 
   function prepare(network: Network, to: string, amount: string, signal: AbortSignal, asset?: string, tag?: string) {
     // Debug mode refuses the addresses a real send refuses, wrong checksums included.
-    if (debugOn()) return import('./recipient').then(({ checkRecipient }) => checkRecipient(network, to)).then(() => fake((wallet) => debugSend(network, wallet.addresses, to, amount, asset, tag)))
+    if (debugOn()) return import('./recipient').then(({ checkRecipient }) => checkRecipient(network, to)).then(() => {
+      const account = active.current?.addresses.bitcoinAccount
+      if (network.id === bitcoin && account && ownBitcoinAddress(account, to)) throw new Error('Enter an address other than your own.')
+    }).then(() => fake((wallet) => debugSend(network, wallet.addresses, to, amount, asset, tag)))
     if (network.chain === 'monero') moneroUsed = true
     return prepareQuote(network, signal, async (endpoint, wallet, request) => network.chain === 'monero'
       ? (await import('./moneroWallet')).quoteMonero(network, endpoint, wallet, to, amount, request)
@@ -1085,15 +1197,44 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     if (!from) throw new Error('Pick a coin to pay with.')
     if (from && from.id === swap.assetNetwork(buy)?.id && swap.swapNetworks.includes(from.id as never)) return prepareSwap(from, sell, buy, amount, signal, slippage)
     if (sell === swap.moneroSwapNetwork || buy === swap.moneroSwapNetwork) return prepareQuote(from, signal, async (_endpoint, wallet, request) =>
-      swap.quoteMoneroSwap(wallet.addresses, sell, buy, amount, request, (network, to, value, asset, tag) => prepare(network, to, value, request, asset, tag), checkPrices()))
+      swap.quoteMoneroSwap(await swapAddresses(wallet, request, sell, buy), sell, buy, amount, request, (network, to, value, asset, tag) => prepare(network, to, value, request, asset, tag), checkPrices()))
     return prepareQuote(from, signal, async (_endpoint, wallet, request) =>
-      swap.quoteCrossSwap(wallet.addresses, sell, buy, amount, request, slippage, (network, to, value, asset, tag) => prepare(network, to, value, request, asset, tag), checkPrices()))
+      swap.quoteCrossSwap(await swapAddresses(wallet, request, sell, buy), sell, buy, amount, request, slippage, (network, to, value, asset, tag) => prepare(network, to, value, request, asset, tag), checkPrices()))
   }
 
   /** Transactions from connected apps (WalletConnect). */
   function prepareDapp(network: Network, from: string, call: { to?: string; value?: string; data?: `0x${string}` }, app: string, signal: AbortSignal) {
     if (debugOn()) return Promise.reject(new Error('Connected apps are paused while debug mode is on.'))
     return prepareQuote(network, signal, async (endpoint, _wallet, request) => (await import('./rpc')).quoteDapp(network, endpoint, from, call, app, request))
+  }
+
+  /** Takes one spending permission back. */
+  function prepareRevoke(permission: Permission, signal: AbortSignal) {
+    const network = networks[permission.network]
+    if (debugOn()) return fake(() => debugRevoke(permission))
+    return prepareQuote(network, signal, async (endpoint, wallet, request) => (await import('./rpc')).quoteRevoke(network, endpoint, wallet.addresses, permission, request))
+  }
+
+  /** Permissions being taken back: asks the network whether they went through. Quiet, for while the page is open. */
+  async function checkRevokes(signal: AbortSignal) {
+    const wallet = active.current
+    const prefs = currentPreferences.current
+    const connectionSignal = connection.current?.signal
+    if (!wallet || !connectionSignal || prefs.offline || debugOn()) return
+    const request = AbortSignal.any([signal, connectionSignal])
+    const rpc = await import('./rpc')
+    await Promise.allSettled(readActivity(wallet.id).filter((item) => item.kind === 'revoke' && (item.status === 'submitted' || item.status === 'unknown')).slice(0, 20).map(async (item) => {
+      const network = networks[item.network]
+      const endpoint = prefs.rpc[network.id] ?? defaultEndpoint(network)
+      const found = network.chainId !== undefined ? await rpc.checkEvm(item, network, endpoint, request) : { status: await rpc.checkTransaction(item, network, endpoint, request) }
+      if (!request.aborted) settle(wallet, item, found)
+    }))
+  }
+
+  /** A connected app was given a permission: kept, so the Spending permissions page finds it on every network. */
+  function rememberGiven(value: Session, given: GivenPermission[]) {
+    if (active.current !== value || debugOn()) return
+    try { saveGiven(value.id, given) } catch { /* The page still looks for it. */ }
   }
 
   /** Signing for connected apps, with the RPC the user picked. */
@@ -1128,8 +1269,11 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   }
 
   async function submit(quote: Quote) {
+    const account = active.current?.addresses.bitcoinAccount
     const item = await submitQuote(quote)
     showBought(quote)
+    // The swap has this wallet's Bitcoin address now, for the coins or a refund. The next payment gets another one.
+    if (account && quote.kind === 'swap' && (quote.network.id === bitcoin || quote.buy === bitcoin)) nextBitcoinAddress(account)
     return item
   }
 
@@ -1144,18 +1288,23 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       const prefs = currentPreferences.current
       if (active.current !== wallet || signal.aborted || prefs.offline || !quote.network.id.endsWith(`-${prefs.environment}`)) throw new Error('The wallet or network settings changed. Open a new transfer.')
       if (Date.now() > quote.expires) throw new Error('The fee quote expired. Edit the transfer to request a new one.')
+      // Not found or refused, but its place in line isn't used up and this one would take a later one: both could go through.
+      const lostTrack = (item: ActivityItem) => (item.status === 'expired' || item.status === 'failed') && !item.landed && !item.replaced && quote.kind !== 'approval' && quote.kind !== 'revoke' &&
+        item.nonce !== undefined && !!item.from && quote.nonce !== undefined && quote.nonce > item.nonce && Date.now() - item.created < 86_400_000
       const related = readActivity(wallet.id).filter((item) => item.network === quote.network.id && item.to === quote.to &&
-        item.asset === quote.asset && item.kind === quote.kind && item.destinationTag === quote.destinationTag &&
+        item.asset === quote.asset && item.kind === quote.kind && item.destinationTag === quote.destinationTag && item.permission?.id === quote.permission?.id &&
         (item.value === quote.value || quote.kind === 'approval') && item.receive?.symbol === quote.receive?.symbol &&
-        (item.status === 'unknown' || (quote.kind === 'approval' && item.status === 'submitted')))
+        // A cancel that hasn't settled: the first payment can still land, so the same one doesn't go out again yet.
+        (item.status === 'unknown' || (item.status === 'submitted' && (quote.kind === 'approval' || cancelSent(item))) || lostTrack(item)))
       if (related.length) {
         const rpc = await import('./rpc')
         const endpoint = prefs.rpc[quote.network.id] ?? defaultEndpoint(quote.network)
         for (const item of related) {
-          const status = await rpc.checkTransaction(item, quote.network, endpoint, signal)
+          const found = quote.network.chainId !== undefined ? await rpc.checkEvm(item, quote.network, endpoint, signal) : { status: await rpc.checkTransaction(item, quote.network, endpoint, signal) }
+          const status = found.status
           signal.throwIfAborted()
-          if (status === 'unknown' || status === 'submitted') throw new Error('A related transaction is pending or unverified. Check Activity before trying again.')
-          setItems(saveActivity(wallet.id, { ...item, status }))
+          if (status === 'unknown' || status === 'submitted' || (lostTrack({ ...item, ...found }) && !await rpc.placeUsed(item, quote.network, endpoint, signal))) throw new Error('A related transaction is pending or unverified. Check Activity before trying again.')
+          settle(wallet, item, found, false)
           if (status === 'confirmed' && quote.kind !== 'approval') throw new Error('A matching transaction was confirmed. Check Activity before sending again.')
         }
         if (quote.kind === 'approval') throw new Error('Your token approval changed. Request a fresh swap quote.')
@@ -1167,8 +1316,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       const item: ActivityItem = {
         hash: signed.hash, to: quote.to, value: quote.value, network: quote.network.id, created: Date.now(), status: 'unknown',
         lastValidBlockHeight: signed.lastValidBlockHeight, lastLedgerSequence: signed.lastLedgerSequence, from: signed.from,
-        asset: quote.asset, destinationTag: quote.destinationTag, kind: quote.kind, receive: quote.receive, app: quote.app,
-        nonce: signed.nonce, swap: quote.deposit ? { memo: quote.deposit.memo, trade: quote.deposit.trade, state: 'pending' } : undefined,
+        asset: quote.asset, destinationTag: quote.destinationTag, kind: quote.kind, receive: quote.receive, app: quote.app, permission: quote.permission,
+        nonce: signed.nonce, raw: signed.raw && signed.raw.length <= 20_000 ? signed.raw : undefined, swap: quote.deposit ? { memo: quote.deposit.memo, trade: quote.deposit.trade, state: 'pending' } : undefined,
       }
       // Save the tx id before broadcasting so a timeout can be recovered.
       const pending = saveActivity(wallet.id, item)
@@ -1179,7 +1328,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
       try { await signed.broadcast(); item.status = 'submitted' } catch (problem) {
         if (problem instanceof Error && (problem as { refused?: boolean }).refused) { item.status = 'failed'; refused = problem }
       }
-      if (hasVault() && readActivity(wallet.id).some((entry) => entry.hash === item.hash)) {
+      if (walletSaved() && readActivity(wallet.id).some((entry) => entry.hash === item.hash)) {
         try {
           const updated = saveActivity(wallet.id, item)
           if (active.current === wallet) setItems(updated)
@@ -1192,6 +1341,151 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     submitting.current = wallet
     try {
       return await (navigator.locks ? navigator.locks.request(`still.send.${wallet.id}`, perform) : perform())
+    } finally {
+      if (submitting.current === wallet) submitting.current = undefined
+    }
+  }
+
+  /**
+   * Saves what a check found. Only for the versions it looked at: with one added since, the answer is out of date and the next check counts.
+   * True when it told the user how a cancel ended.
+   */
+  function settle(wallet: Session, checked: ActivityItem, found: Found, tell = true) {
+    if (active.current !== wallet) return false
+    let done = false
+    changeActivity(wallet.id, checked, (item) => {
+      const listed = (entry: Try) => !entry.seen && !!found.seen?.includes(entry.hash)
+      if ((item.tries?.length ?? 0) !== (checked.tries?.length ?? 0) || (item.status === found.status && item.landed === found.landed && !item.tries?.some(listed))) return item
+      done = isWaiting(item) && cancelSent(item) && !!found.landed
+      const { raw, ...rest } = item
+      // The signed transactions are only needed while something can still be sent in their place.
+      const bare = ({ raw, ...entry }: Try): Try => entry
+      const tries = found.landed ? item.tries?.map(bare) : item.tries?.map((entry) => listed(entry) ? { ...bare(entry), seen: true } : entry)
+      return { ...(found.landed ? rest : item), ...(tries && { tries }), status: found.status, landed: found.landed, replaced: found.replaced }
+    })
+    setItems(readActivity(wallet.id))
+    if (!done || !tell || watched.current === checked.hash) return false
+    notify(found.status === 'cancelled' ? t('Transaction cancelled') : found.status === 'failed' ? t('Not cancelled, the original failed on chain') : t('Not cancelled, the original went through'), found.status !== 'cancelled')
+    return true
+  }
+
+  /** Notes on a saved version whether a node took it. Its signed copy isn't needed after that. */
+  function markTry(wallet: Session, item: ActivityItem, hash: string, mark: Pick<Try, 'seen' | 'refused'>) {
+    if (active.current !== wallet) return
+    changeActivity(wallet.id, item, (current) => ({ ...current, tries: current.tries?.map(({ raw, ...entry }) => entry.hash === hash ? { ...entry, ...mark } : { ...entry, ...(raw && { raw }) }) }))
+    setItems(readActivity(wallet.id))
+  }
+  const whyNot = (problem: unknown): Pick<Try, 'refused'> | undefined => {
+    const { refused, low, lost } = problem as { refused?: boolean; low?: boolean; lost?: boolean }
+    return refused ? { refused: low ? 'low' : 'no' } : lost ? { refused: 'lost' } : undefined
+  }
+
+  /** After a speed up or cancel: looks again for some minutes until one version has landed. */
+  async function follow(wallet: Session, start: ActivityItem) {
+    const signal = connection.current?.signal
+    const key = wallet.id + start.hash
+    if (!signal || chased.current.has(key)) return
+    chased.current.add(key)
+    setChasing((list) => [...list, start.hash])
+    try {
+      const rpc = await import('./rpc')
+      let versions = -1
+      let rounds = 24
+      for (let round = 0; round < rounds; round++) {
+        await new Promise((done) => setTimeout(done, round < 4 ? 4000 : round < 10 ? 8000 : 20_000))
+        if (signal.aborted || active.current !== wallet) return
+        const item = readActivity(wallet.id).find((entry) => entry.hash === start.hash && entry.network === start.network)
+        if (!item || !isWaiting(item)) return
+        // One more version since: start the clock again.
+        const count = item.tries?.length ?? 0
+        if (versions >= 0 && count !== versions) round = 0
+        versions = count
+        const network = networks[item.network]
+        const endpoint = currentPreferences.current.rpc[network.id] ?? defaultEndpoint(network)
+        // Signed and saved, but the app was closed or locked before it was sent: send it now. Too long ago, its fee may be off by now.
+        const last = item.tries?.at(-1)
+        if (last?.raw && !last.seen && !last.refused) {
+          if (Date.now() - last.created > 10 * 60_000) markTry(wallet, item, last.hash, { refused: 'lost' })
+          else await (await import('./replace')).deliverAgain(network, endpoint, last, signal).then(() => markTry(wallet, item, last.hash, { seen: true }), (problem: unknown) => {
+            // No answer: the next round tries again.
+            const mark = whyNot(problem)
+            if (mark && mark.refused !== 'lost') markTry(wallet, item, last.hash, mark)
+          })
+          if (signal.aborted || active.current !== wallet) return
+        }
+        const found = await rpc.checkEvm(item, network, endpoint, signal).catch(() => undefined)
+        if (found) settle(wallet, item, found)
+        // In a block already: stay with it until it's deep enough, about 13 minutes on Ethereum Classic.
+        if (found?.settling) rounds = 90
+      }
+    } finally {
+      chased.current.delete(key)
+      setChasing((list) => list.filter((hash) => hash !== start.hash))
+    }
+  }
+
+  /** What can be done about a waiting transaction right now, with fees. */
+  async function replacements(row: ActivityItem, signal: AbortSignal): Promise<Options> {
+    if (debugOn()) { await new Promise((done) => setTimeout(done, 700)); return debugOptions(row.hash) }
+    const wallet = active.current
+    const prefs = currentPreferences.current
+    const connectionSignal = connection.current?.signal
+    if (!wallet || !connectionSignal || prefs.offline) throw new Error('Open your wallet and enable network requests first.')
+    const item = readActivity(wallet.id).find((entry) => entry.hash === row.hash && entry.network === row.network)
+    if (!item) throw new Error('The wallet or network settings changed. Open a new transfer.')
+    if (placeTaken(item, readActivity(wallet.id))) throw new Error('The wallet or network settings changed. Open a new transfer.')
+    const network = networks[item.network]
+    const request = AbortSignal.any([signal, connectionSignal])
+    const options = await (await import('./replace')).openReplacement(network, prefs.rpc[network.id] ?? defaultEndpoint(network), item, wallet.addresses.ethereum, request)
+    request.throwIfAborted()
+    settle(wallet, item, options)
+    if (options.state === 'waiting') for (const option of [options.speed, options.cancel]) {
+      if (typeof option === 'string') continue
+      const { highFee, bigFee } = flagFee({ network, fee: option.fee, value: option.cancel ? '0' : item.value, asset: item.asset, kind: item.kind } as Quote)
+      // Ten times the fee before is worth a second look, also when there's no price to tell what it's worth.
+      Object.assign(option, { highFee, bigFee: bigFee || Number(option.fee) >= Number(option.before) * 10 })
+    }
+    return options
+  }
+
+  /** Signs and sends a speed up or a cancel. Same lock as a send, and saved before it goes out. */
+  async function replace(row: ActivityItem, option: Replacement) {
+    if (isDebugReplacement(option)) return debugReplace(row.hash, option)
+    if (debugOn()) throw new Error('The wallet or network settings changed. Open a new transfer.')
+    const wallet = active.current
+    const signal = connection.current?.signal
+    if (!wallet || !signal || submitting.current === wallet) throw new Error('The wallet is unavailable. Unlock and try again.')
+    const perform = async () => {
+      if (active.current !== wallet || signal.aborted || currentPreferences.current.offline) throw new Error('The wallet or network settings changed. Open a new transfer.')
+      const find = () => readActivity(wallet.id).find((entry) => entry.hash === row.hash && entry.network === row.network)
+      const item = find()
+      if (!item) throw new Error('The wallet or network settings changed. Open a new transfer.')
+      if (!isOpen(item)) throw (await import('./replace')).landedMeanwhile()
+      if (placeTaken(item, readActivity(wallet.id))) throw new Error('The wallet or network settings changed. Open a new transfer.')
+      // Worked out for the versions there were then. With another one out since, the fee would be off.
+      if ((item.tries?.length ?? 0) !== option.versions) throw new Error('The fee quote expired. Request another quote.')
+      if (wallet.hardware && !hardwareHolds(wallet.hardware, option.network)) throw new Error('This wallet has no address on that network.')
+      const { broadcast, ...signed } = await option.sign(wallet)
+      if (signal.aborted) { if (wallet.hardware) lockedDuringSign(); signal.throwIfAborted() }
+      const entry = { ...signed, cancel: option.cancel || undefined, fee: option.fee, created: Date.now() }
+      const saved = changeActivity(wallet.id, item, (current) => ({ ...current, status: current.status === 'expired' ? 'submitted' : current.status, tries: [...current.tries ?? [], entry] }))
+      if (!saved) throw new Error('The wallet or network settings changed. Open a new transfer.')
+      setItems(readActivity(wallet.id))
+      // Not saved means not sent: a version that's out but not in the row would end up as Failed.
+      try { await activitySaved() } catch (problem) { markTry(wallet, item, entry.hash, { refused: 'no' }); throw problem }
+      try {
+        await broadcast()
+        markTry(wallet, item, entry.hash, { seen: true })
+      } catch (problem) {
+        // Locked while it went out: the row keeps the signed copy and it's sent after the next unlock.
+        const mark = signal.aborted && active.current !== wallet ? undefined : whyNot(problem)
+        if (mark) markTry(wallet, item, entry.hash, mark)
+        throw problem
+      } finally { if (!signal.aborted) void follow(wallet, item) }
+    }
+    submitting.current = wallet
+    try {
+      await (navigator.locks ? navigator.locks.request(`still.send.${wallet.id}`, perform) : perform())
     } finally {
       if (submitting.current === wallet) submitting.current = undefined
     }
@@ -1229,11 +1523,18 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   return {
     contacts, editContact,
     preferences, balances: shown.balances, tokenBalances: shown.tokenBalances, layout: shownLayout, arrange, userTokens, importToken, removeToken, items: shown.items, refreshing,
-    debug: !!debug, debugAccess: import.meta.env.DEV || debugUnlocked, unlockDebug, setDebug: toggleDebug, setDebugBalance, debugReceive: (asset: string, amount: string) => debugReceive(asset, amount, active.current?.addresses), settingsNotice, answerSettingsNotice, session, wallets, prices, changes,
+    debug: !!debug, debugAccess: import.meta.env.DEV || debugUnlocked, unlockDebug, setDebug: toggleDebug, setDebugBalance, debugReceive: (asset: string, amount: string) => {
+      const own = active.current?.addresses
+      debugReceive(asset, amount, own && bitcoinAccount ? { ...own, bitcoin: bitcoinReceiveAddress(bitcoinAccount) } : own)
+      // Paid, so Receive moves on like after a real payment.
+      if (asset === bitcoin && bitcoinAccount) nextBitcoinAddress(bitcoinAccount)
+    },
+    bitcoinReceive: bitcoinAccount ? { address: bitcoinAddress, /** Gives the address back when it was shown before. */
+      next: () => nextBitcoinAddress(bitcoinAccount) ? bitcoinReceiveAddress(bitcoinAccount) : undefined, check: checkBitcoinAddress } : undefined, settingsNotice, answerSettingsNotice, session, wallets, prices, homeQuotes, pricesLoading,
     name: wallets.find((entry) => entry.id === switching)?.name ?? name,
     emoji: wallets.find((entry) => entry.id === (switching ?? session?.id))?.emoji,
     activeWallet: switching ?? session?.id, warmWallets,
     mode: session ? 'wallet' as const : saved ? 'locked' as const : 'none' as const,
-    lock, start, preload, update, reconnect, refresh, prepare, prepareSwap, prepareAnySwap, estimateAll, swapAll, prepareDapp, withEndpoint, submit, stillOpen, lockedDuringSign, removed, rename, setEmoji, switchWallet, addWallet, addPhraseWallet, addHardwareWallet, orderWallets, deleteWallet,
+    lock, start, preload, update, reconnect, refresh, prepare, prepareSwap, prepareAnySwap, estimateAll, swapAll, prepareDapp, prepareRevoke, checkRevokes, rememberGiven, withEndpoint, submit, createDecoy, replacements, replace, chasing, watchItem: (hash?: string) => { watched.current = hash }, debugStuck: debugStuck(), setDebugStuck, stillOpen, lockedDuringSign, removed, rename, setEmoji, switchWallet, addWallet, addPhraseWallet, addHardwareWallet, orderWallets, deleteWallet,
   }
 }

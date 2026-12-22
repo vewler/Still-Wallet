@@ -5,7 +5,9 @@ import { randomBytes } from 'node:crypto'
 import { registerHooks } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { after, test } from 'node:test'
-import { Transaction } from '@scure/btc-signer'
+import { p2wpkh, Transaction } from '@scure/btc-signer'
+import { HDKey } from '@scure/bip32'
+import { mnemonicToSeedSync } from '@scure/bip39'
 import { getCompiledTransactionMessageDecoder, getSignatureFromTransaction, getTransactionDecoder } from '@solana/kit'
 import { decode, encodeForSigning } from 'ripple-binary-codec'
 import { verify } from 'ripple-keypairs'
@@ -23,7 +25,7 @@ const cloudflare = {
 registerHooks({
   resolve(specifier, context, next) {
     if (Object.hasOwn(cloudflare, specifier)) return { url: 'data:text/javascript,' + encodeURIComponent(cloudflare[specifier]), shortCircuit: true }
-    if (specifier.startsWith('.') && context.parentURL?.endsWith('.ts') && !/\.[a-z]+$/i.test(specifier)) {
+    if (specifier.startsWith('.') && /\.ts(\?.*)?$/.test(context.parentURL ?? '') && !/\.[a-z]+$/i.test(specifier)) {
       return next(specifier + '.ts', context)
     }
     return next(specifier, context)
@@ -32,7 +34,7 @@ registerHooks({
 const { accountSession, newPhrase, solanaKeypair } = await import('../src/vault.ts')
 const { checkTransaction, getBalance, quoteTransfer } = await import('../src/rpc.ts')
 const { moneroSwapProgress, quoteCrossSwap, quoteMoneroSwap, quoteSwap } = await import('../src/swap.ts')
-const { checkFee, checkQuoteFee, feeCeiling } = await import('../src/fees.ts')
+const { checkFee, checkQuoteFee, feeCeiling, neverSent } = await import('../src/fees.ts')
 const { authorities, guardCertificates, verifyConsensus } = await import('../src/torConsensus.ts')
 const { tokens } = await import('../src/tokens.ts')
 const phrase = newPhrase()
@@ -42,7 +44,7 @@ const confirmed = new Set()
 const lastSigned = new Map()
 let allowance = 0n
 let gasPrice = '0x3b9aca00'
-// A test can answer EVM calls itself: return { result } to answer, nothing to fall through.
+// A test can answer EVM calls itself: return { result } or { error } to answer, nothing to fall through.
 let evmNode
 const contracts = parseAbi([
   'function getAmountsOut(uint256 amountIn, address[] path) view returns (uint256[] amounts)',
@@ -51,6 +53,8 @@ const contracts = parseAbi([
   'function getL1Fee(bytes) view returns (uint256)',
   'function getOperatorFee(uint256) view returns (uint256)',
 ])
+/** Address `index` of a wallet's Bitcoin account, worked out apart from the app: branch 0 receives, 1 takes change. */
+const bitcoinAt = (session, branch, index) => p2wpkh(HDKey.fromMasterSeed(mnemonicToSeedSync(session.mnemonic)).derive(`m/84'/0'/${session.account}'/${branch}/${index}`).publicKey).address
 const previous = new Transaction()
 previous.addInput({ txid: '1'.repeat(64), index: 0 })
 previous.addOutputAddress(source.addresses.bitcoin, 100_000n)
@@ -71,7 +75,10 @@ const gateway = createGateway({}, async (url, init) => {
   if (network.chain === 'bitcoin') {
     if (url.pathname.endsWith('/block-height/0')) return new Response('000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f')
     if (url.pathname.endsWith('/fee-estimates')) return Response.json({ 3: 2 })
-    if (/\/address\/[^/]+$/.test(url.pathname)) return Response.json({ chain_stats: { funded_txo_sum: 100_000, spent_txo_sum: 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 } })
+    if (/\/address\/[^/]+$/.test(url.pathname)) {
+      const paid = url.pathname.endsWith(`/${source.addresses.bitcoin}`)
+      return Response.json({ chain_stats: { funded_txo_sum: paid ? 100_000 : 0, spent_txo_sum: 0, tx_count: paid ? 1 : 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 0 } })
+    }
     if (url.pathname.endsWith('/utxo')) return Response.json([{ txid: funding.id, vout: 0, value: 100_000, status: { confirmed: true } }])
     if (url.pathname.endsWith(`/${funding.id}/hex`)) return new Response(funding.hex)
     if (url.pathname.endsWith('/status')) return Response.json({ confirmed: confirmed.has(url.pathname.split('/').at(-2)) })
@@ -122,6 +129,7 @@ const gateway = createGateway({}, async (url, init) => {
     if (rpc.method === 'getSignatureStatuses') return response(blockContext([{ confirmationStatus: 'confirmed', err: null, slot: 1001, confirmations: 1 }]))
   } else {
     const own = evmNode?.(rpc.method, args)
+    if (own?.error) return Response.json({ jsonrpc: '2.0', id: rpc.id, error: { code: -32000, message: own.error } })
     if (own) return response(own.result)
     if (rpc.method === 'eth_chainId') return response(toHex(network.chainId))
     if (rpc.method === 'eth_getBalance') return response(toHex(10n ** 19n))
@@ -306,11 +314,13 @@ test('gateway: providers get the request and nothing about who sent it', async (
   // The only headers the gateway itself writes on a provider call.
   const own = new Set(['content-type', 'accept', 'user-agent'])
   const seen = []
+  let away = new Set()
   const local = createGateway({ STILL_TRUST_PROXY: '1' }, async (input, init = {}) => {
     const headers = Object.fromEntries(new Headers(init.headers))
     const body = typeof init.body === 'string' ? init.body : init.body ? Buffer.from(init.body).toString('latin1') : ''
     seen.push({ url: String(input), headers, body })
     const url = new URL(String(input))
+    if (away.has(url.host)) return new Response('', { status: 403 })
     if (url.host === 'tokens.uniswap.org') return Response.json({ tokens: [] })
     if (url.pathname.endsWith('/token-balances')) return Response.json([])
     if (url.pathname.endsWith('/fee-estimates')) return Response.json({ 3: 2 })
@@ -337,6 +347,16 @@ test('gateway: providers get the request and nothing about who sent it', async (
     assert.equal(await call('/api/market/prices?currency=usd'), 200)
     assert.equal(await call(`/api/swap/status?depositAddress=${address}`), 200)
     assert.equal(await call('/json_rpc', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_info' })), 200)
+    // The backups are asked with the same bare request.
+    const before = seen.length
+    away = new Set(['mempool.space', 'evm.cronos.org', 'algorand.drpc.org', 'api.bitcore.io'])
+    await call(`/api/rpc/bitcoin-main/address/${source.addresses.bitcoin}`)
+    await call('/api/rpc/cronos-main', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [address, 'latest'] }))
+    await call(`/api/rpc/algorand-main/v2/accounts/${source.addresses.algorand}?exclude=all`)
+    await call(`/api/rpc/dogecoin-main/address/${source.addresses.dogecoin}`)
+    await call(`/api/rpc/bitcoincash-main/address/${source.addresses.bitcoincash.replace('bitcoincash:', '')}`)
+    const spare = new Set(seen.slice(before).map((request) => new URL(request.url).host))
+    for (const name of ['blockstream.info', 'cronos-evm-rpc.publicnode.com', 'mainnet-api.4160.nodely.dev', 'api.blockchair.com', 'api.haskoin.com']) assert.ok(spare.has(name), `${name} was asked`)
     assert.ok(seen.length >= 8, 'every route reached a provider')
     for (const request of seen) {
       for (const [name, value] of Object.entries(request.headers)) {
@@ -470,8 +490,250 @@ test('signs BTC only after matching the funding transaction and displays its fee
   assert.equal(tx.getInput(0).finalScriptWitness.length, 2)
   const outputs = new Map([0, 1].map((index) => [tx.getOutputAddress(index), tx.getOutput(index).amount]))
   assert.equal(outputs.get(recipient.addresses.bitcoin), 50_000n)
-  assert.ok(outputs.get(source.addresses.bitcoin) > 0n)
+  // The change goes to the wallet's first change address, never back to the one that paid.
+  assert.ok(outputs.get(bitcoinAt(source, 1, 0)) > 0n)
+  assert.ok(!outputs.has(source.addresses.bitcoin))
   assert.equal(100_000n - tx.getOutput(0).amount - tx.getOutput(1).amount, BigInt(Math.round(Number(review.fee) * 1e8)))
+})
+
+/** A small Bitcoin chain for the many address tests: pay() puts coins on addresses, sent holds what was broadcast. */
+function bitcoinChain() {
+  const chain = { coins: [], used: new Set(), waiting: new Set(), txs: new Map(), sent: [], asked: [], broken: undefined }
+  chain.pay = (address, amount, confirmed = true) => {
+    const tx = new Transaction()
+    tx.addInput({ txid: randomBytes(32), index: 0 })
+    tx.addOutputAddress(address, BigInt(amount))
+    const made = Transaction.fromRaw(tx.unsignedTx)
+    chain.txs.set(made.id, made)
+    ;(confirmed ? chain.used : chain.waiting).add(address)
+    chain.coins.push({ address, txid: made.id, vout: 0, value: amount, confirmed })
+  }
+  chain.fetch = async (input, init) => {
+    const { pathname } = new URL(input)
+    if (pathname.endsWith('/block-height/0')) return new Response('000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f')
+    if (pathname.endsWith('/fee-estimates')) return Response.json({ 3: 2 })
+    if (init?.method === 'POST') {
+      const tx = Transaction.fromRaw(Buffer.from(init.body, 'hex'))
+      chain.sent.push(tx)
+      return new Response(tx.id)
+    }
+    const tx = pathname.match(/\/tx\/([0-9a-f]{64})\/hex$/)?.[1]
+    if (tx) return new Response(chain.txs.get(tx).hex)
+    const [, address, list] = pathname.match(/\/address\/([a-z0-9]+)(\/utxo)?$/)
+    if (chain.broken === address) return new Response('', { status: 502 })
+    const mine = chain.coins.filter((coin) => coin.address === address)
+    if (list) return Response.json(mine.map(({ txid, vout, value, confirmed }) => ({ txid, vout, value, status: { confirmed } })))
+    chain.asked.push(address)
+    const sums = (confirmed) => {
+      const sum = mine.filter((coin) => coin.confirmed === confirmed).reduce((total, coin) => total + coin.value, 0)
+      return { funded_txo_sum: sum, spent_txo_sum: 0, tx_count: (confirmed ? chain.used : chain.waiting).has(address) ? 1 : 0 }
+    }
+    return Response.json({ chain_stats: sums(true), mempool_stats: sums(false) })
+  }
+  return chain
+}
+const bitcoinWallet = async () => {
+  const session = await accountSession({ vault: 'fixture', root: newPhrase() }, 0)
+  return { session, account: session.addresses.bitcoinAccount, at: (branch, index) => bitcoinAt(session, branch, index) }
+}
+const esplora = 'https://esplora.test/api'
+
+test('bitcoin: a restore finds the coins on every address, and Receive starts at one never paid', async () => {
+  const btc = await import('../src/bitcoin.ts')
+  const { session, account, at } = await bitcoinWallet()
+  assert.equal(session.addresses.bitcoin, at(0, 0))
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 0))
+  const chain = bitcoinChain()
+  // 0/19 after nineteen empty ones, 0/39 only reachable from there, and change that another wallet app made.
+  for (const [branch, index, amount] of [[0, 0, 1000], [0, 19, 2000], [0, 39, 3000], [1, 0, 4000], [1, 20, 5000]]) chain.pay(at(branch, index), amount)
+  // Paid and emptied again: no coins, but never shown for a payment anymore.
+  chain.used.add(at(0, 40))
+  assert.equal(await btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal), 15_000n)
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 41))
+  assert.equal(btc.bitcoinChange(account).address, at(1, 21))
+  // The next refresh doesn't repeat the full search.
+  chain.asked = []
+  assert.equal(await btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal), 15_000n)
+  assert.equal(new Set(chain.asked).size, chain.asked.length)
+  // 0/1 to 0/10 are empty and far back, they're asked again after a while. The rest is, with the ones that may have been shown.
+  assert.equal(chain.asked.length, 41 - 10 + btc.receiveWindow + 21 + 5)
+  assert.ok([at(0, 0), at(0, 19), at(0, 50), at(1, 25)].every((address) => chain.asked.includes(address)))
+  // An address that can't be read means no balance, not a smaller one.
+  chain.broken = at(0, 19)
+  await assert.rejects(btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal), /unsuccessful response/)
+})
+
+test('bitcoin: Receive changes after a payment and never runs further ahead than a restore searches', async () => {
+  const btc = await import('../src/bitcoin.ts')
+  const { account, at } = await bitcoinWallet()
+  const chain = bitcoinChain()
+  const check = () => btc.checkBitcoinReceive(account, esplora, chain.fetch, signal)
+  await check()
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 0))
+  // Already while the payment waits for its first block.
+  chain.pay(at(0, 0), 1000, false)
+  await check()
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 1))
+  assert.equal(await btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal), 1000n)
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 1))
+  // New address: unshown ones up to the window, then round to the ones shown before. The waiting payment moves nothing further out.
+  const seen = [at(0, 1)]
+  for (let tap = 0; tap < btc.receiveWindow - 2; tap++) {
+    assert.equal(btc.nextBitcoinAddress(account), false)
+    seen.push(btc.bitcoinReceiveAddress(account))
+  }
+  assert.deepEqual(seen, Array.from({ length: btc.receiveWindow - 1 }, (_, index) => at(0, index + 1)))
+  for (let tap = 0; tap < 30; tap++) {
+    assert.equal(btc.nextBitcoinAddress(account), true)
+    assert.ok(seen.includes(btc.bitcoinReceiveAddress(account)))
+  }
+  // One of them gets paid for good: there's room for new ones again.
+  chain.pay(at(0, 5), 2000)
+  assert.equal(await btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal), 3000n)
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 10))
+  assert.equal(btc.nextBitcoinAddress(account), false)
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 11))
+  // Seen as paid by the check alone, before the next scan: an unshown one comes right away.
+  for (let index = 11; index < 16; index++) {
+    chain.pay(at(0, index), 1000)
+    await check()
+    assert.equal(btc.bitcoinReceiveAddress(account), at(0, index + 1))
+  }
+  // Offline the known one stays.
+  await assert.rejects(btc.checkBitcoinReceive(account, esplora, async () => { throw new Error('offline') }, signal))
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 16))
+})
+
+test('bitcoin: a server that lies about used addresses can’t send the wallet further than a restore searches', async () => {
+  const btc = await import('../src/bitcoin.ts')
+  const { account, at } = await bitcoinWallet()
+  const chain = bitcoinChain()
+  const near = Array.from({ length: btc.receiveWindow }, (_, index) => at(0, index))
+  const refresh = (fetch = chain.fetch) => btc.bitcoinAccountBalance(account, esplora, fetch, signal)
+  // The same answer to everything: found out with one made up address, before anything changes.
+  let asked = 0
+  await assert.rejects(refresh(async () => { asked++; return Response.json({ chain_stats: { tx_count: 1 }, mempool_stats: {} }) }), /did not return a balance/)
+  assert.equal(asked, 1)
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 0))
+  // The check when Receive opens never leaves the window on its own.
+  await btc.checkBitcoinReceive(account, esplora, async () => Response.json({ chain_stats: { tx_count: 1 }, mempool_stats: {} }), signal)
+  assert.ok(near.includes(btc.bitcoinReceiveAddress(account)))
+  // A lie about real addresses holds until the next honest answer. What arrived out there meanwhile stays in the balance.
+  const lies = new Set(Array.from({ length: 25 }, (_, index) => at(0, index)))
+  await refresh((url, init) => lies.has(url.pathname.split('/').at(-1)) ? Response.json({ chain_stats: { tx_count: 1 }, mempool_stats: {} }) : chain.fetch(url, init))
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 25))
+  chain.pay(at(0, 25), 7000)
+  assert.equal(await refresh(), 7000n)
+  assert.ok(near.includes(btc.bitcoinReceiveAddress(account)))
+  assert.equal(await refresh(), 7000n)
+})
+
+test('bitcoin: overlapping scans, a send in between and a lock', async () => {
+  const btc = await import('../src/bitcoin.ts')
+  const { account, at } = await bitcoinWallet()
+  const chain = bitcoinChain()
+  chain.pay(at(0, 0), 1000)
+  let saves = 0
+  btc.openBitcoin(account, undefined, () => { saves++ })
+  // Two at once end up with the same answer.
+  assert.deepEqual(await Promise.all([1, 2].map(() => btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal))), [1000n, 1000n])
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 1))
+  // A send signed while a scan runs: the next send reads everything again.
+  const running = btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal)
+  btc.takeBitcoinChange(account, 0)
+  await running
+  chain.pay(at(0, 1), 2000)
+  assert.deepEqual((await btc.bitcoinSources(account, esplora, chain.fetch, signal)).map((source) => source.address).sort(), [at(0, 0), at(0, 1)].sort())
+  assert.equal(btc.bitcoinChange(account).address, at(1, 1))
+  // Locked while a scan runs: it writes nothing anymore.
+  const late = btc.bitcoinAccountBalance(account, esplora, chain.fetch, signal)
+  btc.closeBitcoin()
+  const before = saves
+  await late
+  assert.equal(saves, before)
+})
+
+test('bitcoin: what a device remembers is saved, read back as untrusted and gone from memory on lock', async () => {
+  const btc = await import('../src/bitcoin.ts')
+  const { account, at } = await bitcoinWallet()
+  let saved
+  btc.openBitcoin(account, undefined, (state) => { saved = structuredClone(state) })
+  btc.nextBitcoinAddress(account)
+  btc.nextBitcoinAddress(account)
+  btc.closeBitcoin()
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 0))
+  btc.closeBitcoin()
+  btc.openBitcoin(account, saved, () => {})
+  assert.equal(btc.bitcoinReceiveAddress(account), at(0, 2))
+  btc.closeBitcoin()
+  // Left over from another wallet in the same place: not this one's.
+  const other = await bitcoinWallet()
+  btc.openBitcoin(other.account, saved, () => {})
+  assert.equal(btc.bitcoinReceiveAddress(other.account), other.at(0, 0))
+  btc.closeBitcoin()
+  for (const bad of [null, 'x', {}, { ...saved, receive: { ...saved.receive, next: -1 } }, { ...saved, change: { ...saved.change, paid: 1e9 } }, { ...saved, receive: { ...saved.receive, taken: ['1'] } }]) {
+    btc.openBitcoin(account, bad, () => {})
+    assert.equal(btc.bitcoinReceiveAddress(account), at(0, 0))
+    btc.closeBitcoin()
+  }
+  // Far ahead of what was paid: only an address a restore would find gets shown.
+  btc.openBitcoin(account, { ...saved, receive: { paid: 0, taken: [], next: 500, top: 500 } }, () => {})
+  assert.ok(Array.from({ length: btc.receiveWindow }, (_, index) => at(0, index)).includes(btc.bitcoinReceiveAddress(account)))
+  btc.closeBitcoin()
+})
+
+test('bitcoin: sends spend from every address, link as few as they can and take a new change address each time', async () => {
+  const btc = await import('../src/bitcoin.ts')
+  const { quoteBitcoin } = await import('../src/ledgerTransfers.ts')
+  const { session, account, at } = await bitcoinWallet()
+  const chain = bitcoinChain()
+  chain.pay(at(0, 0), 30_000)
+  chain.pay(at(0, 3), 60_000)
+  chain.pay(at(1, 1), 90_000)
+  chain.pay(at(0, 4), 500_000, false)
+  const quote = (amount, to = recipient.addresses.bitcoin, own) => quoteBitcoin(networks['bitcoin-main'], esplora, session.addresses.bitcoin, to, amount, chain.fetch, own, account)
+  const spent = (tx) => Array.from({ length: tx.inputsLength }, (_, index) => chain.coins.find((coin) => coin.txid === Buffer.from(tx.getInput(index).txid).toString('hex')).address).sort()
+  const paidTo = (tx) => new Map(Array.from({ length: tx.outputsLength }, (_, index) => [tx.getOutputAddress(index), tx.getOutput(index).amount]))
+  const send = async (review) => {
+    const signed = await review.sign(session)
+    await signed.broadcast()
+    return chain.sent.at(-1)
+  }
+  // The smallest address that covers it alone.
+  let tx = await send(await quote('0.0002'))
+  assert.deepEqual(spent(tx), [at(0, 0)])
+  assert.ok(paidTo(tx).has(at(1, 2)))
+  tx = await send(await quote('0.0005'))
+  assert.deepEqual(spent(tx), [at(0, 3)])
+  // The change address of the last send isn't used again, even though nothing confirmed yet.
+  assert.ok(paidTo(tx).has(at(1, 3)))
+  // Too much for one: the biggest two.
+  tx = await send(await quote('0.0012'))
+  assert.deepEqual(spent(tx), [at(0, 3), at(1, 1)].sort())
+  assert.equal(paidTo(tx).get(recipient.addresses.bitcoin), 120_000n)
+  const outputs = [...paidTo(tx).values()].reduce((sum, value) => sum + value, 0n)
+  assert.ok(outputs < 150_000n && outputs > 148_000n)
+  for (let index = 0; index < tx.inputsLength; index++) assert.equal(tx.getInput(index).finalScriptWitness.length, 2)
+  // Max: all confirmed coins of all addresses, one output, nothing left behind.
+  const { sendEverything } = await import('../src/fees.ts')
+  const max = await sendEverything(180_000n, 8, 'BTC', (value) => quote(value))
+  tx = await send(max)
+  assert.deepEqual(spent(tx), [at(0, 0), at(0, 3), at(1, 1)].sort())
+  assert.equal(tx.outputsLength, 1)
+  await assert.rejects(quote('0.0019'), /Insufficient confirmed BTC/)
+  // None of the wallet's own addresses is a recipient, used or not.
+  for (const own of [at(0, 0), at(0, 4), at(0, 12), at(1, 0)]) await assert.rejects(quote('0.0002', own), /other than your own/)
+  assert.ok(await quote('0.0002', at(0, 0), true))
+  // Another wallet can't sign it.
+  await assert.rejects((await quote('0.0002')).sign(recipient), /different wallet/)
+  // Turned away unread by every provider is a clear no. Any other failure stays open until it's looked up.
+  for (const [status, body, refused] of [[503, '{"error":"Not sent"}', true], [503, '{"error":"Chain provider unavailable"}', undefined], [502, '', undefined]]) {
+    const failing = async (url, init) => init?.method === 'POST' ? new Response(body, { status }) : chain.fetch(url, init)
+    const signed = await (await quoteBitcoin(networks['bitcoin-main'], esplora, session.addresses.bitcoin, recipient.addresses.bitcoin, '0.0002', failing, undefined, account)).sign(session)
+    await assert.rejects(signed.broadcast(), (problem) => problem.refused === refused)
+  }
+  const empty = await bitcoinWallet()
+  await assert.rejects(quoteBitcoin(networks['bitcoin-main'], esplora, empty.session.addresses.bitcoin, recipient.addresses.bitcoin, '0.0002', chain.fetch, false, empty.account), /no confirmed BTC to spend yet/)
 })
 
 test('signs XRP payments with the required tag, ledger deadline and reserve check', async () => {
@@ -617,6 +879,385 @@ test('a send is only called failed on proof, and failed sends get another look',
   assert.equal(await look('submitted', 11), 'expired')
   node = { receipt: null, known: pending, count: 5 }
   assert.equal(await look('expired', 30), 'submitted')
+})
+
+/** A node with a pool for one account: `count` landed so far, `pool` waits, a replacement needs a tenth more than what it replaces. */
+function poolNode({ count = 7, balance = 10n ** 19n } = {}) {
+  const node = { count, balance, block: 0x1000, pool: new Map(), receipts: new Map(), sent: [], estimate: '0x186a0' }
+  const price = (tx) => tx.gasPrice ?? tx.maxFeePerGas
+  const tip = (tx) => tx.gasPrice ?? tx.maxPriorityFeePerGas ?? 0n
+  node.mine = (hash, status = '0x1') => {
+    node.block++
+    node.receipts.set(hash, { status, blockNumber: toHex(node.block) })
+    node.count++
+    node.pool.clear()
+  }
+  node.answer = (method, args) => {
+    if (method === 'eth_getTransactionCount') return { result: toHex(node.count + (args[1] === 'pending' ? node.pool.size : 0)) }
+    if (method === 'eth_getBalance') return { result: toHex(node.balance) }
+    if (method === 'eth_estimateGas') return { result: args[0].to?.toLowerCase() === source.addresses.ethereum.toLowerCase() && !args[0].data ? '0x5208' : node.estimate, error: node.estimate ? undefined : 'execution reverted' }
+    if (method === 'eth_getBlockByNumber') return { result: { number: toHex(node.block), baseFeePerGas: '0x3b9aca00', transactions: [] } }
+    if (method === 'eth_getTransactionReceipt') return { result: node.receipts.get(args[0]) ?? null }
+    if (method === 'eth_getTransactionByHash') return { result: node.known?.(args[0]) ?? ([...node.pool.values()].some(({ hash }) => hash === args[0]) ? { hash: args[0], blockNumber: null } : null) }
+    if (method !== 'eth_sendRawTransaction') return undefined
+    const tx = parseTransaction(args[0])
+    const held = node.pool.get(tx.nonce)
+    if (tx.nonce < node.count) return { error: 'nonce too low' }
+    if (held && (price(tx) * 10n < price(held.tx) * 11n || tip(tx) * 10n < tip(held.tx) * 11n)) return { error: 'replacement transaction underpriced' }
+    const hash = keccak256(args[0])
+    node.pool.set(tx.nonce, { hash, tx })
+    node.sent.push({ hash, tx })
+    return { result: hash }
+  }
+  evmNode = node.answer
+  return node
+}
+/** A send as the wallet saves it in Activity. */
+async function sendItem(id, asset, amount = '0.25') {
+  const quote = await quoteTransfer(networks[id], endpoint(id), source.addresses, recipient.addresses.ethereum, amount, signal, asset)
+  const signed = await quote.sign(source)
+  await signed.broadcast()
+  return { hash: signed.hash, network: id, to: quote.to, value: quote.value, created: Date.now(), status: 'submitted', from: signed.from, asset: quote.asset, kind: quote.kind, nonce: signed.nonce, raw: signed.raw }
+}
+const openReplace = async (item) => (await import('../src/replace.ts')).openReplacement(networks[item.network], endpoint(item.network), item, source.addresses.ethereum, signal)
+const checkItem = async (item) => (await import('../src/rpc.ts')).checkEvm(item, networks[item.network], endpoint(item.network), signal)
+/** Signs and sends one, and adds it to the row like the wallet does. */
+async function sendTry(item, option) {
+  const { broadcast, ...signed } = await option.sign(source)
+  const next = { ...item, tries: [...item.tries ?? [], { ...signed, cancel: option.cancel || undefined, fee: option.fee, created: Date.now() }] }
+  await broadcast()
+  return next
+}
+
+test('speed up and cancel take the same nonce, so only one version can ever pay', async (context) => {
+  context.after(() => { evmNode = undefined })
+  for (const [id, asset, amount] of [['ethereum-main', undefined, '0.25'], ['ethereum-main', 'ethereum-main:USDT', '5'], ['bnb-main', undefined, '0.25'], ['base-main', undefined, '0.25'], ['polygon-main', undefined, '0.25']]) {
+    const node = poolNode()
+    let item = await sendItem(id, asset, amount)
+    const first = node.sent[0].tx
+    const options = await openReplace(item)
+    assert.equal(options.state, 'waiting')
+    assert.ok(Number(options.speed.fee) > Number(options.speed.before), `${id} costs more`)
+    // The same payment to the last byte, just a higher fee.
+    item = await sendTry(item, options.speed)
+    const faster = node.sent[1].tx
+    for (const field of ['nonce', 'to', 'value', 'data', 'gas', 'chainId', 'type']) assert.deepEqual(faster[field], first[field], `${id} ${field}`)
+    assert.equal(node.pool.size, 1)
+    // A cancel pays nobody: 0 to this wallet, over the sped up one.
+    const again = await openReplace(item)
+    assert.equal(again.cancel.before, options.speed.fee)
+    item = await sendTry(item, again.cancel)
+    const cancel = node.sent[2].tx
+    assert.equal(cancel.nonce, first.nonce)
+    assert.equal(cancel.to.toLowerCase(), source.addresses.ethereum.toLowerCase())
+    assert.equal(cancel.value ?? 0n, 0n)
+    assert.equal(cancel.data, undefined)
+    assert.equal(cancel.gas, 21_000n)
+    assert.equal(node.pool.size, 1)
+    // And a second, higher cancel over the first.
+    item = await sendTry(item, (await openReplace(item)).cancel)
+    assert.equal(new Set(node.sent.map(({ tx }) => tx.nonce)).size, 1)
+    assert.equal(new Set(node.sent.map(({ hash }) => hash)).size, 4)
+  }
+})
+
+test('activity goes by the version that landed: sped up, cancelled only once it’s final, or not cancelled at all', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const { lostCancel, shownHash, statusLabel } = await import('../src/pending.ts')
+  const id = 'ethereum-main'
+  const start = async (...kinds) => {
+    const node = poolNode()
+    let item = await sendItem(id)
+    for (const kind of kinds) item = await sendTry(item, (await openReplace(item))[kind])
+    return { node, item, look: async () => ({ ...item, ...await checkItem(item) }) }
+  }
+  {
+    const { node, item, look } = await start('speed')
+    assert.equal(statusLabel(item), 'Speeding up')
+    node.mine(item.tries[0].hash)
+    const done = await look()
+    assert.deepEqual([done.status, done.landed, statusLabel(done), shownHash(done)], ['confirmed', item.tries[0].hash, 'Confirmed', item.tries[0].hash])
+  }
+  {
+    // The first one won although it was sped up.
+    const { node, item, look } = await start('speed')
+    node.mine(item.hash)
+    assert.deepEqual([(await look()).status, (await look()).landed], ['confirmed', item.hash])
+  }
+  {
+    const { node, item, look } = await start('cancel')
+    assert.equal(statusLabel(item), 'Cancelling')
+    node.mine(item.tries[0].hash)
+    // In a block, but a reshuffle could still let the payment in: not called cancelled yet.
+    assert.equal(statusLabel(await look()), 'Cancelling')
+    node.block += 1
+    assert.equal(statusLabel(await look()), 'Cancelling')
+    node.block += 1
+    assert.deepEqual([(await look()).status, statusLabel(await look()), lostCancel(await look())], ['cancelled', 'Cancelled', false])
+  }
+  {
+    // Too late: the payment went through, and that's what it says.
+    const { node, item, look } = await start('cancel')
+    node.mine(item.hash)
+    // A reshuffle could still put the cancel there instead.
+    assert.equal(statusLabel(await look()), 'Cancelling')
+    node.block += 2
+    const done = await look()
+    assert.deepEqual([done.status, statusLabel(done), lostCancel(done), shownHash(done)], ['confirmed', 'Confirmed', true, item.hash])
+  }
+  {
+    const { node, item, look } = await start('speed')
+    node.mine(item.tries[0].hash, '0x0')
+    assert.equal((await look()).status, 'failed')
+  }
+})
+
+test('nothing new gets signed once a version landed', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const node = poolNode()
+  const item = await sendItem('ethereum-main')
+  const { speed, cancel } = await openReplace(item)
+  node.mine(item.hash)
+  // Landed between the review and the tap.
+  await assert.rejects(speed.sign(source), (problem) => problem.landed === true)
+  await assert.rejects(cancel.sign(source), (problem) => problem.landed === true)
+  assert.deepEqual(await openReplace(item), { state: 'settled', status: 'confirmed', landed: item.hash })
+  // The node counted it but has no receipt yet: no offer, and no guess.
+  node.receipts.clear()
+  await assert.rejects(openReplace(item), /already counted/)
+  assert.equal(node.sent.length, 1)
+})
+
+test('a waiting transaction read back from a node has to be the one that was sent', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const node = poolNode()
+  const item = await sendItem('ethereum-main')
+  const tx = node.sent[0].tx
+  // Sent before Still kept the signed transaction.
+  const { raw, ...old } = item
+  const known = { type: '0x2', chainId: toHex(tx.chainId), nonce: toHex(tx.nonce), to: tx.to, from: item.from, value: toHex(tx.value), gas: toHex(tx.gas), input: '0x', hash: item.hash,
+    maxFeePerGas: toHex(tx.maxFeePerGas), maxPriorityFeePerGas: toHex(tx.maxPriorityFeePerGas), accessList: [], r: tx.r, s: tx.s, yParity: toHex(tx.yParity), v: toHex(tx.yParity), blockHash: null, blockNumber: null, transactionIndex: null }
+  node.known = (hash) => hash === item.hash ? known : undefined
+  await sendTry(old, (await openReplace(old)).speed)
+  assert.equal(node.sent[1].tx.to, tx.to)
+  assert.equal(node.sent[1].tx.value, tx.value)
+  for (const change of [{ to: '0x1111111111111111111111111111111111111111' }, { value: toHex(tx.value * 2n) }, { nonce: toHex(tx.nonce + 1) }, { input: '0x1234' }]) {
+    node.known = (hash) => hash === item.hash ? { ...known, ...change } : undefined
+    await assert.rejects(openReplace(old), /doesn’t match the transaction Still sent/)
+  }
+  // Another wallet can't touch it, and neither can a changed copy on this device.
+  await assert.rejects((async () => (await import('../src/replace.ts')).openReplacement(networks['ethereum-main'], endpoint('ethereum-main'), item, recipient.addresses.ethereum, signal))(), /different wallet/)
+  await assert.rejects(openReplace({ ...item, nonce: item.nonce + 1 }), /doesn’t match the transaction Still sent/)
+  assert.equal(node.sent.length, 2)
+})
+
+test('speed up is only offered when it can work, and says why not', async (context) => {
+  context.after(() => { evmNode = undefined; gasPrice = '0x3b9aca00'; allowance = 0n })
+  const node = poolNode()
+  const item = await sendItem('ethereum-main')
+  const look = async (change = {}) => { const { speed, cancel } = await openReplace({ ...item, ...change }); return [speed, cancel].map((option) => typeof option === 'string' ? option : 'ok') }
+  assert.deepEqual(await look(), ['ok', 'ok'])
+  // The amount itself uses up the balance, a cancel sends nothing and still works.
+  node.balance = 251n * 10n ** 15n
+  assert.deepEqual(await look(), ['ok', 'ok'])
+  node.balance = 25n * 10n ** 16n
+  assert.deepEqual(await look(), ['funds', 'ok'])
+  node.balance = 1000n
+  assert.deepEqual(await look(), ['funds', 'funds'])
+  node.balance = 10n ** 19n
+  // Swaps: a deposit address runs out, and an old swap would only fail.
+  assert.deepEqual(await look({ kind: 'swap', swap: { state: 'pending' }, created: Date.now() - 26 * 60_000 }), ['deposit', 'ok'])
+  assert.deepEqual(await look({ kind: 'swap', swap: { state: 'pending' } }), ['ok', 'ok'])
+  // A swap on one network carries its deadline: past it there's nothing to speed up.
+  allowance = 1_000_000n
+  for (const [sell, buy] of [['ethereum-main', 'ethereum-main:USDC'], ['ethereum-main:USDC', 'ethereum-main']]) {
+    poolNode()
+    const swap = await quoteSwap(networks['ethereum-main'], endpoint('ethereum-main'), source.addresses.ethereum, sell, buy, '1', signal, 100)
+    const signed = await swap.sign(source)
+    await signed.broadcast()
+    const row = { hash: signed.hash, nonce: signed.nonce, raw: signed.raw, to: swap.to, value: swap.value, asset: swap.asset, kind: 'swap' }
+    assert.deepEqual(await look(row), ['ok', 'ok'])
+    const now = Date.now
+    Date.now = () => now() + 105_000
+    try { assert.deepEqual(await look({ ...row, created: Date.now() - 105_000 }), ['deadline', 'ok']) } finally { Date.now = now }
+  }
+  evmNode = node.answer
+  // It would fail on chain by now.
+  node.estimate = undefined
+  assert.deepEqual(await look(), ['fails', 'ok'])
+  node.estimate = '0x186a0'
+  // One before it is stuck: paying more for this one changes nothing.
+  node.count = 6
+  assert.deepEqual(await look(), ['earlier', 'ok'])
+  node.count = 7
+  // A bad node can't make it cost a fortune.
+  gasPrice = toHex(10n ** 15n)
+  await assert.rejects(openReplace(item), /fee/)
+})
+
+test('a replacement the node refuses is still looked for, and the next one pays more', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const node = poolNode()
+  let item = await sendItem('ethereum-main')
+  const { speed } = await openReplace(item)
+  const { broadcast, ...signed } = await speed.sign(source)
+  // Someone else's copy is in the way with a higher fee.
+  const held = node.pool.get(7).tx
+  node.pool.set(7, { hash: item.hash, tx: { ...held, maxFeePerGas: held.maxFeePerGas * 11n / 10n, maxPriorityFeePerGas: held.maxPriorityFeePerGas * 11n / 10n } })
+  await assert.rejects(broadcast(), (problem) => problem.refused === true && problem.low === true)
+  item = { ...item, tries: [{ ...signed, fee: speed.fee, created: Date.now(), refused: 'low' }] }
+  const next = await openReplace(item)
+  await sendTry(item, next.speed)
+  assert.ok(node.sent.at(-1).tx.maxPriorityFeePerGas > held.maxPriorityFeePerGas * 11n / 10n)
+  // It went out after all, through another node.
+  node.mine(signed.hash)
+  assert.deepEqual(await checkItem(item), { status: 'confirmed', landed: signed.hash })
+})
+
+test('a send no node lists can still be replaced, and isn’t called gone while something waits in its place', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const { canReplace, placeTaken, statusLabel } = await import('../src/pending.ts')
+  const old = (item, minutes = 11) => ({ ...item, created: Date.now() - minutes * 60_000, ...(item.tries && { tries: item.tries.map((entry) => ({ ...entry, created: Date.now() - minutes * 60_000 })) }) })
+  const node = poolNode()
+  const item = await sendItem('ethereum-main')
+  const cancelled = await sendTry(item, (await openReplace(item)).cancel)
+  // Lookups come from a machine that knows nothing, the count from one that has it.
+  node.known = () => null
+  evmNode = (method, args) => method === 'eth_getTransactionByHash' ? { result: null } : node.answer(method, args)
+  assert.equal(statusLabel({ ...cancelled, ...await checkItem(old(cancelled)) }), 'Cancelling')
+  // Gone from the count too: expired. The signed copy still speeds it up or cancels it, in the same place.
+  node.pool.clear()
+  const gone = { ...old(item), ...await checkItem(old(item)) }
+  assert.equal(gone.status, 'expired')
+  assert.equal(canReplace(gone), true)
+  assert.equal(canReplace({ ...gone, raw: undefined }), false)
+  // Once a newer send took that place, replacing the old one would push the new one out.
+  assert.equal(placeTaken(gone, [gone, { ...item, hash: '0x' + 'ee'.repeat(32), created: Date.now() }]), true)
+  assert.equal(placeTaken(gone, [gone]), false)
+  const options = await openReplace(gone)
+  assert.equal(options.state, 'waiting')
+  await sendTry(gone, options.speed)
+  assert.equal(node.sent.at(-1).tx.nonce, item.nonce)
+  // Something Still doesn't know landed there: it says so instead of plain Failed.
+  node.mine('0x' + 'ff'.repeat(32))
+  assert.equal(statusLabel({ ...old(item), ...await checkItem(old(item)) }), 'Replaced')
+})
+
+test('a speed up or cancel whose answer got lost is looked for and sent once more, else it says it may not be out', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const { cancelSent, statusLabel } = await import('../src/pending.ts')
+  const { deliverAgain } = await import('../src/replace.ts')
+  const node = poolNode()
+  const item = await sendItem('ethereum-main')
+  let calls = 0, breaks = 1, late = false
+  evmNode = (method, args) => {
+    if (method !== 'eth_sendRawTransaction') return node.answer(method, args)
+    if (++calls > breaks) return node.answer(method, args)
+    if (late) node.answer(method, args)
+    return { error: 'internal error: upstream connect error' }
+  }
+  // It never arrived: the second try gets it there.
+  const first = await (await openReplace(item)).cancel.sign(source)
+  await first.broadcast()
+  assert.deepEqual([calls, node.sent.at(-1).hash], [2, first.hash])
+  // It arrived, only the answer broke: nothing is sent again.
+  let row = { ...item, tries: [{ ...first, cancel: true, fee: '0', created: Date.now(), seen: true }] }
+  calls = 0; late = true
+  const second = await (await openReplace(row)).cancel.sign(source)
+  await second.broadcast()
+  assert.deepEqual([calls, node.sent.at(-1).hash], [1, second.hash])
+  // Nobody answers at all.
+  row = { ...row, tries: [...row.tries, { ...second, cancel: true, fee: '0', created: Date.now(), seen: true }] }
+  calls = 0; late = false; breaks = 99
+  const third = await (await openReplace(row)).cancel.sign(source)
+  const count = node.sent.length
+  await assert.rejects(third.broadcast(), (problem) => problem.lost === true && !problem.refused)
+  assert.equal(node.sent.length, count)
+  // Not shown as cancelling, unless a node turns out to have it.
+  const unsure = { ...item, tries: [{ ...third, cancel: true, fee: '0', created: Date.now(), refused: 'lost' }] }
+  assert.deepEqual([cancelSent(unsure), statusLabel(unsure)], [false, 'Pending'])
+  assert.equal(cancelSent({ ...unsure, tries: [{ ...unsure.tries[0], seen: true }] }), true)
+  // Closed before it was sent: the saved copy goes out later, but only when it is that very transaction.
+  breaks = 0
+  await deliverAgain(networks['ethereum-main'], endpoint('ethereum-main'), { ...third, raw: second.raw }, signal)
+  assert.equal(node.sent.length, count)
+  await deliverAgain(networks['ethereum-main'], endpoint('ethereum-main'), third, signal)
+  assert.equal(node.sent.at(-1).hash, third.hash)
+  assert.deepEqual((await checkItem({ ...item, tries: unsure.tries })).seen, [third.hash])
+})
+
+test('a node can’t blow up a cancel’s gas, and slow chains wait longer before a cancel is called done', async (context) => {
+  context.after(() => { evmNode = undefined })
+  const node = poolNode()
+  const item = await sendItem('ethereum-main')
+  evmNode = (method, args) => method === 'eth_estimateGas' ? { result: toHex(25_000_000n) } : node.answer(method, args)
+  await sendTry(item, (await openReplace(item)).cancel)
+  assert.equal(node.sent.at(-1).tx.gas, 100_000n)
+  for (const [id, depth] of [['polygon-main', 16], ['ethereumclassic-main', 60]]) {
+    const pool = poolNode()
+    let row = await sendItem(id)
+    row = await sendTry(row, (await openReplace(row)).cancel)
+    pool.mine(row.tries[0].hash)
+    pool.block += depth - 1
+    assert.equal((await checkItem(row)).status, 'submitted')
+    pool.block += 1
+    assert.equal((await checkItem(row)).status, 'cancelled')
+  }
+  // A cancel the network turned down can't land, so the original doesn't wait for it. One that got no answer still can.
+  const pool = poolNode()
+  const row = await sendItem('ethereumclassic-main')
+  pool.mine(row.hash)
+  const cancel = { hash: '0x' + 'cc'.repeat(32), created: Date.now(), fee: '0.001', cancel: true }
+  const status = async (mark) => (await checkItem({ ...row, tries: [{ ...cancel, ...mark }] })).status
+  assert.equal(await status({ refused: 'no' }), 'confirmed')
+  assert.equal(await status({ refused: 'low' }), 'confirmed')
+  for (const mark of [{}, { refused: 'lost' }, { refused: 'no', seen: true }]) assert.equal(await status(mark), 'submitted')
+})
+
+test('two tabs: a version one of them knows is never lost, whoever saves last', async (context) => {
+  const store = new Map()
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  let writes = 0
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => { writes++; store.set(key, String(value)) }, removeItem: (key) => store.delete(key) } })
+  context.after(() => { if (before) Object.defineProperty(globalThis, 'localStorage', before); else delete globalThis.localStorage })
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+  const [a, b, c] = await Promise.all(['a', 'b', 'c'].map((tab) => import(`../src/storage.ts?tab=${tab}`)))
+  const now = Date.now()
+  const row = { hash: '0x' + 'aa'.repeat(32), network: 'ethereum-main', to: recipient.addresses.ethereum, value: '0.25', created: now, status: 'submitted', from: source.addresses.ethereum, nonce: 7 }
+  const other = { ...row, hash: '0x' + 'bb'.repeat(32), nonce: 3, created: now - 1000 }
+  const version = (letter, created, more) => ({ hash: '0x' + letter.repeat(64), price: '2', tip: '2', fee: '0.001', created, ...more })
+  const find = (tab) => tab.readActivity('w').find((entry) => entry.hash === row.hash)
+  const follow = async (tab) => { await new Promise((done) => tab.followActivity('w', done)); await new Promise((done) => setTimeout(done, 20)) }
+  await a.loadActivity('w', key)
+  a.saveActivity('w', row); a.saveActivity('w', other); await a.activitySaved()
+  await b.loadActivity('w', key)
+  // Tab A speeds up, tab B is asleep and then saves something else.
+  a.changeActivity('w', row, (item) => ({ ...item, tries: [version('c', now + 1, { raw: '0x01' })] })); await a.activitySaved()
+  b.changeActivity('w', other, (item) => ({ ...item, status: 'confirmed' })); await b.activitySaved()
+  assert.equal((await c.loadActivity('w', key)).find((entry) => entry.hash === row.hash).tries.length, 1)
+  // A tab from before this was built writes its whole old list: the one that knows more puts it back.
+  const oldTab = async (items) => {
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode('still/activity/1/w') }, key, new TextEncoder().encode(JSON.stringify(items)))
+    store.set([...store.keys()][0], JSON.stringify({ iv: Buffer.from(iv).toString('base64'), data: Buffer.from(data).toString('base64') }))
+  }
+  await oldTab([{ ...row, status: 'failed' }, { ...other, status: 'confirmed' }])
+  await follow(a)
+  assert.deepEqual([find(a).status, find(a).tries.length], ['submitted', 1])
+  assert.equal((await c.loadActivity('w', key)).find((entry) => entry.hash === row.hash).tries.length, 1)
+  // Both add one: both stay. What is known about one (sent, no signed copy needed) comes along.
+  b.changeActivity('w', row, (item) => ({ ...item, tries: [version('d', now + 2)] })); await b.activitySaved()
+  a.changeActivity('w', row, (item) => ({ ...item, tries: item.tries.map(({ raw, ...entry }) => ({ ...entry, seen: true })) })); await a.activitySaved()
+  await follow(b)
+  for (const tab of [a, b]) assert.deepEqual(find(tab).tries.map((entry) => [entry.hash[2], entry.seen, entry.raw]), [['c', true, undefined], ['d', undefined, undefined]])
+  // A result isn't undone by an older copy, and tabs that agree stop writing.
+  a.changeActivity('w', row, (item) => ({ ...item, status: 'confirmed', landed: item.tries[0].hash })); await a.activitySaved()
+  b.changeActivity('w', other, (item) => ({ ...item, value: '1' })); await b.activitySaved()
+  assert.equal(find(b).status, 'confirmed')
+  await follow(a)
+  const settled = writes
+  await follow(b); await follow(a)
+  assert.equal(writes, settled)
 })
 
 test('worker: a build file that is gone gets a 404, however its path is spelled, and never the home page', async () => {
@@ -1312,7 +1953,7 @@ test('vault: Argon2id for new and reopened wallets, old ones still open, and the
   // whatever is typed: with account protection on that would erase the wallet after five right passwords.
   const intact = store.get('still.vault.v1')
   const unreadable = { message: /can’t read the saved wallet/ }
-  for (const broken of ['{', 'null', '[]', '7', JSON.stringify({ ...saved(), version: 2 }), JSON.stringify({ ...saved(), id: 'x' }),
+  for (const broken of ['{', 'null', '[]', '7', JSON.stringify({ ...saved(), version: 3 }), JSON.stringify({ ...saved(), id: 'x' }),
     JSON.stringify({ ...saved(), kdf: { name: 'argon2id', m: 8, t: 1 } }), JSON.stringify({ ...saved(), kdf: { name: 'scrypt', m: 65536, t: 3 } }), JSON.stringify({ ...saved(), kdf: 'argon2id' }),
     JSON.stringify({ ...saved(), salt: 'AAAA' }), JSON.stringify({ ...saved(), iv: '!' }), JSON.stringify({ ...saved(), data: '' }), JSON.stringify({ ...saved(), data: undefined })]) {
     store.set('still.vault.v1', broken)
@@ -1588,6 +2229,158 @@ test('test runs: what moves and what gets handed out is read from the run, risky
   assert.equal(quiet.simulation, undefined)
 })
 
+test('gateway: a provider that turns Still away or is busy is replaced by the next one, with the same request', async () => {
+  let answer
+  let seen = []
+  const local = createGateway({}, async (url, init) => { seen.push([String(url), init.method, init.body]); return answer(new URL(url), init) })
+  const server = createServer((request, response) => { void local(request, response, () => response.writeHead(404).end()) })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const ask = async (path, body, type = 'application/json') => {
+    seen = []
+    const reply = await fetch(`http://127.0.0.1:${server.address().port}/api/rpc/${path}`, body === undefined ? {} : { method: 'POST', headers: { 'content-type': type }, body })
+    return { status: reply.status, text: await reply.text(), hosts: seen.map(([url]) => new URL(url).host) }
+  }
+  const rpc = (method, params = []) => JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+  const no = (status) => new Response('{"message":"no"}', { status })
+  try {
+    // Algorand: over the daily quota (403). The backup gets the whole path and query.
+    const algo = '/v2/accounts/EP2D7TV7IAFANZHK3B6QLKB53N5UTD7RARVXZTWCPCRQQBKYVGM2XIMT2Q?exclude=all'
+    answer = (url) => url.host === 'algorand.drpc.org' ? no(403) : Response.json({ amount: 400_000 })
+    let got = await ask('algorand-main' + algo)
+    assert.deepEqual([got.status, JSON.parse(got.text).amount, got.hosts], [200, 400_000, ['algorand.drpc.org', 'mainnet-api.4160.nodely.dev']])
+    assert.equal(seen[1][0], 'https://mainnet-api.4160.nodely.dev' + algo)
+    // An answer about the address itself stays one, no second provider is asked.
+    answer = () => no(404)
+    got = await ask('algorand-main' + algo)
+    assert.deepEqual([got.status, got.hosts.length], [404, 1])
+
+    // JSON-RPC: paid only (400 or 403) moves on at once, busy (429) tries the backups before asking again.
+    answer = (url) => url.host === 'rpc.etcmc.xyz' ? no(400) : Response.json({ jsonrpc: '2.0', id: 1, result: '0x1' })
+    got = await ask('ethereumclassic-main', rpc('eth_getBalance', ['0x' + '11'.repeat(20), 'latest']))
+    assert.deepEqual([got.status, got.hosts], [200, ['rpc.etcmc.xyz', 'etc.etcdesktop.com']])
+    assert.equal(seen[0][2], seen[1][2])
+    let busy = 0
+    answer = (url) => url.host === 'evm.cronos.org' && busy++ ? Response.json({ jsonrpc: '2.0', id: 1, result: '0x2' }) : no(429)
+    got = await ask('cronos-main', rpc('eth_getBalance', ['0x' + '11'.repeat(20), 'latest']))
+    assert.deepEqual([got.status, got.hosts], [200, ['evm.cronos.org', 'cronos-evm-rpc.publicnode.com', 'cronos.drpc.org', 'evm.cronos.org']])
+    answer = () => no(429)
+    assert.equal((await ask('cronos-main', rpc('eth_chainId'))).status, 429)
+
+    // Bitcoin: the backup speaks the same API.
+    const btc = `/address/${source.addresses.bitcoin}`
+    answer = (url) => url.host === 'mempool.space' ? no(429) : Response.json({ chain_stats: {}, mempool_stats: {} })
+    got = await ask('bitcoin-main' + btc)
+    assert.equal(got.status, 200)
+    assert.equal(seen[1][0], 'https://blockstream.info/api' + btc)
+
+    // Bitcoin Cash: Bitcore away, Haskoin's answers come in the same shape. Coins that carry a token are left out.
+    const bch = source.addresses.bitcoincash.replace('bitcoincash:', '')
+    const id = 'ab'.repeat(32)
+    answer = (url) => {
+      if (url.host === 'api.bitcore.io') return no(403)
+      assert.equal(url.host, 'api.haskoin.com')
+      if (url.pathname === `/bch/address/bitcoincash:${bch}/balance`) return Response.json({ confirmed: 900, unconfirmed: -100 })
+      if (url.pathname === `/bch/address/bitcoincash:${bch}/unspent`) return Response.json([
+        { txid: id, index: 0, value: 700, block: { height: 5, position: 1 }, token: null }, { txid: id, index: 1, value: 100, block: { mempool: 1 }, token: null }, { txid: id, index: 2, value: 100, block: { height: 5 }, token: { category: 'cd' } },
+      ])
+      if (url.pathname === '/bch/block/height/0') return Response.json([{ hash: '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f' }])
+      if (url.pathname === `/bch/transaction/${id}`) return Response.json({ block: { height: 5 }, deleted: false })
+      if (url.pathname === '/bch/transactions') return Response.json({ txid: id })
+      assert.fail(url.pathname)
+    }
+    got = await ask(`bitcoincash-main/address/${bch}`)
+    assert.deepEqual(got.hosts, ['api.bitcore.io', 'api.haskoin.com'])
+    assert.deepEqual(JSON.parse(got.text), { chain_stats: { funded_txo_sum: 900, spent_txo_sum: 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 100 } })
+    assert.deepEqual(JSON.parse((await ask(`bitcoincash-main/address/${bch}/utxo`)).text).map((coin) => [coin.vout, coin.value, coin.status.confirmed]), [[0, 700, true], [1, 100, false]])
+    assert.match((await ask('bitcoincash-main/block-height/0')).text, /^000000000019d668/)
+    assert.deepEqual(JSON.parse((await ask(`bitcoincash-main/tx/${id}/status`)).text), { confirmed: true })
+    assert.equal((await ask('bitcoincash-main/tx', 'abcd', 'text/plain')).text, id)
+
+    // Dogecoin: Blockchair steps in, and only counts when it answers for this address.
+    const doge = source.addresses.dogecoin
+    answer = (url) => url.host === 'api.bitcore.io' ? no(503) : Response.json({ data: { [doge]: { address: { balance: 1234 }, utxo: [{ transaction_hash: id, index: 3, value: 1234, block_id: 9 }] } } })
+    got = await ask(`dogecoin-main/address/${doge}`)
+    assert.deepEqual(got.hosts, ['api.bitcore.io', 'api.bitcore.io', 'api.blockchair.com'])
+    assert.equal(JSON.parse(got.text).chain_stats.funded_txo_sum, 1234)
+    assert.equal(JSON.parse((await ask(`dogecoin-main/address/${doge}/utxo`)).text)[0].vout, 3)
+    answer = (url) => url.host === 'api.bitcore.io' ? no(403) : Response.json({ data: null })
+    assert.equal((await ask(`dogecoin-main/address/${doge}`)).status, 502)
+
+    // Zcash has one provider: a hiccup gets a second try, a refusal doesn't.
+    const zec = source.addresses.zcash
+    let tries = 0
+    answer = () => tries++ ? Response.json({ data: { [zec]: { address: { balance: 55 } } } }) : no(503)
+    got = await ask(`zcash-main/address/${zec}`)
+    assert.deepEqual([got.status, JSON.parse(got.text).chain_stats.funded_txo_sum, got.hosts.length], [200, 55, 2])
+    answer = () => no(430)
+    got = await ask(`zcash-main/address/${zec}`)
+    assert.deepEqual([got.status, got.hosts.length], [502, 1])
+
+    // A 200 without an amount in it is no answer, never an empty wallet: the backup is asked.
+    answer = (url) => url.host === 'api.bitcore.io' ? Response.json({ error: 'maintenance' }) : Response.json({ data: { [doge]: { address: { balance: 77 }, utxo: [{ transaction_hash: id, index: 1, value: 77, block_id: 9 }] } } })
+    assert.equal(JSON.parse((await ask(`dogecoin-main/address/${doge}`)).text).chain_stats.funded_txo_sum, 77)
+    assert.equal(JSON.parse((await ask(`dogecoin-main/address/${doge}/utxo`)).text).length, 1)
+    for (const reply of [{ error: 'maintenance' }, { balanceSat: null, unconfirmedBalanceSat: 0 }]) {
+      answer = () => Response.json(reply)
+      assert.equal((await ask(`dash-main/address/${source.addresses.dash}`)).status, 502)
+      assert.equal((await ask(`dash-main/address/${source.addresses.dash}/utxo`)).status, 502)
+    }
+
+    // A signed transaction: refused as bad stays refused, and one that may be out already goes nowhere else.
+    answer = () => no(400)
+    got = await ask('dogecoin-main/tx', 'abcd', 'text/plain')
+    assert.deepEqual([got.status, got.hosts], [400, ['api.bitcore.io']])
+    for (const [chain, host] of [['dogecoin', 'api.bitcore.io'], ['bitcoincash', 'api.bitcore.io'], ['dash', 'insight.dash.org'], ['zcash', 'api.blockchair.com']]) {
+      for (const broken of [() => no(500), () => no(504), () => { throw new Error('cut off') }]) {
+        answer = broken
+        got = await ask(`${chain}-main/tx`, 'abcd', 'text/plain')
+        assert.deepEqual([got.status, got.hosts], [502, [host]], chain)
+      }
+      // Turned away unread everywhere: the answer the wallet marks as failed.
+      answer = () => no(429)
+      got = await ask(`${chain}-main/tx`, 'abcd', 'text/plain')
+      assert.equal(neverSent(got.status, got.text), true, chain)
+    }
+    answer = (url) => url.host === 'api.bitcore.io' ? no(429) : Response.json({ data: { transaction_hash: id } })
+    assert.equal((await ask('dogecoin-main/tx', 'abcd', 'text/plain')).text, id)
+    answer = () => no(403)
+    got = await ask('bitcoin-main/tx', 'abcd', 'text/plain')
+    assert.equal(neverSent(got.status, got.text), true)
+    answer = (url) => url.host === 'mempool.space' ? no(503) : no(429)
+    got = await ask('bitcoin-main/tx', 'abcd', 'text/plain')
+    assert.equal(neverSent(got.status, got.text), false)
+
+    // A provider that takes a send and says so late is waited for (the read limit is 3 seconds).
+    answer = (_url, init) => new Promise((done, fail) => {
+      const timer = setTimeout(() => done(Response.json({ txid: id })), 3_300)
+      init.signal.addEventListener('abort', () => { clearTimeout(timer); fail(init.signal.reason) }, { once: true })
+    })
+    got = await ask('dogecoin-main/tx', 'abcd', 'text/plain')
+    assert.deepEqual([got.status, got.text, got.hosts.length], [200, id, 1])
+
+    // EVM and Solana: the first node may have taken it before going quiet, so the next one's no isn't passed on as final. "Already known" is a yes.
+    for (const [path, method, message, status] of [
+      ['cronos-main', 'eth_sendRawTransaction', 'nonce too low: next nonce 6, tx nonce 5', 502], ['cronos-main', 'eth_sendRawTransaction', 'already known', 200],
+      ['cronos-main', 'eth_call', 'execution reverted', 200], ['solana-main', 'sendTransaction', 'Blockhash not found', 502],
+    ]) {
+      let calls = 0
+      answer = () => { if (!calls++) throw new Error('stalled'); return Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32000, message } }) }
+      got = await ask(path, rpc(method, ['0xabcd']))
+      assert.deepEqual([got.status, got.hosts.length], [status, 2], message)
+    }
+    // The same after any answer that isn't a turn-away. After a 429 or 403 nobody else had it, so the next node's no counts.
+    for (const [first, status] of [[408, 502], [499, 502], [400, 502], [503, 502], [429, 200], [403, 200]]) {
+      let calls = 0
+      answer = () => calls++ ? Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'nonce too low' } }) : no(first)
+      assert.equal((await ask('cronos-main', rpc('eth_sendRawTransaction', ['0xabcd']))).status, status, String(first))
+    }
+    // Without a lost try the node's own no still gets through.
+    answer = () => Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'nonce too low' } })
+    assert.equal((await ask('cronos-main', rpc('eth_sendRawTransaction', ['0xabcd']))).status, 200)
+  } finally { server.close() }
+})
+
 test('gateway: test runs are one block of plain calls, and go to a provider that can run them', async () => {
   const seen = []
   const local = createGateway({}, async (url, init) => { seen.push([String(url), JSON.parse(init.body).method]); return Response.json({ jsonrpc: '2.0', id: 1, result: [] }) })
@@ -1642,6 +2435,8 @@ test('hardware wallets: saved sealed, opened without keys, and only their own ne
   assert.deepEqual(opened.hardware, device)
   assert.equal(opened.addresses.ethereum, device.ethereum)
   assert.equal(opened.addresses.bitcoin, device.bitcoin.address)
+  // It stays on that one address.
+  assert.equal(opened.addresses.bitcoinAccount, '')
   assert.equal(opened.addresses.solana, '')
   assert.equal(opened.addresses.monero, '')
   // It was the open wallet when Still was locked, so unlocking opens it again.
@@ -1670,6 +2465,307 @@ test('hardware wallets: saved sealed, opened without keys, and only their own ne
   await assert.rejects(accountSession(session, slot), /could not open this wallet/)
   // Unlock falls back to the first wallet instead of locking you out.
   assert.equal((await unlockVault('Long-enough-1!')).slot, 0)
+})
+
+/** Storage like a browser's: the saved keys are its own properties, so Object.keys works too. */
+function browserStorage(saved = {}) {
+  return Object.assign(Object.create({
+    getItem(key) { return Object.hasOwn(this, key) ? this[key] : null },
+    setItem(key, value) { this[key] = String(value) },
+    removeItem(key) { delete this[key] },
+  }), saved)
+}
+
+/** Stands in for the key worker: the same Argon2id, but a password already worked out isn't worked out again. These tests unlock a lot. */
+function rememberKeys() {
+  const known = new Map()
+  globalThis.Worker = class {
+    async postMessage({ id, password, salt, m, t }) {
+      const name = JSON.stringify([[...password], [...salt], m, t])
+      const { argon2id } = await import('@noble/hashes/argon2.js')
+      if (!known.has(name)) known.set(name, argon2id(password, salt, { m, t, p: 1, dkLen: 32 }))
+      this.onmessage({ data: { id, key: new Uint8Array(known.get(name)) } })
+    }
+    terminate() {}
+  }
+}
+
+const decoyStart = (change = {}) => {
+  const preferences = { currency: 'eur', hide: false, hideAddresses: false, offline: false, environment: 'main', autoLock: 5, rpc: {}, protect: false, ...change }
+  const { currency: _currency, environment: _environment, ...sealed } = preferences
+  return { preferences, settings: { ...sealed, tor: false, slippage: 0, debug: false, debugToken: '' }, torKey: 'still.tor.v1' }
+}
+
+test('decoy: a second password opens a wallet of its own, and nothing done with it touches the first vault', async (context) => {
+  globalThis.localStorage = browserStorage()
+  rememberKeys()
+  context.after(() => { delete globalThis.Worker })
+  globalThis.isSecureContext = true
+  const vault = await import('../src/vault.ts')
+  const storage = await import('../src/storage.ts')
+  const { settingsOf } = await import('../src/scope.ts')
+  settingsOf()
+  const [real, fake, third] = ['Real-pass-1!', 'Decoy-pass-1!', 'Third-pass-1!']
+  const session = await vault.createVault(newPhrase(), real)
+  storage.savePreferences(decoyStart().preferences)
+  storage.saveWalletName(session.id, 'Savings')
+  storage.saveAccounts(session.vault, { count: 3, order: [0, 1, 2], active: 2 })
+  const first = localStorage.getItem('still.vault.v1')
+  const names = Object.keys(localStorage).filter((key) => key !== 'still.walletNames.v1')
+  const kept = Object.fromEntries(names.map((key) => [key, localStorage[key]]))
+  // While there's a decoy the first vault carries another label, so tabs from before decoys ask for a reload instead of judging passwords. The rest is the same.
+  const untouched = () => { for (const key of names) assert.equal(key === 'still.vault.v1' ? localStorage[key].replace('"version":2', '"version":1') : localStorage[key], kept[key], key) }
+
+  await assert.rejects(vault.createDecoy(session, 'Wrong-pass-1!', fake, decoyStart()), /^Error: Incorrect password$/)
+  await assert.rejects(vault.createDecoy(session, real, real, decoyStart()), /different from your current/)
+  await assert.rejects(vault.createDecoy(session, real, 'short', decoyStart()), /requirements/)
+  assert.equal(localStorage.getItem('still.vaults.v1'), null)
+  assert.equal(await vault.hasDecoy(session), false)
+
+  const phrase = await vault.createDecoy(session, real, fake, decoyStart())
+  assert.equal(phrase.split(' ').length, 12)
+  assert.equal(await vault.hasDecoy(session), true)
+  untouched()
+  assert.equal(JSON.parse(localStorage.getItem('still.vault.v1')).version, 2)
+  // Its words and the first wallet's words are nowhere in plain storage.
+  const all = JSON.stringify(localStorage)
+  assert.ok(!all.includes(phrase) && !all.includes(session.mnemonic))
+  await assert.rejects(vault.createDecoy(session, real, third, decoyStart()), /saved wallet changed/)
+
+  const decoy = await vault.unlockVault(fake)
+  assert.equal(decoy.mnemonic, phrase)
+  assert.notEqual(decoy.vault, session.vault)
+  assert.notEqual(decoy.addresses.ethereum, session.addresses.ethereum)
+  assert.equal(decoy.slot, 0)
+  const opened = await vault.unlockVault(real)
+  assert.equal(opened.vault, session.vault)
+  assert.equal(opened.root, session.root)
+  assert.equal(opened.slot, 2)
+  await assert.rejects(vault.unlockVault('Nobody-pass-1!'), /^Error: Incorrect password$/)
+
+  // Both vaults share the salt and the settings of the slow part, so any password takes one run of it.
+  const [a, b] = [JSON.parse(first), JSON.parse(localStorage.getItem('still.vaults.v1'))[0]]
+  assert.equal(a.salt, b.salt)
+  assert.deepEqual(a.kdf, b.kdf)
+  assert.notEqual(a.iv, b.iv)
+
+  // The decoy knows of no other wallet, name or decoy.
+  assert.equal(await vault.hasDecoy(decoy), false)
+  assert.equal(storage.mayHaveDecoy(decoy.vault), false)
+  assert.equal(storage.mayHaveDecoy(session.vault), true)
+  assert.equal(storage.walletName(decoy.id), 'Wallet 1')
+  assert.deepEqual(storage.walletIds(decoy.vault).map((entry) => entry.account), [0])
+  storage.saveAccounts(decoy.vault, { count: 2, order: [1, 0], active: 1 })
+  assert.deepEqual(storage.walletIds(session.vault).map((entry) => entry.account), [0, 1, 2])
+  assert.equal((await vault.unlockVault(fake)).slot, 1)
+  untouched()
+
+  // Settings changed in the decoy stay in the decoy.
+  assert.equal(settingsOf(decoy.vault), true)
+  assert.equal(storage.readPreferences().currency, 'eur')
+  storage.savePreferences({ ...storage.readPreferences(), currency: 'usd', hide: true })
+  assert.equal(settingsOf(), true)
+  assert.deepEqual([storage.readPreferences().currency, storage.readPreferences().hide], ['eur', false])
+  untouched()
+
+  // A wallet with its own phrase, added in the decoy.
+  const extra = newPhrase()
+  await vault.addOwnPhrase(decoy, extra, 100)
+  assert.equal((await vault.walletSource(decoy, 100)).mnemonic, extra)
+  untouched()
+
+  // Showing words or deleting takes the open wallet's own password. The other one is simply wrong.
+  await vault.checkPassword(decoy.vault, fake)
+  await vault.checkPassword(session.vault, real)
+  await assert.rejects(vault.checkPassword(decoy.vault, real), /^Error: Incorrect password$/)
+  await assert.rejects(vault.checkPassword(session.vault, fake), /^Error: Incorrect password$/)
+  await assert.rejects(vault.deleteWallet(decoy, real), /^Error: Incorrect password$/)
+  untouched()
+
+  // A handed over session (side panel) works for both, and only with the phrase of that vault.
+  assert.equal((await vault.resumeSession(decoy.vault, decoy.root, 0)).vault, decoy.vault)
+  assert.equal((await vault.resumeSession(session.vault, session.root, 0)).vault, session.vault)
+  await assert.rejects(vault.resumeSession(session.vault, decoy.root, 0))
+  await assert.rejects(vault.resumeSession(decoy.vault, session.root, 0))
+
+  // Passwords: the first wallet can't take the decoy's, the decoy's can be changed from the first wallet and from the decoy.
+  await assert.rejects(vault.changePassword(session.vault, real, fake), /That is your decoy password/)
+  untouched()
+  await vault.changeDecoyPassword(session, real, third)
+  await assert.rejects(vault.unlockVault(fake), /^Error: Incorrect password$/)
+  assert.equal((await vault.unlockVault(third)).vault, decoy.vault)
+  await vault.changePassword(decoy.vault, third, fake)
+  assert.equal((await vault.unlockVault(fake)).vault, decoy.vault)
+  untouched()
+
+  // The decoy takes the first wallet's password without a word (it can't know), and the first wallet still wins. It never gets locked out.
+  await vault.changePassword(decoy.vault, fake, real)
+  assert.equal((await vault.unlockVault(real)).vault, session.vault)
+  await vault.changeDecoyPassword(session, real, fake)
+  assert.equal((await vault.unlockVault(fake)).vault, decoy.vault)
+
+  // Forgot password: each phrase resets its own wallet.
+  await vault.checkRecoveryPhrase(phrase)
+  assert.equal((await vault.resetPassword(phrase, third)).vault, decoy.vault)
+  assert.equal((await vault.unlockVault(third)).vault, decoy.vault)
+  untouched()
+  assert.equal((await vault.resetPassword(session.root, 'New-real-1!')).vault, session.vault)
+  assert.equal((await vault.unlockVault('New-real-1!')).root, session.root)
+  assert.equal((await vault.unlockVault(third)).vault, decoy.vault)
+  await assert.rejects(vault.checkRecoveryPhrase(newPhrase()))
+
+  // Removed from the first wallet: nothing with its ID stays behind.
+  await vault.removeDecoy(session, 'New-real-1!')
+  assert.equal(await vault.hasDecoy(session), false)
+  assert.ok(!JSON.stringify(localStorage).includes(decoy.vault))
+  assert.equal(localStorage.getItem('still.vaults.v1'), null)
+  assert.equal(localStorage.getItem('still.decoy.v1'), null)
+  assert.equal(JSON.parse(localStorage.getItem('still.vault.v1')).version, 1)
+  await assert.rejects(vault.unlockVault(third), /^Error: Incorrect password$/)
+  assert.equal((await vault.unlockVault('New-real-1!')).root, session.root)
+  assert.equal(storage.walletName(session.id), 'Savings')
+})
+
+test('decoy: deleting it, five wrong passwords, damaged data and full storage never cost the first wallet', async (context) => {
+  globalThis.localStorage = browserStorage()
+  rememberKeys()
+  context.after(() => { delete globalThis.Worker })
+  globalThis.isSecureContext = true
+  const vault = await import('../src/vault.ts')
+  const storage = await import('../src/storage.ts')
+  const { isEmptied, setEmptied, settingsOf } = await import('../src/scope.ts')
+  settingsOf()
+  setEmptied(false)
+  const [real, fake] = ['Real-pass-1!', 'Decoy-pass-1!']
+  const session = await vault.createVault(newPhrase(), real)
+  storage.savePreferences(decoyStart().preferences)
+  const first = localStorage.getItem('still.vault.v1')
+  const phrase = await vault.createDecoy(session, real, fake, decoyStart())
+  const both = { ...localStorage }
+
+  // Delete wallet in the decoy: the decoy goes, the app shows no wallet for this visit, the first vault stays as it was.
+  const decoy = await vault.unlockVault(fake)
+  await vault.createDecoy(decoy, fake, 'Nested-pass-1!', decoyStart())
+  assert.equal((await vault.unlockVault('Nested-pass-1!')).slot, 0)
+  await vault.deleteWallet(decoy, fake)
+  assert.equal(localStorage.getItem('still.vault.v1'), first)
+  assert.equal(localStorage.getItem('still.vaults.v1'), null)
+  assert.ok(!JSON.stringify({ ...localStorage, 'still.decoy.v1': '' }).includes(decoy.vault))
+  assert.equal(storage.walletSaved(), false)
+  // A wallet made right after goes next to the first one, not over it.
+  const fresh = await vault.createVault(newPhrase(), 'Fresh-pass-1!')
+  assert.equal(isEmptied(), false)
+  assert.equal(localStorage.getItem('still.vault.v1').replace('"version":2', '"version":1'), first)
+  assert.equal((await vault.unlockVault('Fresh-pass-1!')).vault, fresh.vault)
+  assert.equal((await vault.unlockVault(real)).root, session.root)
+  assert.equal(await vault.hasDecoy(session), false)
+
+  // Account protection on in the decoy only: five wrong tries take the decoy.
+  const protectedDecoy = () => {
+    globalThis.localStorage = browserStorage(both)
+    storage.savePreferences(decoyStart().preferences)
+    settingsOf(decoy.vault)
+    storage.savePreferences({ ...storage.readPreferences(), protect: true })
+    settingsOf()
+  }
+  protectedDecoy()
+  assert.deepEqual(storage.protectedVaults(), [decoy.vault])
+  assert.equal(storage.lockProtected(), true)
+  await vault.eraseLocked(session.vault)
+  assert.equal(localStorage.getItem('still.vault.v1'), first)
+  assert.equal(localStorage.getItem('still.vaults.v1'), null)
+  assert.equal(storage.walletSaved(), false)
+  setEmptied(false)
+  assert.equal((await vault.unlockVault(real)).root, session.root)
+
+  // Off everywhere: nothing is erased.
+  globalThis.localStorage = browserStorage(both)
+  assert.equal(storage.lockProtected(), false)
+  await vault.eraseLocked(session.vault)
+  assert.deepEqual({ ...localStorage }, both)
+
+  // On in the first wallet: everything goes, as before. 
+  storage.savePreferences(decoyStart({ protect: true }).preferences)
+  assert.equal(storage.readPreferences().protect, true)
+  assert.equal(storage.protectedVaults(), 'all')
+  await vault.eraseLocked(session.vault)
+  assert.equal(Object.keys(localStorage).length, 0)
+
+  // Deleting the first wallet takes the decoy with it.
+  globalThis.localStorage = browserStorage(both)
+  await vault.deleteWallet(session, real)
+  assert.equal(Object.keys(localStorage).length, 0)
+
+  // Two tabs make a decoy at once: one of them gets it, and it can be removed.
+  globalThis.localStorage = browserStorage(both)
+  await vault.removeDecoy(session, real)
+  assert.equal(localStorage.getItem('still.vault.v1'), first)
+  const both2 = await Promise.allSettled([fake, 'Other-pass-1!'].map((password) => vault.createDecoy(session, real, password, decoyStart())))
+  assert.deepEqual(both2.map((entry) => entry.status).sort(), ['fulfilled', 'rejected'])
+  assert.equal(JSON.parse(localStorage.getItem('still.vaults.v1')).length, 1)
+  await vault.removeDecoy(session, real)
+  assert.equal(localStorage.getItem('still.vault.v1'), first)
+  assert.equal(localStorage.getItem('still.vaults.v1'), null)
+
+  // The first vault has another salt (an old tab saved it): the next unlock evens it out, same password, still one slow run for both.
+  globalThis.localStorage = browserStorage(both)
+  const spares = localStorage.getItem('still.vaults.v1')
+  localStorage.removeItem('still.vaults.v1')
+  await vault.changePassword(session.vault, real, 'Moved-real-1!')
+  localStorage.setItem('still.vaults.v1', spares)
+  assert.notEqual(JSON.parse(localStorage.getItem('still.vault.v1')).salt, JSON.parse(spares)[0].salt)
+  assert.equal((await vault.unlockVault(fake)).mnemonic, phrase)
+  assert.equal((await vault.unlockVault('Moved-real-1!')).root, session.root)
+  for (let wait = 0; wait < 100 && JSON.parse(localStorage.getItem('still.vault.v1')).salt !== JSON.parse(spares)[0].salt; wait++) await new Promise((done) => setTimeout(done, 50))
+  assert.equal(JSON.parse(localStorage.getItem('still.vault.v1')).salt, JSON.parse(spares)[0].salt)
+  assert.equal(JSON.parse(localStorage.getItem('still.vault.v1')).version, 2)
+  assert.equal((await vault.unlockVault('Moved-real-1!')).root, session.root)
+  assert.equal(localStorage.getItem('still.vaults.v1'), spares)
+
+  // Account protection switched in the first wallet is switched in the decoy too, in its sealed copy as well.
+  globalThis.localStorage = browserStorage(both)
+  storage.savePreferences({ ...storage.readPreferences(), protect: true })
+  await vault.matchProtection(session)
+  settingsOf(decoy.vault)
+  assert.deepEqual([storage.readPreferences().protect, storage.readPreferences().currency], [true, 'eur'])
+  storage.forgetWalletData()
+  const copied = await storage.openGuard(decoy.vault, decoy.activityKey, decoyStart().settings, true, true)
+  assert.deepEqual([copied.protect, copied.autoLock], [true, 5])
+  storage.savePreferences({ ...storage.readPreferences(), protect: false })
+  settingsOf()
+  assert.equal(storage.lockProtected(), true)
+
+  // Damaged decoy data: the first wallet opens, and no try counts as a wrong password.
+  for (const damaged of ['nonsense', '{}', '[null]', '[{"version":1}]', '["x"]', '']) {
+    globalThis.localStorage = browserStorage({ ...both, 'still.vaults.v1': damaged })
+    assert.equal((await vault.unlockVault(real)).root, session.root, damaged)
+    await assert.rejects(vault.unlockVault(fake), (problem) => problem.message !== 'Incorrect password', damaged)
+  }
+  // Damaged first vault: the decoy still opens, a wrong password isn't called one.
+  globalThis.localStorage = browserStorage({ ...both, 'still.vault.v1': 'nonsense' })
+  await assert.rejects(vault.unlockVault('Nobody-pass-1!'), (problem) => problem.message !== 'Incorrect password')
+
+  // Storage that fills up at any write while the decoy is made: no decoy, no leftovers, first wallet as it was.
+  globalThis.localStorage = browserStorage(both)
+  await vault.removeDecoy(session, real)
+  const before = { ...localStorage }
+  for (let writes = 0; ; writes++) {
+    globalThis.localStorage = browserStorage(before)
+    let left = writes
+    Object.getPrototypeOf(localStorage).setItem = function (key, value) { if (!left--) throw new Error('QuotaExceededError'); this[key] = String(value) }
+    const made = await vault.createDecoy(session, real, fake, decoyStart()).then(() => true, (problem) => { assert.match(problem.message, /could not save the new wallet/); return false })
+    if (made) { assert.ok(writes >= 3); break }
+    assert.ok(writes < 20)
+    assert.deepEqual({ ...localStorage }, before)
+  }
+
+  // The settings a decoy starts with open with its key, so its first unlock doesn't say they were changed.
+  globalThis.localStorage = browserStorage(both)
+  const reopened = await vault.unlockVault(fake)
+  assert.equal(reopened.mnemonic, phrase)
+  assert.equal(await vault.settingsMarker(reopened.vault, reopened.root), 'sealed')
+  const guard = await storage.openGuard(reopened.vault, reopened.activityKey, decoyStart().settings, true, false)
+  assert.equal(guard.settings?.autoLock ?? guard.autoLock, 5)
 })
 
 test('ledger: commands split into USB packets and join back, and bitcoin merkle proofs lead to the root', async () => {
@@ -1882,4 +2978,403 @@ test('trezor: messages cross USB in packets, and another model, another seed or 
   await assert.rejects(signer.signEvmMessage(session, 'hi'), /Trezor model isn’t supported/)
   plugged.model = 'T'
   assert.equal(await recoverMessageAddress({ message: 'hi', signature: await signer.signEvmMessage(session, 'hi') }), owner.address)
+})
+
+test('watched wallets: a pasted address is matched to its network, and secrets are never taken for one', async () => {
+  const { readAddress } = await import('../src/readAddress.ts')
+  const { watchHolds, watchName } = await import('../src/watch.ts')
+  const { addressFor } = await import('../src/networks.ts')
+  // Every network's own address is recognized, on that network. Monero is told apart and refused.
+  for (const network of Object.values(networks)) {
+    const read = await readAddress(` ${addressFor(network, source.addresses)}\n`)
+    if (network.chain === 'monero') assert.deepEqual(read, { matches: [], keyLike: false, refused: 'monero' })
+    else assert.ok(read.matches.some((entry) => watchHolds(entry, network)), network.id)
+  }
+  const only = async (text) => { const { matches, refused } = await readAddress(text); assert.equal(refused, undefined, text); assert.equal(matches.length, 1, text); return matches[0] }
+  assert.deepEqual(await only('0xd8da6bf26964af9d7eed9e03e53415d37aa96045'), { network: 'ethereum-main', address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045' })
+  assert.equal((await only('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa')).network, 'bitcoin-main')
+  assert.equal((await only('bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr')).network, 'bitcoin-main')
+  assert.equal((await only('qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a')).address, 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a')
+  assert.equal((await only('EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N')).address, (await only('0:83dfd552e63729b472fcbcc8c45ebcc6691702558b68ec7527e1ba403a0f31a8')).address)
+  // Typos, sentences, links and the zero address are nothing.
+  for (const text of ['', '0x123', '0xD8dA6BF26964aF9D7eEd9e03E53415D37aA96045', '0x' + '0'.repeat(40), 'https://stillwallet.net', 'bc1qt3tm4p8nqtv3vaw7va557ddazaxj58zprd3jff']) assert.deepEqual((await readAddress(text)).matches, [], text)
+  // Secrets, in the shapes wallets show them.
+  const words = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+  for (const text of [words, words.replaceAll(' ', '\n'), words.split(' ').map((word, index) => `${index + 1}. ${word}`).join(' '), newPhrase()]) assert.equal((await readAddress(text)).refused, 'phrase', text)
+  for (const text of ['KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn', '5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ', 'sn3nxiW7v8KXzPzAqzyHXbSSKNuN9', '[' + Array(64).fill(7).join(',') + ']', '1'.repeat(88)]) assert.equal((await readAddress(text)).refused, 'key', text)
+  assert.equal((await readAddress('xpub6DUYn4moKgHkK2d7bXX3mHTPb6XQwRVFRMdZ6ZwLS5u3nonGVpJiFeZiQkHutwdFqxKP75jex8gvVm7ed4euYeDtMnoiF1Cz1z4CeBJYWin')).refused, 'xpub')
+  assert.equal((await readAddress('zs1z7rejlpsa98s2rrrfkwmaxu53e4ue0ulcrw0h4x5g8jl04tak0d3mm47vdtahatqrlkngh9sly')).refused, 'shielded')
+  // 64 hex characters can be an address or an Ethereum private key: flagged, so the user has to say which network first.
+  assert.equal((await readAddress('0x' + 'ab'.repeat(32))).keyLike, true)
+  assert.equal((await readAddress('ab'.repeat(32))).keyLike, true)
+  assert.equal(watchName('bitcoin-main', [{ id: '1', name: 'Bitcoin', network: 'bitcoin-main', address: 'x' }]), 'Bitcoin 2')
+})
+
+test('watched wallets: saved sealed, read without any key, and out of reach of everything that signs', async () => {
+  const store = new Map()
+  globalThis.localStorage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)), removeItem: (key) => store.delete(key) }
+  const { loadWatched, saveWatched } = await import('../src/storage.ts')
+  const entry = { id: 'a', name: 'Cold', network: 'ethereum-main', address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045' }
+  await saveWatched('v', source.activityKey, [entry, { ...entry, id: 'b', address: '0x12' }, { ...entry, id: 'c', network: 'monero-main' }])
+  assert.ok(![...store.values()].some((value) => /d8dA6BF|Cold/i.test(value)))
+  // Entries that aren't an address of their network are dropped, another wallet's key opens nothing.
+  assert.deepEqual(await loadWatched('v', source.activityKey), [entry])
+  assert.deepEqual(await loadWatched('other', source.activityKey), [])
+  await assert.rejects(loadWatched('v', (await accountSession({ vault: 'v', root: newPhrase() }, 0)).activityKey))
+
+  // Balances: only the watched address is asked for. One network is down, one coin and one token are there.
+  const { watchedBalance, watchedNetworks } = await import('../src/watchBalances.ts')
+  const { setUserTokens } = await import('../src/tokens.ts')
+  const usdc = tokens.find((token) => token.id === 'ethereum-main:USDC')
+  setUserTokens([{ network: 'ethereum-main', contract: '0x' + '77'.repeat(20), symbol: 'MINE', name: 'Mine', decimals: 18, user: 'custom', verified: true }])
+  const { fetch: before, location: place } = globalThis
+  globalThis.location = { origin: 'https://still.test', protocol: 'https:', href: 'https://still.test/' }
+  const bodies = []
+  const word = (value) => value.toString(16).padStart(64, '0')
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input?.url ?? input), 'https://still.test').pathname
+    const network = networks[path.split('/')[3]]
+    if (path.startsWith('/api/tokens/')) return Response.json([])
+    if (!network || network.id === 'base-main' || network.chain === 'hypercore') return Response.json({}, { status: 503 })
+    const body = String(init?.body ?? await input.text())
+    bodies.push(body)
+    const answer = ({ id, method, params }) => {
+      if (method === 'eth_chainId') return { jsonrpc: '2.0', id, result: toHex(network.chainId) }
+      if (method === 'eth_getBalance') return { jsonrpc: '2.0', id, result: network.id === 'ethereum-main' ? toHex(2n * 10n ** 18n) : '0x0' }
+      // aggregate3: one (true, amount) per call.
+      const { args } = decodeFunctionData({ abi: aggregate, data: params[0].data })
+      return { jsonrpc: '2.0', id, result: encodeFunctionResult({ abi: aggregate, result: args[0].map(([target]) => [true, `0x${word(target.toLowerCase() === usdc.contract.toLowerCase() ? 5_000_000n : 0n)}`]) }) }
+    }
+    const calls = JSON.parse(body)
+    return Response.json(Array.isArray(calls) ? calls.map(answer) : answer(calls))
+  }
+  const aggregate = [{ type: 'function', name: 'aggregate3', stateMutability: 'payable',
+    inputs: [{ name: 'calls', type: 'tuple[]', components: [{ type: 'address' }, { type: 'bool' }, { type: 'bytes' }] }],
+    outputs: [{ type: 'tuple[]', components: [{ type: 'bool' }, { type: 'bytes' }] }] }]
+  try {
+    const result = await watchedBalance(entry, {}, 'usd', new AbortController().signal)
+    assert.deepEqual(result.holdings.map(({ id, amount }) => [id, amount]), [['ethereum-main', 2n * 10n ** 18n], ['ethereum-main:USDC', 5_000_000n]])
+    assert.deepEqual(result.failed.sort(), ['base-main', 'hypercore-main'])
+    assert.equal(result.unavailable, false)
+    assert.ok(bodies.every((body) => !body.toLowerCase().includes(source.addresses.ethereum.slice(2).toLowerCase()) && !body.includes('77'.repeat(20))))
+    assert.deepEqual(watchedNetworks({ network: 'bitcoin-main', address: '' }).map((network) => network.id), ['bitcoin-main'])
+  } finally { globalThis.fetch = before; globalThis.location = place; setUserTokens([]) }
+
+  // A watched wallet is never the open one. These files don't even load the code that holds keys, signs or sends.
+  for (const file of ['watch.ts', 'readAddress.ts', 'watchBalances.ts', 'useWatched.ts', 'components/Watched.tsx']) {
+    const code = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+    for (const [line] of code.matchAll(/^import (?!type ).*$|import\('.*?'\)/gm)) assert.doesNotMatch(line, /vault|derive|dapps|walletconnect|\/hw\/|swap|useWallet|Transfer|ledgerTransfers|quote|sign/i, file)
+  }
+})
+
+test('permissions: the history is read by the server, every permission once, and nothing about who asks', async () => {
+  const { readGiven, givenPermissions } = await import('../server/permissions.ts')
+  const me = source.addresses.ethereum.toLowerCase()
+  const topic = (address) => '0x' + address.toLowerCase().replace(/^0x/, '').padStart(64, '0')
+  const pad = (value) => '0x' + value.toString(16).padStart(64, '0')
+  const [token, app, other, permit2] = ['0x' + 'aa'.repeat(20), '0x' + 'bb'.repeat(20), '0x' + 'cc'.repeat(20), '0x000000000022d473030f116ddee9f6b43ac78ba3']
+  const approval = '0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925'
+  const all = '0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31'
+  const limit = keccak256(toHex('Approval(address,address,address,uint160,uint48)'))
+  const hash = '0x' + '12'.repeat(32)
+  const log = (address, topics, data = '0x') => ({ address, topics, data, transactionHash: hash })
+  const logs = [
+    log(token, [approval, topic(me), topic(app)], pad(5n)),
+    log(token, [approval, topic(me), topic(other)], pad(7n)),
+    // Taken back later (the app reads from the chain what stands), and another wallet's.
+    log(token, [approval, topic(me), topic(other)], pad(0n)),
+    log(token, [approval, topic(other), topic(app)], pad(9n)),
+    log(app, [approval, topic(me), topic(other), pad(42n)]),
+    log(app, [approval, topic(me), topic(other), pad(43n)]),
+    log(app, [approval, topic(me), pad(0n), pad(43n)]),
+    log(app, [all, topic(me), topic(other)], pad(1n)),
+    log(permit2, [limit, topic(me), topic(token), topic(app)], pad(8n) + pad(9n).slice(2)),
+    // Any contract can log what Permit2 logs.
+    log(other, [limit, topic(me), topic(token), topic(other)], pad(8n) + pad(9n).slice(2)),
+    log('nonsense', [approval, topic(me), topic(app)], pad(5n)),
+    log(token, [approval, topic(me)], pad(5n)),
+  ]
+  const expected = [
+    { kind: 'token', contract: token, spender: app, hash }, { kind: 'token', contract: token, spender: other, hash },
+    { kind: 'item', contract: app, spender: other, id: '42', hash }, { kind: 'item', contract: app, spender: other, id: '43', hash },
+    { kind: 'all', contract: app, spender: other, hash }, { kind: 'permit2', contract: token, spender: app, hash },
+  ]
+  assert.deepEqual(readGiven(logs, source.addresses.ethereum), expected)
+
+  const seen = []
+  let away = new Set()
+  const local = createGateway({ STILL_TRUST_PROXY: '1' }, async (url, init) => {
+    seen.push([String(url), init])
+    if (String(url).includes('trongrid')) return Response.json({ data: [
+      { type: 'Approval', from: 'TJRabPrwbZy45sbavfcjinPJC18kjpRTv8', to: 'TTJxU3P8rHycAyFY4kVtGNfmnMH4ezcuM9', value: '5', transaction_id: '34'.repeat(32), token_info: { address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t' } },
+      { type: 'Transfer', from: 'TJRabPrwbZy45sbavfcjinPJC18kjpRTv8', to: 'TTJxU3P8rHycAyFY4kVtGNfmnMH4ezcuM9', value: '5', token_info: { address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t' } },
+      { type: 'Approval', from: 'TJRabPrwbZy45sbavfcjinPJC18kjpRTv8', to: 'TXtEs6t2oUWQsNos7m68gbHdE9Q5n6x2oN', value: '0', token_info: { address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t' } },
+      { type: 'Approval', from: 'TJRabPrwbZy45sbavfcjinPJC18kjpRTv8', to: 'TXtEs6t2oUWQsNos7m68gbHdE9Q5n6x2oN', value: '9', token_info: { address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t' } },
+    ], meta: {} })
+    return init.body ? Response.json({ jsonrpc: '2.0', id: 1, result: logs }) : Response.json({ message: 'No records found', result: null })
+  })
+  const server = createServer((request, response) => { void local(request, response, () => response.writeHead(404).end()) })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const at = `http://127.0.0.1:${server.address().port}/api/permissions/`
+    const read = (path) => fetch(at + path, { headers: { 'x-forwarded-for': 'client-1', 'user-agent': 'Someone', cookie: 'a=b' } })
+    assert.deepEqual(await (await read(`sonic-main/${me}`)).json(), { complete: true, list: expected })
+    // The history of the big networks can't be read without a key: said as it is, no provider is asked.
+    assert.deepEqual(await (await read(`ethereum-main/${me}`)).json(), { complete: false, list: [] })
+    assert.deepEqual(await (await read('tron-main/TJRabPrwbZy45sbavfcjinPJC18kjpRTv8')).json(), { complete: true, list: [
+      { kind: 'token', contract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', spender: 'TTJxU3P8rHycAyFY4kVtGNfmnMH4ezcuM9', hash: '34'.repeat(32) },
+      { kind: 'token', contract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', spender: 'TXtEs6t2oUWQsNos7m68gbHdE9Q5n6x2oN' } ] })
+    // No explorer learns the address on the way.
+    for (const id of ['ethereumclassic-main', 'flare-main']) assert.deepEqual(await (await read(`${id}/${me}`)).json(), { complete: false, list: [] })
+    for (const path of ['bitcoin-main/' + me, 'sonic-main/nope', 'tron-main/' + me, 'constructor/' + me]) assert.equal((await read(path)).status, 404)
+    assert.equal((await fetch(at + `sonic-main/${me}`, { method: 'POST' })).status, 405)
+    assert.deepEqual(seen.map(([url]) => new URL(url).host).filter((host) => host !== 'api.trongrid.io').length, 1)
+    assert.equal(seen.length, 2)
+    for (const [, init] of seen) assert.deepEqual(Object.keys(init.headers).sort(), init.body ? ['Accept', 'Content-Type', 'User-Agent'] : ['Accept', 'User-Agent'])
+  } finally { server.close() }
+  // A provider that fails, or a history too long to read, is never passed off as everything.
+  const failing = async () => new Response('', { status: 500 })
+  assert.deepEqual(await givenPermissions('sonic-main', me, 'https://rpc.example', failing), { complete: false, list: [] })
+  const endless = async () => Response.json({ jsonrpc: '2.0', id: 1, result: Array.from({ length: 2001 }, (_, index) => ({ ...logs[0], address: toHex(index + 1, { size: 20 }) })) })
+  assert.equal((await givenPermissions('sonic-main', me, 'https://rpc.example', endless)).complete, false)
+})
+
+test('permissions: what still stands is read from the network, fakes are left out, and removing builds the right call', async (context) => {
+  const { readPermissions, readScan, scanCalls, permissionId } = await import('../src/permissions.ts')
+  const { takable } = await import('../src/takable.ts')
+  const { spendersOn, appName } = await import('../src/spenders.ts')
+  const { quoteRevoke, revokeCall } = await import('../src/rpc.ts')
+  const { multicall3Abi, decodeAbiParameters, encodeAbiParameters, getAddress } = await import('viem')
+  const me = source.addresses.ethereum
+  const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+  const usdt = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+  const permit2 = '0x000000000022d473030f116ddee9f6b43ac78ba3'
+  const router = '0x111111125421ca6dc452d289314280a0f8842a65'
+  const [odd, fake, gift, bait, nfts, person, shop] = ['cd', 'fa', '61', 'ba', '4f', 'ab', '5c'].map((byte) => '0x' + byte.repeat(20))
+  const max = 2n ** 256n - 1n
+  const word = (value) => toHex(value, { size: 32 })
+  const text = (value) => encodeAbiParameters([{ type: 'string' }], [value])
+  const soon = BigInt(Math.floor(Date.now() / 1000) + 86_400)
+  const mine = '0x' + '01'.repeat(32)
+  const theirs = '0x' + '02'.repeat(32)
+  let past = { complete: false, list: [] }
+  const abi = parseAbi(['function allowance(address,address) view returns (uint256)', 'function isApprovedForAll(address,address) view returns (bool)', 'function getApproved(uint256) view returns (address)', 'function ownerOf(uint256) view returns (address)',
+    'function balanceOf(address) view returns (uint256)', 'function symbol() view returns (string)', 'function name() view returns (string)', 'function decimals() view returns (uint8)'])
+  const limits = parseAbi(['function allowance(address,address,address) view returns (uint160,uint48,uint48)'])
+  const answer = (to, data) => {
+    if (to === permit2) {
+      const [, token, spender] = decodeFunctionData({ abi: limits, data }).args
+      // One limit that ended yesterday, one that still runs.
+      return token.toLowerCase() !== usdc ? undefined : spender.toLowerCase() === router ? `${word(9_000_000n)}${word(soon).slice(2)}${word(3n).slice(2)}` : `${word(9n)}${word(soon - 172_800n).slice(2)}${word(3n).slice(2)}`
+    }
+    const { functionName, args = [] } = decodeFunctionData({ abi, data })
+    if (functionName === 'allowance') return to === usdc && [permit2, person].includes(args[1].toLowerCase()) ? word(max) : to === usdc && args[1].toLowerCase() === router ? word(1_500_000n) : [odd, fake, gift, bait].includes(to) ? word(4n) : word(0n)
+    if (functionName === 'isApprovedForAll') return to === usdt ? undefined : word(to === nfts ? 1n : 0n)
+    if (functionName === 'getApproved') return word(BigInt(shop))
+    if (functionName === 'ownerOf') return args[0] === 7n ? word(BigInt(me)) : word(BigInt(person))
+    if (functionName === 'balanceOf') return word(to === nfts ? 3n : to === fake ? 0n : 5_000_000n)
+    if (functionName === 'decimals') return to === nfts ? undefined : word(6n)
+    if (to === bait) return text('claim at bait.com')
+    return text(functionName === 'symbol' ? 'ODD' : 'Odd things')
+  }
+  const scans = []
+  const batches = []
+  const bomb = '0x' + 'b0'.repeat(20)
+  evmNode = (method, args) => {
+    if (method === 'eth_getTransactionByHash') return { result: { from: args[0] === mine ? me : person } }
+    if (method === 'eth_getCode') return { result: [person].includes(args[0].toLowerCase()) ? '0x' : '0x6080' }
+    if (method !== 'eth_call') return undefined
+    if (!args[0].to) {
+      const [owner, limitsAt, contracts, spenders] = decodeAbiParameters([{ type: 'address' }, { type: 'address' }, { type: 'address[]' }, { type: 'address[]' }], '0x' + args[0].data.slice(-(args[0].data.length - 2 - scanLength)))
+      scans.push(contracts.length * spenders.length)
+      assert.equal(owner, me)
+      assert.equal(limitsAt.toLowerCase(), permit2)
+      const t = BigInt(contracts.findIndex((entry) => entry.toLowerCase() === usdc))
+      const s = (address) => BigInt(spenders.findIndex((entry) => entry.toLowerCase() === address))
+      return { result: encodeAbiParameters([{ type: 'uint256[]' }], [t < 0n ? [] : [t << 128n | s(permit2), max, t << 128n | s(router), 1_500_000n, 1n << 255n | t << 128n | s(router), 9_000_000n]]) }
+    }
+    if (args[0].data.startsWith('0x6352211e')) return { error: { code: 3, message: 'execution reverted', data: '0x' } }
+    if (args[0].to.toLowerCase() !== '0xca11bde05977b3631167028862be2a173976ca11') return undefined
+    const [calls] = decodeFunctionData({ abi: multicall3Abi, data: args[0].data }).args
+    batches.push(calls.map(({ target }) => target.toLowerCase()))
+    // One contract that burns the whole call down, whatever else is in it.
+    if (calls.some(({ target }) => target.toLowerCase() === bomb)) return { error: { code: -32000, message: 'out of gas' } }
+    return { result: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: calls.map(({ target, callData }) => { const data = answer(target.toLowerCase(), callData); return { success: data !== undefined, returnData: data ?? '0x' } }) }) }
+  }
+  const scanLength = scanCalls(me, permit2, [usdc], [router])[0].data.length - 2 - 8 * 64
+  const real = globalThis.fetch
+  context.mock.method(globalThis, 'fetch', (url, init) => String(url).includes('/api/permissions/') ? Promise.resolve(Response.json(past)) : real(url, init))
+  const read = (id, given = []) => readPermissions(networks[id], endpoint(id), source.addresses, given, signal)
+  try {
+    // No history here: known tokens against known apps, plus what was given inside Still.
+    const found = await read('ethereum-main', [{ kind: 'token', contract: usdc, spender: person }, { kind: 'token', contract: odd, spender: shop }])
+    assert.equal(found.complete, false)
+    assert.ok(scans.length && scans.every((pairs) => pairs <= 1200))
+    const rows = found.list.map((entry) => [entry.kind, entry.symbol, entry.name, entry.risk, entry.unlimited, takable(entry), entry.asset]).sort((a, b) => a[0] + a[2] < b[0] + b[2] ? -1 : 1)
+    assert.deepEqual(rows, [
+      ['permit2', 'USDC', '1inch router', 'known', false, 5_000_000n, 'ethereum-main:USDC'],
+      ['token', 'USDC', '1inch router', 'known', false, 1_500_000n, 'ethereum-main:USDC'],
+      ['token', 'USDC', 'Uniswap Permit2', 'known', true, 5_000_000n, 'ethereum-main:USDC'],
+      ['token', 'USDC', undefined, 'personal', true, 5_000_000n, 'ethereum-main:USDC'],
+      ['token', 'ODD', undefined, 'contract', false, 4n, undefined],
+    ].sort((a, b) => a[0] + a[2] < b[0] + b[2] ? -1 : 1))
+
+    // With the whole history nothing is guessed. A token Still doesn't know only counts when this wallet sent the transaction itself.
+    scans.length = 0
+    past = { complete: true, list: [
+      { kind: 'token', contract: odd, spender: shop, hash: mine }, { kind: 'token', contract: fake, spender: shop, hash: theirs },
+      { kind: 'all', contract: nfts, spender: shop, hash: mine }, { kind: 'item', contract: nfts, spender: person, id: '7', hash: mine }, { kind: 'item', contract: nfts, spender: person, id: '8', hash: mine },
+      { kind: 'token', contract: 'nonsense', spender: shop }, { kind: 'odd', contract: odd, spender: shop },
+    ] }
+    const whole = await read('sonic-main')
+    assert.equal(whole.complete, true)
+    assert.equal(scans.length, 0)
+    assert.deepEqual(whole.list.map((entry) => [entry.kind, entry.contract.toLowerCase(), entry.symbol, entry.spender.toLowerCase(), entry.item, takable(entry)]), [
+      ['token', odd, 'ODD', shop, undefined, 4n], ['all', nfts, 'Odd things', shop, undefined, 3n], ['item', nfts, 'Odd things', shop, '7', 1n]])
+    const node = evmNode
+    // Put on chain by someone else (a signed permit): counts for something this wallet holds, unless the name is bait.
+    past = { complete: true, list: [gift, bait, fake].map((contract) => ({ kind: 'token', contract, spender: shop, hash: theirs })) }
+    const relayed = await read('sonic-main')
+    assert.deepEqual([relayed.complete, relayed.list.map((entry) => entry.contract.toLowerCase())], [true, [gift]])
+    // One contract that takes the whole call down can't hide the others, and then this isn't everything.
+    batches.length = 0
+    past = { complete: true, list: [bomb, odd].map((contract) => ({ kind: 'token', contract, spender: shop, hash: mine })) }
+    const blown = await read('sonic-main')
+    assert.deepEqual([blown.complete, blown.list.map((entry) => entry.contract.toLowerCase())], [false, [odd]])
+    past = { complete: false, list: past.list }
+    assert.equal((await read('ethereum-main')).list.length, 4)
+    assert.ok(batches.some((batch) => batch.includes(usdc)) && !batches.some((batch) => batch.includes(usdc) && batch.includes(bomb)))
+    // Nobody can say who sent it anymore: left out, but said.
+    evmNode = (method, args) => method === 'eth_getTransactionByHash' ? { result: null } : node(method, args)
+    past = { complete: true, list: [{ kind: 'token', contract: fake, spender: shop, hash: theirs }] }
+    assert.deepEqual(await read('sonic-main'), { complete: false, list: [] })
+    // Something a known token can't do, asked for by an app and remembered, doesn't stop the network from being read.
+    past = { complete: true, list: [] }
+    assert.deepEqual((await read('ethereum-main', [{ kind: 'all', contract: usdt, spender: shop }])), { complete: true, list: [] })
+    // A node that stops answering is an error, never an empty list.
+    past = { complete: true, list: [{ kind: 'token', contract: odd, spender: shop, hash: mine }] }
+    evmNode = (method, args) => method === 'eth_call' ? { result: '0x' } : node(method, args)
+    await assert.rejects(read('sonic-main'))
+    evmNode = node
+
+    // Removing: exactly one call that sets the permission to nothing, signed for the right network.
+    const [token, all, item] = whole.list
+    const calls = parseAbi(['function approve(address,uint256)', 'function setApprovalForAll(address,bool)'])
+    const signed = async (permission) => signAndConfirm(await quoteRevoke(networks[permission.network], endpoint(permission.network), source.addresses, permission, signal))
+    for (const [permission, name, args] of [[token, 'approve', [getAddress(shop), 0n]], [all, 'setApprovalForAll', [getAddress(shop), false]], [item, 'approve', ['0x' + '0'.repeat(40), 7n]]]) {
+      const tx = await signed(permission)
+      const call = decodeFunctionData({ abi: calls, data: tx.data })
+      assert.deepEqual([tx.to.toLowerCase(), tx.value ?? 0n, tx.chainId, call.functionName, call.args], [permission.contract.toLowerCase(), 0n, 146, name, args])
+    }
+    const inner = found.list.find((entry) => entry.kind === 'permit2')
+    const tx = await signed(inner)
+    assert.equal(tx.to.toLowerCase(), permit2)
+    assert.deepEqual(decodeFunctionData({ abi: parseAbi(['function approve(address,address,uint160,uint48)']), data: tx.data }).args, [getAddress(usdc), getAddress(router), 0n, 0])
+    assert.equal(revokeCall(networks['zksync-main'], inner).to, '0x0000000000225e31D15943971F47aD3022F714Fa')
+    const quote = await quoteRevoke(networks['ethereum-main'], endpoint('ethereum-main'), source.addresses, inner, signal)
+    assert.deepEqual([quote.kind, quote.to, quote.value, quote.permission], ['revoke', inner.spender, '0', { id: permissionId('ethereum-main', 'permit2', usdc, router), symbol: 'USDC', spender: '1inch router' }])
+    await assert.rejects(quoteRevoke(networks['base-main'], endpoint('base-main'), source.addresses, inner, signal))
+
+    // On an NFT contract a limit of 0 would hand out item 0, so for a token this wallet's item 0 stops it.
+    evmNode = (method, args) => method === 'eth_call' && args[0].to?.toLowerCase() === odd && args[0].data.startsWith('0x6352211e') ? { result: word(BigInt(me)) } : node(method, args)
+    await assert.rejects(quoteRevoke(networks['sonic-main'], endpoint('sonic-main'), source.addresses, token, signal), /does more than remove/)
+    // And when the node can't be asked about it, nothing is offered to sign.
+    evmNode = (method, args) => method === 'eth_call' && args[0].data.startsWith('0x6352211e') ? undefined : node(method, args)
+    await assert.rejects(quoteRevoke(networks['sonic-main'], endpoint('sonic-main'), source.addresses, token, signal))
+    evmNode = node
+
+    // A contract that takes something, or hands out another permission, when asked to remove one.
+    const topic = (address) => '0x' + address.toLowerCase().slice(2).padStart(64, '0')
+    const transfer = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+    const approval = '0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925'
+    for (const [logs, refused] of [[[{ address: odd, topics: [transfer, topic(me), topic(person)], data: word(1n) }], true], [[{ address: usdc, topics: [approval, topic(me), topic(person)], data: word(9n) }], true], [[{ address: odd, topics: [approval, topic(me), topic(shop)], data: word(0n) }], false]]) {
+      evmNode = (method, args) => method === 'eth_simulateV1' ? { result: [{ calls: [{ status: '0x1', logs }] }] } : node(method, args)
+      const attempt = quoteRevoke(networks['sonic-main'], endpoint('sonic-main'), source.addresses, token, signal)
+      if (refused) await assert.rejects(attempt, /does more than remove/)
+      else assert.equal((await attempt).simulation.grants[0].removed, true)
+    }
+    // Nothing to pay the fee with: said about the fee, with what it would be.
+    evmNode = (method, args) => method === 'eth_getBalance' ? { result: '0x1' } : node(method, args)
+    await assert.rejects(quoteRevoke(networks['sonic-main'], endpoint('sonic-main'), source.addresses, token, signal), (problem) => problem.message === 'Insufficient S to cover the network fee.' && problem.room.need > 0n)
+  } finally { evmNode = undefined }
+
+  // Every address in the lists is a real one, once per network.
+  for (const network of Object.values(networks).filter((entry) => entry.chainId)) for (const spender of spendersOn(network.chain)) assert.match(spender, /^0x[\da-f]{40}$/)
+  assert.equal(appName('tron', 'TTJxU3P8rHycAyFY4kVtGNfmnMH4ezcuM9'), 'SUN Permit2')
+  assert.throws(() => readScan(undefined, [], []))
+})
+
+test('permissions on Solana and Tron: found on the accounts themselves, and removed with a single instruction', async (context) => {
+  const { readPermissions } = await import('../src/permissions.ts')
+  const { takable } = await import('../src/takable.ts')
+  const { quoteRevoke } = await import('../src/rpc.ts')
+  const mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const account = 'So11111111111111111111111111111111111111112'
+  const person = recipient.addresses.solana
+  const real = globalThis.fetch
+  const tron = source.addresses.tron
+  const spender = recipient.addresses.tron
+  const usdt = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'
+  let sent
+  const held = (delegate, amount) => ({ pubkey: account, account: { data: { parsed: { info: { mint, tokenAmount: { amount: '4000000', decimals: 6 }, ...(delegate ? { delegate, delegatedAmount: { amount } } : {}) } } } } })
+  context.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(String(url), origin).pathname
+    const body = init?.body ? JSON.parse(init.body) : undefined
+    if (path.startsWith('/api/permissions/tron-main/')) return Response.json({ complete: true, list: [{ kind: 'token', contract: usdt, spender }] })
+    if (body?.method === 'getTokenAccountsByOwner') return Response.json({ jsonrpc: '2.0', id: 1, result: { value: body.params[1].programId.startsWith('Tokenkeg') ? [held(person, '9000000'), held()] : [] } })
+    const wallet = path.split('/wallet/')[1]
+    if (!wallet) return real(url, init)
+    if (wallet === 'getblockbynum') return Response.json({ blockID: '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc' })
+    if (wallet === 'getnowblock') return Response.json({ blockID: '0'.repeat(8) + 'ab'.repeat(28), block_header: { raw_data: { number: 66_000_000, timestamp: Date.now() } } })
+    if (wallet === 'getaccount') return Response.json(body.address === tron ? { balance: 50_000_000, address: tron } : {})
+    if (wallet === 'getaccountresource') return Response.json({ freeNetLimit: 600 })
+    if (wallet === 'getchainparameters') return Response.json({ chainParameter: [{ key: 'getTransactionFee', value: 1000 }, { key: 'getEnergyFee', value: 100 }] })
+    if (wallet === 'triggerconstantcontract') {
+      if (body.function_selector.startsWith('approve')) { sent = body; return Response.json({ result: { result: true }, energy_used: 20_000, constant_result: [''], transaction: { ret: [{}] } }) }
+      return Response.json({ result: { result: true }, constant_result: [(body.function_selector.startsWith('allowance') ? 'f'.repeat(64) : (3_000_000).toString(16).padStart(64, '0'))] })
+    }
+    assert.fail(`Unexpected Tron request: ${wallet}`)
+  })
+  const solana = await readPermissions(networks['solana-main'], endpoint('solana-main'), source.addresses, [], signal)
+  assert.equal(solana.complete, true)
+  assert.deepEqual(solana.list.map((entry) => [entry.symbol, entry.spender, entry.risk, takable(entry), entry.account]), [['USDC', person, 'personal', 4_000_000n, account]])
+  const message = await signAndConfirm(await quoteRevoke(networks['solana-main'], endpoint('solana-main'), source.addresses, solana.list[0], signal))
+  assert.equal(message.instructions.length, 1)
+  assert.deepEqual([...message.instructions[0].data], [5])
+  assert.deepEqual(message.instructions[0].accountIndices.map((index) => message.staticAccounts[index]), [account, source.addresses.solana])
+
+  const { list, complete } = await readPermissions(networks['tron-main'], endpoint('tron-main'), source.addresses, [], signal)
+  assert.equal(complete, true)
+  assert.deepEqual(list.map((entry) => [entry.symbol, entry.spender, entry.risk, entry.unlimited, takable(entry)]), [['USDT', spender, 'personal', true, 3_000_000n]])
+  const quote = await quoteRevoke(networks['tron-main'], endpoint('tron-main'), source.addresses, list[0], signal)
+  assert.deepEqual([sent.function_selector, sent.contract_address, sent.parameter.length, BigInt('0x' + sent.parameter.slice(64))], ['approve(address,uint256)', usdt, 128, 0n])
+  assert.equal(quote.fee, '2')
+  assert.match((await quote.sign(source)).hash, /^[\da-f]{64}$/)
+})
+
+test('permissions given inside Still are saved sealed, each one once', async () => {
+  const saved = new Map()
+  const before = globalThis.localStorage
+  globalThis.localStorage = new Proxy({ getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => { saved.set(key, value) }, removeItem: (key) => { saved.delete(key) } }, { ownKeys: () => [...saved.keys()], getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }) })
+  const { forgetWalletData, openWalletData, readGiven, saveGiven, walletDataSaved } = await import('../src/storage.ts')
+  try {
+    const entry = { network: 'base-main', kind: 'token', contract: '0x' + 'aa'.repeat(20), spender: '0x' + 'bb'.repeat(20) }
+    // Before the wallet is open there's nothing to add to.
+    saveGiven('w1', [entry])
+    assert.deepEqual(readGiven('w1'), [])
+    await openWalletData('w1', source.activityKey)
+    saveGiven('w1', [entry])
+    saveGiven('w1', [{ ...entry, kind: 'item', id: '7' }, { ...entry, spender: entry.spender.toUpperCase().replace('0X', '0x') }])
+    await walletDataSaved()
+    assert.deepEqual(readGiven('w1').map((given) => given.kind), ['item', 'token'])
+    assert.ok(![...saved.values()].some((value) => value.includes('aaaa')))
+    forgetWalletData()
+    assert.deepEqual(readGiven('w1'), [])
+    await openWalletData('w1', source.activityKey)
+    assert.equal(readGiven('w1').length, 2)
+  } finally {
+    forgetWalletData()
+    globalThis.localStorage = before
+  }
 })

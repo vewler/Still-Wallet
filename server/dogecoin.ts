@@ -1,4 +1,6 @@
-/** Dogecoin through BitPay's Bitcore API, answered in the Esplora shape the wallet reads for Bitcoin and Litecoin.
+import { refusal, rejected } from './utxoProviders.ts'
+
+/** Dogecoin and Bitcoin Cash through BitPay's Bitcore API, answered in the Esplora shape the wallet reads for Bitcoin and Litecoin.
  *  Bitcore has no raw transaction route, so previous transactions come from BlockCypher or Blockchair. The wallet
  *  checks each one against its txid before signing. */
 const rawSources: [url: (id: string) => string, pick: (data: unknown, id: string) => unknown][] = [
@@ -14,14 +16,14 @@ export async function dogecoinRoute(base: URL, suffix: string, method: string, b
   const get = async (url: string) => {
     const response = await request(url, { redirect: 'error', signal, headers: { Accept: 'application/json' } })
     if (response.status === 404) { await response.body?.cancel(); return undefined }
-    if (!response.ok) { await response.body?.cancel(); throw Object.assign(new Error('upstream'), { status: response.status === 429 ? 429 : 502 }) }
+    if (!response.ok) { await response.body?.cancel(); throw refusal(response.status) }
     return await response.json() as unknown
   }
   const missing: Reply = { status: 404, body: '{"error":"Not found"}' }
   let match: RegExpExecArray | null
   if (method === 'POST' && suffix === '/tx') {
     const response = await request(`${root}/tx/send`, { method: 'POST', redirect: 'error', signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rawTx: body }) })
-    if (!response.ok) { await response.body?.cancel(); return { status: response.status === 429 ? 429 : 400, body: '{"error":"Rejected"}' } }
+    if (!response.ok) { await response.body?.cancel(); return rejected(response.status) }
     const reply = await response.json() as { txid?: unknown }
     return { status: 200, body: typeof reply.txid === 'string' ? reply.txid : '', type: 'text/plain; charset=utf-8' }
   }
@@ -32,9 +34,10 @@ export async function dogecoinRoute(base: URL, suffix: string, method: string, b
   }
   if ((match = /^\/address\/([A-Za-z\d]{25,60})$/.exec(suffix))) {
     const balance = await get(`${root}/address/${match[1]}/balance`) as { confirmed?: unknown; unconfirmed?: unknown } | undefined
-    const confirmed = Number(balance?.confirmed ?? 0)
-    const pending = Number(balance?.unconfirmed ?? 0)
-    if (!Number.isSafeInteger(confirmed) || !Number.isSafeInteger(pending)) return { status: 502, body: '{"error":"Bad balance"}' }
+    const confirmed = balance?.confirmed
+    const pending = balance?.unconfirmed
+    // A reply without an amount in it is no answer, never a balance of zero.
+    if (typeof confirmed !== 'number' || typeof pending !== 'number' || !Number.isSafeInteger(confirmed) || !Number.isSafeInteger(pending)) return { status: 502, body: '{"error":"Bad balance"}' }
     return json({
       chain_stats: { funded_txo_sum: confirmed, spent_txo_sum: 0 },
       mempool_stats: { funded_txo_sum: Math.max(0, pending), spent_txo_sum: Math.max(0, -pending) },
@@ -42,7 +45,7 @@ export async function dogecoinRoute(base: URL, suffix: string, method: string, b
   }
   if ((match = /^\/address\/([A-Za-z\d]{25,60})\/utxo$/.exec(suffix))) {
     const list = await get(`${root}/address/${match[1]}/?unspent=true&limit=200`)
-    if (!Array.isArray(list)) return json([])
+    if (!Array.isArray(list)) return { status: 502, body: '{"error":"Bad coins"}' }
     return json(list.flatMap((coin: { mintTxid?: unknown; mintIndex?: unknown; value?: unknown; mintHeight?: unknown; coinbase?: unknown; confirmations?: unknown }) => {
       if (typeof coin.mintTxid !== 'string' || typeof coin.mintIndex !== 'number' || typeof coin.value !== 'number') return []
       // Coinbase coins can't be spent for 240 blocks.

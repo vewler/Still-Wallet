@@ -57,7 +57,7 @@ async function verified(network: NetworkId, contracts: string[], signal: AbortSi
   return { has: (contract: string) => listed.has(contract.toLowerCase()) }
 }
 
-async function solanaCall<T>(endpoint: string, method: string, params: unknown, signal: AbortSignal): Promise<T> {
+export async function solanaCall<T>(endpoint: string, method: string, params: unknown, signal: AbortSignal): Promise<T> {
   const response = await privateFetch(signal)(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })
   if (!response.ok) throw new Error('The Solana RPC returned an unsuccessful response.')
   const data = await response.json() as { result?: T; error?: unknown }
@@ -137,8 +137,10 @@ async function readBalances(network: Network, endpoint: string, owner: string, e
 }
 
 /** Tokens this wallet holds that Still doesn't list yet. Spam (unpriced, phishing names) is skipped.
- * Built-in tokens it holds go into `known` (id -> amount), so ones hidden from Home can still show up when they arrive. */
-export async function discoverTokens(network: Network, endpoint: string, addresses: Addresses, signal: AbortSignal, known: Record<string, bigint> = {}): Promise<Found[]> {
+ * Built-in tokens it holds go into `known` (id -> amount), so ones hidden from Home can still show up when they arrive.
+ * For a watched wallet `others` is set: what the open wallet imported or found says nothing about that one, so those are reported too. */
+export async function discoverTokens(network: Network, endpoint: string, addresses: Addresses, signal: AbortSignal, known: Record<string, bigint> = {}, others = false): Promise<Found[]> {
+  const listedHere = (contract: string) => { const token = knownToken(network.id, contract); return !!token && !(others && token.user) }
   const noteKnown = (contract: string, amount: bigint) => { const token = knownToken(network.id, contract); if (token && !token.user && amount > 0n) known[token.id] = amount }
   const owner = addressFor(network, addresses)
   type Candidate = Found & { priced: boolean }
@@ -168,7 +170,7 @@ export async function discoverTokens(network: Network, endpoint: string, address
     if (!Array.isArray(list)) throw new Error('Token discovery is unavailable.')
     // Tron is full of fake-token airdrops: only look at contracts CoinGecko lists before reading them.
     for (const entry of list) if (typeof entry.contract === 'string' && typeof entry.value === 'string' && /^\d+$/.test(entry.value)) noteKnown(entry.contract, BigInt(entry.value))
-    const held = list.filter((entry) => typeof entry.contract === 'string' && typeof entry.value === 'string' && /^\d+$/.test(entry.value) && !knownToken(network.id, entry.contract)).slice(0, 40)
+    const held = list.filter((entry) => typeof entry.contract === 'string' && typeof entry.value === 'string' && /^\d+$/.test(entry.value) && !listedHere(entry.contract)).slice(0, 40)
     const listed = await verified(network.id, held.map((entry) => entry.contract!), signal)
     const { tronTokenInfo } = await import('./tron')
     const found = await Promise.all(held.filter((entry) => listed.has(entry.contract!)).slice(0, 10).map(async (entry): Promise<Found | undefined> => {
@@ -195,7 +197,7 @@ export async function discoverTokens(network: Network, endpoint: string, address
     if (curated.length) await readBalances(network, endpoint, owner, curated.slice(0, 800), signal)
   } else return []
   for (const entry of candidates) noteKnown(entry.token.contract, entry.amount)
-  candidates = candidates.filter((entry) => entry.amount !== 0n && !knownToken(network.id, entry.token.contract) && !looksLikeSpam(entry.token.name, entry.token.symbol)).slice(0, 40)
+  candidates = candidates.filter((entry) => entry.amount !== 0n && !listedHere(entry.token.contract) && !looksLikeSpam(entry.token.name, entry.token.symbol)).slice(0, 40)
   const listed = await verified(network.id, candidates.map((entry) => entry.token.contract), signal)
   // Transfer-history lists (Routescan) come without balances: read them for listed tokens only.
   const unread = candidates.filter((entry) => entry.amount < 0n && listed.has(entry.token.contract)).slice(0, 40)

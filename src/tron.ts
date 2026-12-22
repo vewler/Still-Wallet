@@ -48,18 +48,18 @@ async function tokenCall(endpoint: string, owner: string, contract: string, sele
 }
 
 /**
- * Test run of a token transfer. Only a revert counts as a failure: Tron USDT's transfer
+ * Test run of a token call. Only a revert counts as a failure: Tron USDT's transfer
  * returns false (or nothing) even when it works, so the return value is ignored.
  */
-async function transferTest(endpoint: string, owner: string, contract: string, parameter: string, fetcher: typeof fetch) {
-  const reply = await constantCall(endpoint, owner, contract, 'transfer(address,uint256)', parameter, fetcher)
+async function tokenTest(endpoint: string, owner: string, contract: string, selector: string, parameter: string, fetcher: typeof fetch) {
+  const reply = await constantCall(endpoint, owner, contract, selector, parameter, fetcher)
   const reverted = !reply.result?.result || Boolean(reply.result.code) || /^08c379a0/i.test(reply.constant_result?.[0] ?? '')
     || Boolean(reply.transaction?.ret?.some((entry) => entry.ret === 'FAILED' || (entry.contractRet !== undefined && entry.contractRet !== 'SUCCESS')))
   if (reverted) throw new Error('The network rejected this transaction in a test run. Check the amount and balances, then try again.')
   return reply
 }
 
-export async function tronTokenBalances(endpoint: string, owner: string, list: Token[], fetcher: typeof fetch) {
+export async function tronTokenBalances(endpoint: string, owner: string, list: Pick<Token, 'id' | 'contract'>[], fetcher: typeof fetch) {
   const result: Record<string, bigint> = {}
   const holder = word(tronDecode(owner).subarray(1))
   for (const token of list) {
@@ -67,6 +67,17 @@ export async function tronTokenBalances(endpoint: string, owner: string, list: T
     result[token.id] = BigInt('0x' + reply.constant_result![0])
   }
   return result
+}
+
+/** How much of a token `spender` may take. */
+export async function tronAllowance(endpoint: string, owner: string, contract: string, spender: string, fetcher: typeof fetch) {
+  const reply = await tokenCall(endpoint, owner, contract, 'allowance(address,address)', [owner, spender].map((address) => word(tronDecode(address).subarray(1))).join(''), fetcher)
+  return BigInt('0x' + reply.constant_result![0])
+}
+
+export async function tronIsContract(endpoint: string, address: string, fetcher: typeof fetch) {
+  const account = await tronRequest<{ type?: string }>(endpoint, '/wallet/getaccount', { address, visible: true }, fetcher)
+  return account.type === 'Contract'
 }
 
 // Minimal protobuf writer for the two transaction types Still sends.
@@ -113,20 +124,11 @@ function recipientBytes(recipient: string) {
 type Resources = { freeNetLimit?: number; freeNetUsed?: number; NetLimit?: number; NetUsed?: number; EnergyLimit?: number; EnergyUsed?: number }
 type ChainParameters = { chainParameter?: { key: string; value?: number }[] }
 
-export async function quoteTron(network: Network, endpoint: string, from: string, recipient: string, amount: string, token: Token | undefined, fetcher: typeof fetch, own = false): Promise<Quote> {
-  const to = recipientBytes(recipient)
-  const owner = tronDecode(from)
-  const toText = tronEncode(to)
-  if (toText === from && !own) throw new Error('Enter an address other than your own.')
-  if (token && toText === token.contract) throw new Error(`That is the ${token.symbol} contract itself. Tokens sent there are lost; use the recipient's wallet address.`)
-  const decimals = token?.decimals ?? network.decimals
-  const value = parseAmount(amount, decimals)
-  if (value >= 2n ** 63n) throw new Error('Enter a smaller amount.')
-  await checkTron(endpoint, fetcher)
-  const [block, balance, target, resources, parameters] = await Promise.all([
+/** What every Tron transaction needs to know first: the block it refers to, the balance, and what fees cost this account right now. */
+async function chainState(endpoint: string, from: string, fetcher: typeof fetch) {
+  const [block, balance, resources, parameters] = await Promise.all([
     tronRequest<{ blockID?: string; block_header?: { raw_data?: { number?: number; timestamp?: number } } }>(endpoint, '/wallet/getnowblock', {}, fetcher),
     tronBalance(endpoint, from, fetcher),
-    tronRequest<{ address?: string }>(endpoint, '/wallet/getaccount', { address: toText, visible: true }, fetcher),
     tronRequest<Resources>(endpoint, '/wallet/getaccountresource', { address: from, visible: true }, fetcher),
     tronRequest<ChainParameters>(endpoint, '/wallet/getchainparameters', {}, fetcher),
   ])
@@ -141,10 +143,61 @@ export async function quoteTron(network: Network, endpoint: string, from: string
   const energyPrice = parameter('getEnergyFee')
   const height = new Uint8Array(8)
   new DataView(height.buffer).setBigUint64(0, BigInt(head.number))
-  const refBytes = height.slice(6, 8)
-  const refHash = hex.decode(block.blockID).slice(8, 16)
-  const timestamp = Date.now()
-  const expiration = head.timestamp + 5 * 60_000
+  return {
+    balance, parameter,
+    reference: { refBytes: height.slice(6, 8), refHash: hex.decode(block.blockID).slice(8, 16), timestamp: Date.now(), expiration: head.timestamp + 5 * 60_000 },
+    /** What a contract call costs and the most it may burn, from its test run. */
+    energy(test: ConstantReply) {
+      const used = BigInt(test.energy_used ?? 0)
+      if (used <= 0n) throw new Error('Tron network fees are currently unavailable.')
+      const spare = BigInt(Math.max(0, (resources.EnergyLimit ?? 0) - (resources.EnergyUsed ?? 0)))
+      // The cap covers some swing in energy use, unused fee is never charged.
+      const cap = used * energyPrice * 3n / 2n
+      return { fee: used > spare ? (used - spare) * energyPrice : 0n, limit: cap < 10n * sun ? 10n * sun : cap > 300n * sun ? 300n * sun : cap }
+    },
+    bandwidth(raw: Uint8Array) {
+      const size = BigInt(raw.length + 70)
+      const free = BigInt(Math.max(0, (resources.freeNetLimit ?? 0) - (resources.freeNetUsed ?? 0)) + Math.max(0, (resources.NetLimit ?? 0) - (resources.NetUsed ?? 0)))
+      return free >= size ? 0n : size * bandwidthPrice
+    },
+  }
+}
+
+/** Signs a built transaction with this wallet's Tron key. */
+function signRaw(raw: Uint8Array, from: string, expires: number, endpoint: string, fetcher: typeof fetch): Quote['sign'] {
+  const hash = hex.encode(sha256(raw))
+  return async (session) => {
+    if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
+    const key = await tronKey(session.mnemonic, session.account)
+    try {
+      if (tronEncode(tronAddressBytes(key.publicKey!)) !== from) throw new Error('This quote belongs to a different wallet.')
+      const signature = secp256k1.Signature.fromBytes(secp256k1.sign(sha256(raw), key.privateKey!, { prehash: false, format: 'recovered' }), 'recovered')
+      const signed = Uint8Array.from([...signature.toBytes('compact'), 27 + signature.recovery!])
+      const transaction = hex.encode(Uint8Array.from([...bytesField(1, raw), ...bytesField(2, signed)]))
+      return { hash, async broadcast() {
+        const reply = await tronRequest<{ result?: boolean; txid?: string; code?: string }>(endpoint, '/wallet/broadcasthex', { transaction }, fetcher)
+        if (reply.result !== true || String(reply.txid).toLowerCase() !== hash) throw new Error('Tron submission is unverified.')
+      } }
+    } finally {
+      key.wipePrivateData()
+    }
+  }
+}
+
+export async function quoteTron(network: Network, endpoint: string, from: string, recipient: string, amount: string, token: Token | undefined, fetcher: typeof fetch, own = false): Promise<Quote> {
+  const to = recipientBytes(recipient)
+  const owner = tronDecode(from)
+  const toText = tronEncode(to)
+  if (toText === from && !own) throw new Error('Enter an address other than your own.')
+  if (token && toText === token.contract) throw new Error(`That is the ${token.symbol} contract itself. Tokens sent there are lost; use the recipient's wallet address.`)
+  const decimals = token?.decimals ?? network.decimals
+  const value = parseAmount(amount, decimals)
+  if (value >= 2n ** 63n) throw new Error('Enter a smaller amount.')
+  await checkTron(endpoint, fetcher)
+  const [{ balance, parameter, energy, bandwidth, reference }, target] = await Promise.all([
+    chainState(endpoint, from, fetcher),
+    tronRequest<{ address?: string }>(endpoint, '/wallet/getaccount', { address: toText, visible: true }, fetcher),
+  ])
   const exists = Boolean(target.address)
 
   let body: number[]
@@ -154,52 +207,47 @@ export async function quoteTron(network: Network, endpoint: string, from: string
     const data = hex.decode('a9059cbb' + word(to.subarray(1)) + value.toString(16).padStart(64, '0'))
     const [held, test] = await Promise.all([
       tronTokenBalances(endpoint, from, [token], fetcher).then((result) => result[token.id]),
-      transferTest(endpoint, from, token.contract, hex.encode(data.subarray(4)), fetcher),
+      tokenTest(endpoint, from, token.contract, 'transfer(address,uint256)', hex.encode(data.subarray(4)), fetcher),
     ])
     if (held < value) throw new Error(`Insufficient ${token.symbol} to cover this transfer.`)
-    const energy = BigInt(test.energy_used ?? 0)
-    if (energy <= 0n) throw new Error('Tron network fees are currently unavailable.')
-    const spare = BigInt(Math.max(0, (resources.EnergyLimit ?? 0) - (resources.EnergyUsed ?? 0)))
-    energyFee = energy > spare ? (energy - spare) * energyPrice : 0n
-    // The cap covers some swing in energy use, unused fee is never charged.
-    const cap = energy * energyPrice * 3n / 2n
-    feeLimit = cap < 10n * sun ? 10n * sun : cap > 300n * sun ? 300n * sun : cap
+    const cost = energy(test)
+    energyFee = cost.fee
+    feeLimit = cost.limit
     body = triggerContract(owner, tronDecode(token.contract), data)
   } else {
     if (value < 1n) throw new Error('Enter an amount greater than zero.')
     body = transferContract(owner, to, value)
   }
-  const raw = encodeRaw({ refBytes, refHash, expiration, timestamp, feeLimit, contract: body })
-  const size = BigInt(raw.length + 70)
-  const freeBandwidth = BigInt(Math.max(0, (resources.freeNetLimit ?? 0) - (resources.freeNetUsed ?? 0)) + Math.max(0, (resources.NetLimit ?? 0) - (resources.NetUsed ?? 0)))
+  const raw = encodeRaw({ ...reference, feeLimit, contract: body })
   // A transfer that creates the recipient's account burns bandwidth plus a creation fee.
   const activation = !token && !exists ? parameter('getCreateNewAccountFeeInSystemContract') + parameter('getCreateAccountFee') : 0n
-  const bandwidthFee = activation ? 0n : freeBandwidth >= size ? 0n : size * bandwidthPrice
+  const bandwidthFee = activation ? 0n : bandwidth(raw)
   const fee = bandwidthFee + energyFee + activation
   // Room for Max: the coin itself only. A few more bytes for a bigger amount can add a little bandwidth fee, the second try covers it.
   const room = token ? undefined : { balance, need: fee }
   if (balance < (token ? 0n : value) + fee) throw room ? shortOf('Insufficient TRX to cover the amount and network fee.', room) : new Error('Insufficient TRX to cover the network fee.')
   const expires = Date.now() + 45_000
-  const hash = hex.encode(sha256(raw))
   return {
     to: toText, value: formatAmount(value, decimals), fee: formatAmount(fee, 6), network, expires, asset: token?.id, room,
-    async sign(session) {
-      if (Date.now() > expires) throw new Error('The fee quote expired. Request another quote.')
-      const key = await tronKey(session.mnemonic, session.account)
-      try {
-        if (tronEncode(tronAddressBytes(key.publicKey!)) !== from) throw new Error('This quote belongs to a different wallet.')
-        const signature = secp256k1.Signature.fromBytes(secp256k1.sign(sha256(raw), key.privateKey!, { prehash: false, format: 'recovered' }), 'recovered')
-        const signed = Uint8Array.from([...signature.toBytes('compact'), 27 + signature.recovery!])
-        const transaction = hex.encode(Uint8Array.from([...bytesField(1, raw), ...bytesField(2, signed)]))
-        return { hash, async broadcast() {
-          const reply = await tronRequest<{ result?: boolean; txid?: string; code?: string }>(endpoint, '/wallet/broadcasthex', { transaction }, fetcher)
-          if (reply.result !== true || String(reply.txid).toLowerCase() !== hash) throw new Error('Tron submission is unverified.')
-        } }
-      } finally {
-        key.wipePrivateData()
-      }
-    },
+    sign: signRaw(raw, from, expires, endpoint, fetcher),
   }
+}
+
+/** Takes a token permission back: the limit goes to zero. */
+export async function quoteTronRevoke(network: Network, endpoint: string, from: string, contract: string, spender: string, fetcher: typeof fetch): Promise<Omit<Quote, 'to' | 'value'>> {
+  const target = tronDecode(contract)
+  const data = hex.decode('095ea7b3' + word(tronDecode(spender).subarray(1)) + '0'.repeat(64))
+  await checkTron(endpoint, fetcher)
+  const [state, test] = await Promise.all([
+    chainState(endpoint, from, fetcher),
+    tokenTest(endpoint, from, contract, 'approve(address,uint256)', hex.encode(data.subarray(4)), fetcher),
+  ])
+  const cost = state.energy(test)
+  const raw = encodeRaw({ ...state.reference, feeLimit: cost.limit, contract: triggerContract(tronDecode(from), target, data) })
+  const fee = cost.fee + state.bandwidth(raw)
+  if (state.balance < fee) throw shortOf('Insufficient TRX to cover the network fee.', { balance: state.balance, need: fee })
+  const expires = Date.now() + 45_000
+  return { fee: formatAmount(fee, 6), network, expires, sign: signRaw(raw, from, expires, endpoint, fetcher) }
 }
 
 export async function tronStatus(item: ActivityItem, endpoint: string, fetcher: typeof fetch): Promise<ActivityItem['status']> {

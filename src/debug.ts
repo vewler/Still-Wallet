@@ -2,8 +2,11 @@ import { addressFor, addressShapes, cleanAmount, formatAmount, networks, type Ad
 import { tokenById } from './tokens'
 import { clearDebugData, openDebugData, saveDebugData, type ActivityItem } from './storage'
 import type { Prices, Quote } from './rpc'
+import type { Options, Replacement } from './replace'
+import { canReplace, cancelSent } from './pending'
+import type { Permission } from './permissions'
 import { t } from './i18n'
-import { sendAll } from './fees'
+import { sendAll, shortOf } from './fees'
 
 /** Debug mode: made up balances and transfers for trying the app. Nothing here signs, broadcasts or touches the vault.
  *  Saved encrypted with the wallet key and only read after unlock, so it can't be turned on or changed from outside the wallet.
@@ -16,7 +19,9 @@ export type DebugWallet = {
   balances: Record<string, string>
   activity: ActivityItem[]
   /** Fake transfers still on their way: when they confirm and what a swap pays out then. Saved, so a reload in between doesn't leave them pending. */
-  landing?: { hash: string; at: number; buy?: string; receive?: string }[]
+  landing?: { hash: string; at: number; buy?: string; receive?: string; sell?: string; amount?: string; fee?: string }[]
+  /** Sends that could be sped up or cancelled stay pending until they are, so both can be tried. */
+  stuck?: boolean
   /** Coins that fake money would put on Home but the user hid there. */
   hidden?: string[]
 }
@@ -90,13 +95,26 @@ function land() {
   let changed = false
   let next = Infinity
   for (const [id, wallet] of Object.entries(wallets)) {
-    const waiting = wallet.activity.filter((item) => item.status === 'submitted')
-    const due = new Set(waiting.filter((item) => item.created + 4000 <= now).map((item) => item.hash))
-    for (const item of waiting) if (!due.has(item.hash)) next = Math.min(next, item.created + 4000)
+    const waiting = wallet.activity.filter((item) => item.status === 'submitted' && !(wallet.stuck && canReplace(item) && !item.tries?.length))
+    const lands = (item: ActivityItem) => (item.tries?.at(-1)?.created ?? item.created) + 4000
+    const due = new Set(waiting.filter((item) => lands(item) <= now).map((item) => item.hash))
+    for (const item of waiting) if (!due.has(item.hash)) next = Math.min(next, lands(item))
     if (!due.size) continue
     const balances = { ...wallet.balances }
-    for (const entry of wallet.landing ?? []) if (due.has(entry.hash) && entry.buy && entry.receive && /^\d+$/.test(entry.receive)) change(balances, entry.buy, BigInt(entry.receive))
-    wallets[id] = { ...wallet, balances, activity: wallet.activity.map((item) => due.has(item.hash) ? { ...item, status: 'confirmed' } : item), landing: wallet.landing?.filter((entry) => !due.has(entry.hash)) }
+    const settled = wallet.activity.map((item): ActivityItem => {
+      if (!due.has(item.hash)) return item
+      const entry = wallet.landing?.find((landing) => landing.hash === item.hash)
+      const last = item.tries?.at(-1)
+      const cancelled = cancelSent(item)
+      if (last && entry?.fee) {
+        // Only the version that lands costs its fee. A cancel gives the coins back.
+        change(balances, item.network, BigInt(entry.fee) - units(last.fee, networks[item.network].decimals))
+        if (cancelled && entry.sell && entry.amount) change(balances, entry.sell, BigInt(entry.amount))
+      }
+      if (!cancelled && entry?.buy && entry.receive && /^\d+$/.test(entry.receive)) change(balances, entry.buy, BigInt(entry.receive))
+      return { ...item, status: cancelled ? 'cancelled' : 'confirmed', landed: last?.hash }
+    })
+    wallets[id] = { ...wallet, balances, activity: settled, landing: wallet.landing?.filter((entry) => !due.has(entry.hash)) }
     changed = true
   }
   if (changed) write({ wallets })
@@ -229,6 +247,18 @@ export function debugSwap(addresses: Addresses, sell: string, buy: string, text:
   return quote
 }
 
+export function debugRevoke(permission: Permission): Quote {
+  const network = networks[permission.network]
+  const cost = fee(network)
+  if (debugAmount(network.id) < cost) throw shortOf(`Insufficient ${network.symbol} to cover the network fee.`, { balance: debugAmount(network.id), need: cost })
+  const quote: Quote = {
+    to: permission.spender, value: '0', fee: formatAmount(cost, network.decimals), asset: permission.asset, kind: 'revoke',
+    permission: { id: permission.id, symbol: permission.symbol, spender: permission.name }, network, expires: Date.now() + 60_000, sign: refuse,
+  }
+  made.set(quote, { sell: network.id, amount: 0n, fee: cost })
+  return quote
+}
+
 /** Pretend to send: a short wait, then it goes like a real one. Never calls quote.sign. */
 export async function debugSubmit(quote: Quote): Promise<ActivityItem> {
   const moves = made.get(quote)
@@ -239,18 +269,61 @@ export async function debugSubmit(quote: Quote): Promise<ActivityItem> {
   if (!state || current !== id) throw new Error('The wallet or network settings changed. Open a new transfer.')
   const item: ActivityItem = {
     hash: `debug-${crypto.randomUUID()}`, to: quote.to, value: quote.value, network: quote.network.id, created: Date.now(), status: 'submitted',
-    asset: quote.asset, destinationTag: quote.destinationTag, kind: quote.kind, receive: quote.receive && { amount: quote.receive.amount, minimum: quote.receive.minimum, symbol: quote.receive.symbol },
+    asset: quote.asset, destinationTag: quote.destinationTag, kind: quote.kind, permission: quote.permission, receive: quote.receive && { amount: quote.receive.amount, minimum: quote.receive.minimum, symbol: quote.receive.symbol },
   }
   made.delete(quote)
   writeWallet(id, (wallet) => {
     const balances = { ...wallet.balances }
     change(balances, moves.sell, -moves.amount)
     change(balances, quote.network.id, -moves.fee)
-    return { ...wallet, balances, hidden: stillHidden(wallet, balances), activity: [item, ...wallet.activity], landing: [...wallet.landing ?? [], { hash: item.hash, at: item.created + 4000, buy: moves.buy, receive: moves.receive?.toString() }] }
+    return { ...wallet, balances, hidden: stillHidden(wallet, balances), activity: [item, ...wallet.activity], landing: [...wallet.landing ?? [], { hash: item.hash, at: item.created + 4000, buy: moves.buy, receive: moves.receive?.toString(), sell: moves.sell, amount: moves.amount.toString(), fee: moves.fee.toString() }] }
   })
   // Confirms a few seconds later like a real one, and swapped coins land then.
   land()
   return item
+}
+
+/** Whether made up sends wait to be sped up or cancelled. */
+export const debugStuck = () => !!debugWallet(current).stuck
+export function setDebugStuck(stuck: boolean) {
+  writeWallet(current, (wallet) => ({ ...wallet, stuck }))
+  land()
+}
+
+const madeTries = new WeakSet<Replacement>()
+export const isDebugReplacement = (option: Replacement) => madeTries.has(option)
+
+/** Both ways to replace a made up send, with made up fees. */
+export function debugOptions(hash: string): Options {
+  const wallet = debugWallet(current)
+  const item = wallet.activity.find((entry) => entry.hash === hash)
+  if (!item || item.status !== 'submitted') return { state: 'settled', status: item?.status ?? 'failed', landed: item?.landed }
+  const network = networks[item.network]
+  const paid = BigInt(wallet.landing?.find((entry) => entry.hash === hash)?.fee ?? fee(network))
+  const last = item.tries?.at(-1)
+  const before = last ? units(last.fee, network.decimals) : paid
+  const option = (cancel: boolean) => {
+    // The first fee is already off the balance. Tokens and calls cost more than the plain transfer a cancel is.
+    const cost = before * 3n / 2n
+    if (debugAmount(network.id) + paid + (cancel && !item.asset && item.kind !== 'approval' ? units(item.value, network.decimals) : 0n) < cost) return 'funds' as const
+    const made: Replacement = { cancel, network, before: formatAmount(before, network.decimals), fee: formatAmount(cost, network.decimals), expires: Date.now() + 45_000, versions: item.tries?.length ?? 0, sign: refuse }
+    madeTries.add(made)
+    return made
+  }
+  return { state: 'waiting', status: item.status, speed: option(false), cancel: option(true) }
+}
+
+/** Pretend to send the new version. */
+export async function debugReplace(hash: string, option: Replacement) {
+  const id = current
+  await new Promise((done) => setTimeout(done, 900))
+  if (!madeTries.has(option) || !state || current !== id) throw new Error('The wallet or network settings changed. Open a new transfer.')
+  const item = debugWallet(id).activity.find((entry) => entry.hash === hash)
+  if (item?.status !== 'submitted') throw Object.assign(new Error('The network already took this transaction. Nothing new was sent.'), { landed: true })
+  madeTries.delete(option)
+  const entry = { hash: `debug-${crypto.randomUUID()}`, cancel: option.cancel || undefined, price: '0', tip: '0', fee: option.fee, created: Date.now() }
+  writeWallet(id, (wallet) => ({ ...wallet, activity: wallet.activity.map((other) => other.hash === hash ? { ...other, tries: [...other.tries ?? [], entry] } : other) }))
+  land()
 }
 
 /** A made up sender in the same format as this wallet's own address on that network (0x…, bc1q…, T…). */

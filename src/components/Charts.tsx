@@ -7,7 +7,9 @@ import { Coin, TokenIcon } from './Icons'
 import { Heading } from './Pages'
 import { ManageCoins } from './Manage'
 import { dateLocale, t } from '../i18n'
+import { onLayoutChange } from '../layout'
 import type { Candle } from '../rpc'
+import { scoped } from '../scope'
 
 const ranges = [['1', '24h'], ['7', '7d'], ['30', '30d'], ['365', '1y']] as const
 type Days = typeof ranges[number][0]
@@ -15,7 +17,7 @@ const DAYS_KEY = 'still.charts.days'
 type History = { points: number[]; first: number; last: number }
 
 // Phone and desktop keep separate chart lists.
-const layoutKey = () => `still.charts.v1.${document.documentElement.dataset.layout ?? 'desktop'}`
+const layoutKey = () => scoped(`still.charts.v1.${document.documentElement.dataset.layout ?? 'desktop'}`)
 const defaultIds = ['bitcoin-main', 'ethereum-main', 'solana-main', 'litecoin-main', 'bnb-main']
 const defaultCharts: AssetLayout = { order: defaultIds, shown: defaultIds }
 
@@ -28,7 +30,7 @@ function chartUniverse(environment: Preferences['environment']) {
 
 function readLayout(): AssetLayout {
   try {
-    const value = JSON.parse(localStorage.getItem(layoutKey()) ?? localStorage.getItem('still.charts.v1') ?? 'null') as AssetLayout | null
+    const value = JSON.parse(localStorage.getItem(layoutKey()) ?? localStorage.getItem(scoped('still.charts.v1')) ?? 'null') as AssetLayout | null
     if (value && Array.isArray(value.order) && Array.isArray(value.shown)) return { order: value.order.filter((id) => typeof id === 'string'), shown: value.shown.filter((id) => typeof id === 'string') }
   } catch { /* Fall back to the default charts. */ }
   return defaultCharts
@@ -132,9 +134,11 @@ export async function prefetchCharts(environment: Preferences['environment'], cu
 }
 
 export function ChartsPage({ preferences }: { preferences: Preferences }) {
-  const [days, setDaysState] = useState<Days>(() => { const saved = localStorage.getItem(DAYS_KEY); return ranges.some(([value]) => value === saved) ? saved as Days : '7' })
-  const setDays = (value: Days) => { setDaysState(value); try { localStorage.setItem(DAYS_KEY, value) } catch { /* Keep it for this visit. */ } }
+  const [days, setDaysState] = useState<Days>(() => { const saved = localStorage.getItem(scoped(DAYS_KEY)); return ranges.some(([value]) => value === saved) ? saved as Days : '7' })
+  const setDays = (value: Days) => { setDaysState(value); try { localStorage.setItem(scoped(DAYS_KEY), value) } catch { /* Keep it for this visit. */ } }
   const [layout, setLayout] = useState(readLayout)
+  // A window dragged across the phone width switches the layout live, and with it the list.
+  useEffect(() => onLayoutChange(() => setLayout(readLayout())), [])
   const [managing, setManaging] = useState(false)
   const shown = shownCharts(preferences.environment, layout)
   const [ready, setReady] = useState(() => shown.every((asset) => cache.has(`${asset.priceId}:7:${preferences.currency}`)))
@@ -152,7 +156,23 @@ export function ChartsPage({ preferences }: { preferences: Preferences }) {
     try { localStorage.setItem(layoutKey(), JSON.stringify(next)) } catch { /* Keep the change for this visit. */ }
   }
 
-  return <div className="page charts-page">
+  // Long range names (24 Std., 24時間) next to the title: when they don't fit on one line, the ranges get their own line under it.
+  const page = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const head = page.current!.querySelector<HTMLElement>('.page-title')!
+    const fit = () => {
+      delete head.dataset.stacked
+      if (head.scrollWidth > head.clientWidth) head.dataset.stacked = ''
+    }
+    fit()
+    let width = head.clientWidth
+    const observer = new ResizeObserver(() => { if (head.clientWidth !== width) { width = head.clientWidth; fit() } })
+    observer.observe(head)
+    void document.fonts?.ready.then(fit)
+    return () => observer.disconnect()
+  }, [])
+
+  return <div ref={page} className="page charts-page">
     <Heading title="Charts" action={<div className="charts-actions">
       <Toggle className="charts-range" label={t('Time range')} options={ranges} value={days} set={setDays} />
       <button type="button" className="round-button" aria-label={t('Manage charts')} onClick={() => setManaging(true)}><SlidersHorizontal size={18} /></button>
@@ -173,10 +193,11 @@ const changeOf = (history: History) => (history.last - history.first) / history.
 /** History for one coin/range: cache first, refresh if stale. */
 function useHistory(asset: Asset, days: Days, currency: string, ready = true) {
   const key = `${asset.priceId}:${days}:${currency}`
-  const [history, setHistory] = useState<History | 'error' | undefined>(() => cache.get(key))
+  const [state, setState] = useState<{ key: string; history: History | 'error' | undefined }>()
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
+    const setHistory = (history: History | 'error' | undefined) => setState({ key, history })
     setHistory(cache.get(key))
     if (isFresh(key) || !ready) return
     let current = true
@@ -187,7 +208,8 @@ function useHistory(asset: Asset, days: Days, currency: string, ready = true) {
     return () => { current = false }
   }, [key, asset, currency, days, ready, attempt])
 
-  return [history, () => { setHistory(undefined); setAttempt((value) => value + 1) }] as const
+  // Another range counts from this render on, never one more render with the old range's line.
+  return [state?.key === key ? state.history : cache.get(key), () => { setState({ key, history: undefined }); setAttempt((value) => value + 1) }] as const
 }
 
 function ChartCard({ asset, days, currency, ready }: { asset: Asset; days: Days; currency: string; ready: boolean }) {
@@ -344,22 +366,40 @@ export function MorphLine({ points, up, label, least = 0 }: { points: number[]; 
   </svg>
 }
 
-/** Crossfade: old fades out under the new one, never an empty frame. */
+/**
+ * Crossfade: the old content fades out while the new one fades in, never an empty frame.
+ * A change in the middle of a fade goes on from what is on screen: each layer turns around at the opacity it has right then.
+ */
 export function CrossFade({ id, children, ms = 63 }: { id: string; children: ReactNode; ms?: number }) {
-  const [previous, setPrevious] = useState<{ id: string; node: ReactNode }>()
-  const shown = useRef({ id, node: children })
-  if (shown.current.id !== id) {
-    setPrevious(shown.current)
-    shown.current = { id, node: children }
-  } else shown.current.node = children
-  useEffect(() => {
-    if (!previous) return
-    const timer = window.setTimeout(() => setPrevious(undefined), ms)
-    return () => window.clearTimeout(timer)
-  }, [previous, ms])
-  return <span className="crossfade">
-    {previous && <span key={previous.id} className="crossfade-out" aria-hidden="true" style={{ animationDuration: `${ms}ms` }}>{previous.node}</span>}
-    <span key={id} className={previous ? 'crossfade-in' : undefined} style={previous ? { animationDuration: `${ms}ms` } : undefined}>{children}</span>
+  // What is on screen by id, the ones besides `id` are fading out. They keep their order, a moved node would restart its own animations.
+  const layers = useRef(new Map<string, ReactNode>())
+  layers.current.set(id, children)
+  const fades = useRef(new Map<string, { to: number; motion: Animation }>())
+  const box = useRef<HTMLSpanElement>(null)
+  const shown = useRef(id)
+  const [, redraw] = useState(0)
+  useLayoutEffect(() => {
+    if (shown.current === id) return
+    const before = shown.current
+    shown.current = id
+    ;[...layers.current.keys()].forEach((layer, index) => {
+      const element = box.current!.children[index]
+      const running = fades.current.get(layer)
+      const to = layer === id ? 1 : 0
+      if (running?.to === to) return
+      const from = running ? Number(getComputedStyle(element).opacity) : layer === before ? 1 : 0
+      running?.motion.cancel()
+      const motion = element.animate([{ opacity: from }, { opacity: to }], { duration: ms, easing: 'ease-out', fill: 'forwards' })
+      fades.current.set(layer, { to, motion })
+      motion.onfinish = () => {
+        fades.current.delete(layer)
+        if (to) motion.cancel()
+        else { layers.current.delete(layer); redraw((count) => count + 1) }
+      }
+    })
+  }, [id, ms])
+  return <span ref={box} className="crossfade">
+    {[...layers.current].map(([layer, node]) => <span key={layer} aria-hidden={layer !== id || undefined}>{node}</span>)}
   </span>
 }
 
@@ -395,15 +435,18 @@ function loadOhlc(asset: Asset, days: Days, currency: string) {
   return request
 }
 
+/** Real candles of a range. 'none' when they fail or take too long (a busy price service), undefined while they load. */
 function useOhlc(asset: Asset, days: Days, currency: string) {
   const key = `${asset.priceId}:${days}:${currency}`
-  const [state, setState] = useState<{ key: string; candles: Candle[] }>()
+  const [state, setState] = useState<{ key: string; candles: Candle[] | 'none' }>()
   useEffect(() => {
     let current = true
-    loadOhlc(asset, days, currency).then((candles) => { if (current) setState({ key, candles }) }).catch(() => undefined)
-    return () => { current = false }
+    const timer = window.setTimeout(() => setState((now) => now?.key === key ? now : { key, candles: 'none' }), 4_000)
+    loadOhlc(asset, days, currency).then((candles) => { if (current) setState({ key, candles }) }).catch(() => { if (current) setState({ key, candles: 'none' }) })
+      .finally(() => window.clearTimeout(timer))
+    return () => { current = false; window.clearTimeout(timer) }
   }, [key])
-  return state?.key === key ? state.candles : undefined
+  return state?.key === key ? state.candles : ohlcCache.get(key)?.candles
 }
 
 /** Full chart for one coin: range + line/candles. */
@@ -421,11 +464,24 @@ function ChartView({ asset, days: startDays, currency, close }: { asset: Asset; 
   const change = history && history !== 'error' ? changeOf(history) : undefined
   const up = (change ?? 0) >= 0
   const label = ranges.find(([value]) => value === days)![1]
+  // Candles need the line and the real candles of a range. Until both are in, the previous range's stay with their High/Low, so they move once.
   // High/low: real intraday highs and lows from the candles, the line only has sampled prices.
-  const points = history && history !== 'error' ? history.points : []
-  const high = Math.max(...points, ...(ohlc ?? []).map((candle) => candle.high))
-  const low = Math.min(...points, ...(ohlc ?? []).map((candle) => candle.low))
-  const candles = ohlc ? groupCandles(ohlc, candleCount[days]) : toCandles(points, candleCount[days])
+  const settled = useRef<{ candles: Ohlc[]; high: number; low: number } | undefined>(undefined)
+  if (fresh && fresh !== 'error' && ohlc) {
+    const real = ohlc === 'none' ? [] : ohlc
+    settled.current = {
+      candles: real.length ? groupCandles(real, candleCount[days]) : toCandles(fresh.points, candleCount[days]),
+      high: Math.max(...fresh.points, ...real.map((candle) => candle.high)), low: Math.min(...fresh.points, ...real.map((candle) => candle.low)),
+    }
+  }
+  const candles = settled.current?.candles
+  // Next to the line they follow the line, the real ones take over once the candles are in.
+  const extremes = useRef<{ high: number; low: number } | undefined>(undefined)
+  if (fresh && fresh !== 'error') {
+    if (ohlc) extremes.current = settled.current
+    else if (kind === 'line' || !settled.current) extremes.current = { high: Math.max(...fresh.points), low: Math.min(...fresh.points) }
+  }
+  const { high, low } = extremes.current ?? { high: 0, low: 0 }
 
   return <Dialog title={`${asset.name} · ${asset.symbol}`} close={close}>
     <div className="chart-view">
@@ -437,7 +493,8 @@ function ChartView({ asset, days: startDays, currency, close }: { asset: Asset; 
         {history === 'error' ? <p className="chart-empty">{t('Chart unavailable right now.')} <button type="button" className="text-link" onClick={retry}>{t('Try again')}</button></p>
           : !history ? <div className="chart-loading" aria-label={t('Loading chart')} />
           // Line <-> candles: the old chart fades out under the new one, no blank box and no wipe in from the left.
-          : <CrossFade id={kind} ms={250}><div className={switched.current ? 'chart-kind-pane chart-kind-pane--switched' : 'chart-kind-pane'}>{kind === 'line' ? <MorphLine points={history.points} up={up} label={t('{name} price over {range}', { name: asset.name, range: t(label) })} />
+          : <CrossFade id={kind === 'candle' && !candles ? 'loading' : kind} ms={250}><div className={switched.current ? 'chart-kind-pane chart-kind-pane--switched' : 'chart-kind-pane'}>{kind === 'line' ? <MorphLine points={history.points} up={up} label={t('{name} price over {range}', { name: asset.name, range: t(label) })} />
+            : !candles ? <div className="chart-loading" aria-label={t('Loading chart')} />
             : <Candles candles={candles} label={t('{name} candles over {range}', { name: asset.name, range: t(label) })} />}</div></CrossFade>}
         {history && history !== 'error' ? <CrossFade id={days}><div className="chart-axis" aria-hidden="true">{axisLabels(days).map((text, index) => <span key={index}>{text}</span>)}</div></CrossFade>
           : <div className="chart-axis" aria-hidden="true" />}
@@ -467,7 +524,7 @@ export function groupCandles(rows: Ohlc[], count: number) {
   }
   return candles
 }
-/** Fallback while real candles load or if they fail: buckets of the line points. */
+/** Fallback if the real candles fail or take too long: buckets of the line points. */
 export function toCandles(points: number[], count: number) {
   const size = Math.max(1, Math.ceil((points.length - 1) / count))
   const candles: Ohlc[] = []

@@ -6,7 +6,7 @@ import type { HDKey } from '@scure/bip32'
 import { base58Decode, bitcoinCashAddress, bitcoinCashKey, cashDecode, hash160, zcashAddress, zcashKey } from './keys'
 import { formatAmount, parseAmount, type Network } from './networks'
 import type { Quote } from './rpc'
-import { shortOf } from './fees'
+import { neverSent, refusedSend, shortOf } from './fees'
 
 /** Bitcoin Cash and transparent Zcash: legacy P2PKH coins whose signatures commit to input amounts,
  *  so no previous transactions are needed (BIP-143 with FORKID for BCH, ZIP-244 for Zcash). */
@@ -234,7 +234,9 @@ export async function quoteFork(network: Network, endpoint: string, from: string
       const { raw, id: hash } = signed
       return { hash, async broadcast() {
         const result = await api(endpoint, '/tx', fetcher, { method: 'POST', body: raw, headers: { 'Content-Type': 'text/plain' } })
-        if (!result.ok || (await result.text()).trim().toLowerCase() !== hash) throw new Error(`${name} submission is unverified.`)
+        const reply = await result.text()
+        if (neverSent(result.status, reply)) throw refusedSend()
+        if (!result.ok || reply.trim().toLowerCase() !== hash) throw new Error(`${name} submission is unverified.`)
       } }
     },
   }

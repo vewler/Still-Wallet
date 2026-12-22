@@ -131,8 +131,9 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
     setQuery(value)
   }
   const arranged = assets ? arrangeList(assets, layout) : arrangeAssets(environment, layout)
-  const [order, setOrder] = useState(() => arranged.filter((entry) => entry.shown).map((entry) => entry.asset))
-  const hidden = arranged.filter((entry) => !order.some((asset) => asset.id === entry.asset.id)).map((entry) => entry.asset)
+  // Always the list being saved to: phone and desktop have their own, and a window dragged across the phone width swaps it under the open sheet.
+  const order = arranged.filter((entry) => entry.shown).map((entry) => entry.asset)
+  const hidden = arranged.filter((entry) => !entry.shown).map((entry) => entry.asset)
   const [drag, setDrag] = useState<Drag>()
   // Handlers read the live drag from here. A quick press can fire pointerup before React re-renders, which left a row stuck lifted.
   const dragging = useRef<Drag>(undefined)
@@ -164,7 +165,6 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
   const target = drag ? slot(drag) : -1
 
   function commit(next: Asset[]) {
-    setOrder(next)
     const shown = next.map((asset) => asset.id)
     save({ order: [...shown, ...arranged.map((entry) => entry.asset.id).filter((id) => !shown.includes(id))], shown })
   }
@@ -221,6 +221,15 @@ export function ManageCoins({ environment, layout, save, close, assets, title = 
     updateDrag(undefined)
     if (to !== current.from) commit(next)
   }
+  // The list changed under a held row: let go of it, its place was in the old list.
+  const listed = order.map((asset) => asset.id).join(',')
+  useLayoutEffect(() => {
+    if (!dragging.current) return
+    document.documentElement.classList.remove('is-reordering')
+    edge.current?.stop()
+    edge.current = undefined
+    updateDrag(undefined)
+  }, [listed])
   // Live on-screen order during a drag, for the dividers.
   const visual = (index: number) => !drag ? index : index === drag.from ? target : index + shift(index) / drag.step
   const shift = (index: number) => {

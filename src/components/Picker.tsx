@@ -5,6 +5,18 @@ import { useListFade } from '../listFade'
 
 export type PickerOption<T extends string | number> = { value: T; label: string; sub?: string; icon?: ReactNode }
 
+/** Top and bottom of the screen area a list may cover: on a page between the top bar and the tab bar, in a sheet clear of an iPhone's clock and home line. */
+function freeArea(button: HTMLElement) {
+  const root = getComputedStyle(document.documentElement)
+  const area = { top: parseFloat(root.getPropertyValue('--safe-top')) || 0, bottom: window.innerHeight - (parseFloat(root.getPropertyValue('--safe-bottom')) || 0) }
+  if (button.closest('dialog')) return area
+  const header = document.querySelector('.app-header')?.getBoundingClientRect()
+  const tabs = document.querySelector('.tabbar')?.getBoundingClientRect()
+  if (header?.height) area.top = Math.max(area.top, header.bottom)
+  if (tabs?.height) area.bottom = Math.min(area.bottom, tabs.top)
+  return area
+}
+
 /** Custom <select>. The list floats over the content. */
 /** `search`: placeholder for a filter box at the top of the list, for long lists (more than 8 options).
  *  `priority`: with a search, only these (plus the selected one) show until you type, then `more` sits under them. */
@@ -99,32 +111,21 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     }
   }, [open])
 
-  // Scrolling inside the open list never moves the page behind it, also once the list hits its end or has nothing to scroll.
+  // Scrolling inside the open list never moves the page behind it. A list that scrolls keeps it to itself (overscroll-behavior: contain) and bounces at its ends,
+  // anything else in the box (or a list with nothing to scroll) is stopped here.
   useEffect(() => {
     const box = float.current
     if (!open || !box) return
-    const blocked = (target: EventTarget | null, delta: number) => {
+    const stop = (event: Event) => {
       const element = list.current
-      if (!element || !element.contains(target as Node)) return true
-      const end = element.scrollHeight - element.clientHeight
-      return end <= 0 || (delta < 0 && element.scrollTop <= 0) || (delta > 0 && element.scrollTop >= end - 1)
+      const scrolls = !!element && element.contains(event.target as Node) && element.scrollHeight > element.clientHeight
+      if (!scrolls && event.cancelable) event.preventDefault()
     }
-    const wheel = (event: WheelEvent) => { if (blocked(event.target, event.deltaY)) event.preventDefault() }
-    let lastY = 0
-    const touchStart = (event: TouchEvent) => { lastY = event.touches[0]?.clientY ?? 0 }
-    const touchMove = (event: TouchEvent) => {
-      const y = event.touches[0]?.clientY ?? lastY
-      const delta = lastY - y
-      lastY = y
-      if (event.cancelable && delta && blocked(event.target, delta)) event.preventDefault()
-    }
-    box.addEventListener('wheel', wheel, { passive: false })
-    box.addEventListener('touchstart', touchStart, { passive: true })
-    box.addEventListener('touchmove', touchMove, { passive: false })
+    box.addEventListener('wheel', stop, { passive: false })
+    box.addEventListener('touchmove', stop, { passive: false })
     return () => {
-      box.removeEventListener('wheel', wheel)
-      box.removeEventListener('touchstart', touchStart)
-      box.removeEventListener('touchmove', touchMove)
+      box.removeEventListener('wheel', stop)
+      box.removeEventListener('touchmove', stop)
     }
   }, [open])
 
@@ -150,7 +151,8 @@ export function Picker<T extends string | number>({ value, options, onChange, la
     // Full height incl. border so a list that fits never scrolls by a pixel.
     const extra = search ? 56 : 0
     const height = (list.current ? list.current.scrollHeight + list.current.offsetHeight - list.current.clientHeight : options.length * 48 + 14) + extra
-    const room = { below: window.innerHeight - rect.bottom - 14, above: rect.top - 14 }
+    const edges = freeArea(button.current)
+    const room = { below: edges.bottom - rect.bottom - 14, above: rect.top - edges.top - 14 }
     // Below if it fits or has more room, otherwise hang above from the button's top edge.
     const below = room.below >= height || room.below >= room.above
     const fits = Math.min(height, below ? room.below : room.above)

@@ -130,6 +130,7 @@ const errorShapes = [
   'Insufficient {symbol}. Receive some {coin} first to activate this address.',
   'Insufficient confirmed {symbol} in the available inputs to cover this amount and fee.',
   'There is no confirmed {symbol} to spend from this address.',
+  'There is no confirmed {symbol} to spend yet.',
   'Send at least {amount} XRP to activate this address.',
   'Keep the memo under {count} bytes.',
   '{name} memos fit up to {count} bytes.',

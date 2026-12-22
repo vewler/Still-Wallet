@@ -5,7 +5,7 @@ import { t } from '../i18n'
 import { duringPrompt } from '../prompts'
 import { formatAmount, networks, type Network } from '../networks'
 import type { Session } from '../vault'
-import type { ActivityItem } from '../storage'
+import type { ActivityItem, GivenPermission } from '../storage'
 import { debugOn } from '../debug'
 import type { Quote } from '../rpc'
 import { simulationChains, spenderName, type Grant, type SpenderRisk } from '../simulate'
@@ -254,6 +254,8 @@ export type DappWallet = {
   prepareDapp: (network: Network, from: string, call: { to?: string; value?: string; data?: `0x${string}` }, app: string, signal: AbortSignal) => Promise<Quote>
   withEndpoint: <T>(network: Network, signal: AbortSignal, task: (endpoint: string, wallet: Session, signal: AbortSignal) => Promise<T>) => Promise<T>
   submit: (quote: Quote) => Promise<ActivityItem>
+  /** Keeps what was just given, for the Spending permissions page. */
+  rememberGiven: (session: Session, given: GivenPermission[]) => void
   notify: (message: string, warn?: boolean) => void
   /** False once Still has locked (or switched) since this session opened. */
   stillOpen: (session: Session) => boolean
@@ -419,7 +421,7 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       const permitNetwork = evmNetworks.get(Number(data.domain?.chainId ?? requestChain)) ?? network
       const risks = permits.length && permitNetwork?.chainId ? await spenderCheck(permitNetwork, permits.map((entry) => entry.spender), signal) : []
       return {
-        kind: 'typed' as const, data, permit: dapps.isPermit(data), rights: dapps.grantsRights(data),
+        kind: 'typed' as const, data, permitNetwork, permit: dapps.isPermit(data), rights: dapps.grantsRights(data),
         permits: permits.map((entry, index) => {
           const token = permitNetwork && tokens.find((item) => item.network === permitNetwork.id && item.contract.toLowerCase() === entry.token.toLowerCase())
           return { ...entry, risk: risks[index], asset: token ? token.symbol : shortAddress(entry.token), limit: entry.amount === undefined ? '' : token ? formatAmount(entry.amount, token.decimals) : entry.amount.toString() }
@@ -437,7 +439,7 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       if (decoded?.kind === 'approve' && decoded.amount !== 'Removed' && !grants.some((grant) => grant.spender.toLowerCase() === decoded.spender.toLowerCase())) {
         const all = decoded.selector === '0xa22cb465'
         grants.push({
-          kind: all ? 'all' : 'token', contract: quote.to.toLowerCase(), asset: decoded.token ?? shortAddress(quote.to), spender: decoded.spender as `0x${string}`,
+          kind: all ? 'all' : 'token', contract: (decoded.contract ?? quote.to).toLowerCase(), asset: decoded.token ?? shortAddress(decoded.contract ?? quote.to), spender: decoded.spender as `0x${string}`,
           amount: decoded.amount, unlimited: decoded.amount === 'Unlimited' || all, removed: false,
         })
       }
@@ -490,7 +492,12 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       const session = wallet.session
       let result: unknown
       if (details?.kind === 'transaction') {
-        const item = await wallet.submit(details.quote)
+        const { quote, grants, call } = details
+        const item = await wallet.submit(quote)
+        // Permit2 keeps its own limits, and a test run doesn't say which of the two an approval was: both are kept.
+        wallet.rememberGiven(session, grants.flatMap((grant) => (grant.kind === 'token' ? ['token', 'permit2'] as const : [grant.kind]).map((kind) =>
+          ({ network: quote.network.id, kind, contract: grant.contract, spender: grant.spender, ...(kind === 'item' ? { id: grant.amount.slice(1) } : {}) }))))
+        if (call?.kind === 'approve' && call.item) wallet.rememberGiven(session, [{ network: quote.network.id, kind: 'item', contract: quote.to, spender: call.spender, id: call.item }])
         result = item.hash
       } else if (method === 'personal_sign') result = await dapps.signPersonal(wallet.session, params)
       else if (method.startsWith('eth_signTypedData')) result = await dapps.signTyped(wallet.session, params, requestChain ? Number(requestChain) : undefined)
@@ -503,6 +510,11 @@ function RequestSheet({ prompt, wallet, busy, error, tries, cancel, run, leave }
       if (result === cutByLock || (!wallet.stillOpen(session) && details?.kind !== 'transaction' && method !== 'solana_signAndSendTransaction')) {
         if (session.hardware) wallet.lockedDuringSign()
         return
+      }
+      // A signed permit is a permission too, whoever holds it can put it on chain.
+      if (details?.kind === 'typed' && details.permitNetwork) {
+        const target = details.permitNetwork.id
+        wallet.rememberGiven(session, details.permits.flatMap(({ token, spender }) => (['token', 'permit2'] as const).map((kind) => ({ network: target, kind, contract: token, spender }))))
       }
       await wc.respond(prompt, result)
       wallet.notify(details?.kind === 'transaction' || method === 'solana_signAndSendTransaction' ? t('Transaction sent') : t('Signed'), false)

@@ -21,9 +21,9 @@ type Props = {
   /** Refresh came from a pull: gray out the button, no spin. */
   pulled: boolean
   refresh: () => void
-  prices: Prices
-  /** 24-hour change in percent per coin id. */
-  changes: Prices
+  /** Prices and 24-hour changes in percent, per coin id. Right after a currency change still in the old currency, until the new ones are in. */
+  quotes: { currency: string; prices: Prices; changes: Prices }
+  pricesLoading: boolean
   swap: () => void
   openTransfer: (action: 'send' | 'receive', network?: Network) => void
   openAsset: (network: Network) => void
@@ -65,7 +65,7 @@ function useListMotion(root: RefObject<HTMLElement | null>, key: string) {
   }, [key])
 }
 
-export function Overview({ mode, preferences, balances, refreshing, pulled, refresh, prices, changes, swap, openTransfer, openAsset, tokenBalances, openToken, layout, manage }: Props) {
+export function Overview({ mode, preferences, balances, refreshing, pulled, refresh, quotes: { currency, prices, changes }, pricesLoading, swap, openTransfer, openAsset, tokenBalances, openToken, layout, manage }: Props) {
   const hidden = preferences.hide
   // Only animate amounts right after the eye toggle, not on first load.
   const toggles = useRef({ hidden, count: 0 })
@@ -110,9 +110,9 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
   return <div ref={home} className={toggleCount !== settled ? 'home home--mask-anim' : 'home'}>
     <div className="summary">
     <section className="hero" aria-label={t('Portfolio balance')}>
-      <div className="hero-amount"><span key={String(hidden)} className="mask-swap mask-swap--hero">{hidden ? <span className="redacted">••••••</span> : total === undefined ? <span className="hero-amount--empty">{t('Prices unavailable')}</span> : <BalanceAmount value={total} currency={preferences.currency} />}</span></div>
+      <div className="hero-amount"><span key={String(hidden)} className="mask-swap mask-swap--hero">{hidden ? <span className="redacted">••••••</span> : total === undefined ? <span className="hero-amount--empty">{pricesLoading ? '\u00a0' : t('Prices unavailable')}</span> : <BalanceAmount value={total} currency={currency} />}</span></div>
       <div key={String(hidden)} className="hero-change mask-row">{mode === 'wallet' && !preferences.offline && dayChange !== undefined && !unpriced
-        ? hidden ? <span>{t('Balances hidden')}</span> : <><span className={dayChange < 0 ? 'down' : 'up'}>{dayChange < 0 ? '−' : '+'}{formatFiat(Math.abs(dayChange), preferences.currency)}</span><span className={dayChange < 0 ? 'pill-down' : 'pill-up'}>{percentText(dayPercent)}</span><span>{t('today')}</span></>
+        ? hidden ? <span>{t('Balances hidden')}</span> : <><span className={dayChange < 0 ? 'down' : 'up'}>{dayChange < 0 ? '−' : '+'}{formatFiat(Math.abs(dayChange), currency)}</span><span className={dayChange < 0 ? 'pill-down' : 'pill-up'}>{percentText(dayPercent)}</span><span>{t('today')}</span></>
         : <span>{mode === 'none' ? t('Set up a wallet to get started') : preferences.offline ? t('Network requests paused') : unpriced && total !== undefined ? unpriced === 1 ? t('1 coin has no price') : t('{count} coins have no price', { count: unpriced }) : t('Total balance')}</span>}</div>
     </section>
 
@@ -151,7 +151,7 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
             {asset.token ? <TokenIcon token={asset.token} /> : <Coin chain={asset.chain} />}
             <span className="token-name"><strong>{asset.token ? asset.symbol : asset.name}</strong><small>{notice && !hidden ? notice : <><span className={asset.token ? undefined : 'token-where'}>{where} · </span><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? <span className="dots">••••</span> : quantity}</span></>}</small></span>
             <span className="token-value">
-              <strong><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? <span className="dots">••••</span> : value === undefined ? quantity : <Rolling value={value} ms={600} format={(amount) => formatFiat(amount, preferences.currency)} />}</span></strong>
+              <strong><span key={String(hidden)} className="mask-swap" style={{ animationDelay: `${index * 12}ms` }}>{hidden ? <span className="dots">••••</span> : value === undefined ? quantity : <Rolling value={value} ms={600} format={(amount) => formatFiat(amount, currency)} />}</span></strong>
               {changes[asset.priceId] !== undefined && !preferences.offline && <small className={changes[asset.priceId]! < 0 ? 'down' : 'up'}>{percentText(changes[asset.priceId]!)}</small>}
             </span>
           </button>
@@ -163,7 +163,7 @@ export function Overview({ mode, preferences, balances, refreshing, pulled, refr
   </div>
 }
 
-function displayTotal(amount: bigint, decimals: number) {
+export function displayTotal(amount: bigint, decimals: number) {
   const [whole, fraction = ''] = formatAmount(amount, decimals).split('.')
   if (whole === '0' && amount > 0n && /^0{6}/.test(fraction)) return '<0.000001'
   const visible = fraction.slice(0, 6).replace(/0+$/, '')
@@ -175,7 +175,7 @@ function percentText(value: number) {
   return `${value < 0 ? '−' : '+'}${Math.abs(value).toFixed(2)}%`
 }
 
-function formatFiat(value: number, currency: string) {
+export function formatFiat(value: number, currency: string) {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase(), currencyDisplay: 'narrowSymbol' }).format(value)
 }
 

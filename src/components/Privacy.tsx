@@ -21,7 +21,7 @@ function useScrolledHeader() {
 }
 import { t, tx, useLanguage } from '../i18n'
 
-const updated = 'December 17, 2026'
+const updated = 'December 22, 2026'
 
 /** Privacy policy. Keep in sync with what the app does. */
 export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: string }) {
@@ -46,8 +46,8 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
       <h2>What stays on your device</h2>
       <p>Still saves the following in your browser’s local storage, on your device only:</p>
       <ul>
-        <li>Your recovery phrase, encrypted with your password (AES-256-GCM, key derived with Argon2id using 64 MB of memory). It is never sent anywhere.</li>
-        <li>Your Home coins and their order, imported and found tokens, the address book, and a history of transactions submitted from Still so Activity can show their status. These are encrypted with a key from your recovery phrase.</li>
+        <li>Your recovery phrase, encrypted with your password (AES-256-GCM, key derived with Argon2id using 64 MB of memory). It is never sent anywhere. A decoy wallet, if you set one up, is saved next to it the same way with its own password, so anyone who looks through this storage can see there is a second wallet.</li>
+        <li>Your Home coins and their order, imported and found tokens, the address book, spending permissions you gave to connected apps, and a history of transactions submitted from Still so Activity can show their status. These are encrypted with a key from your recovery phrase.</li>
         <li>Wallet names and emojis, your settings (such as language, hidden balances, currency, auto-lock, account protection, Tor and custom RPC addresses), the coins on your Charts tab, the last prices of listed coins, and a count of wrong password attempts if account protection is on. These aren’t encrypted, so anyone with access to this device can read them, but they don’t show what your wallets hold.</li>
       </ul>
       <p>Your password isn’t stored. If you forget it, nobody can recover it. You can erase everything with <strong>Settings → Delete wallet</strong>, or by clearing this site’s data in your browser.</p>
@@ -59,7 +59,7 @@ export function PrivacyPolicy({ mainRef, back }: { mainRef: Ref<HTMLElement>; ba
         <li><strong>Helius.</strong> The Still host forwards Solana requests to Helius. Those requests can contain your Solana address and signed transactions, but not your IP address.</li>
         <li><strong>NEAR Intents.</strong> Only if you swap between coins or networks. The Still host forwards the quote request, which contains the coins, the amount and your wallet addresses for receiving and refunds, but not your IP address. NEAR Intents screens every swap, keeps a record of it with your wallet addresses, and may delay or block a swap it flags. It can share that record with its screening providers and with authorities. Swaps on the same network on Ethereum and Base use Uniswap contracts through the network servers, with no swap service in between.</li>
         <li><strong>Exolix.</strong> Only if you swap with Monero. The Still host asks Exolix for a rate and sets up the swap. That request contains the coins, the amount and your wallet addresses for receiving and refunds, but not your IP address. Exolix sees your deposit and your payout address, like any swap service. It may pause your swap and ask you to verify your identity or show where your funds came from.</li>
-        <li><strong>Block explorers.</strong> To find tokens your wallet already holds, the Still host asks public explorers (Blockscout, Routescan and TronGrid) about your address. They don’t get your IP address.</li>
+        <li><strong>Block explorers.</strong> To find tokens your wallet already holds, the Still host asks public explorers (Blockscout, Routescan and TronGrid) about your address. Spending permissions asks TronGrid about your Tron address and no other explorer. They don’t get your IP address.</li>
         <li><strong>WalletConnect.</strong> Only if you connect an app under <strong>Connected apps</strong>. Your device then talks to the WalletConnect relay directly, so it sees your IP address. Messages between Still and the app are end-to-end encrypted. Still turns off WalletConnect analytics.</li>
         <li><strong>Tor.</strong> Only if you turn on <strong>Route through Tor</strong> in <strong>Settings</strong>. Every request then goes through the Tor network, so the Still host and the providers see a Tor address instead of your IP address. Your device reaches Tor through a public Snowflake bridge, which sees your IP address but only encrypted traffic. Connected apps are paused while Tor is on.</li>
         <li><strong>CoinGecko.</strong> The Still host requests public market data using token identifiers, currency, and chart ranges. Those requests contain no wallet addresses.</li>
@@ -186,9 +186,11 @@ const faq: [question: string, answer: string][] = [
   ['Does Still track me?', 'No. There are no analytics, ads or trackers. The Privacy Policy lists what gets stored and what gets sent.'],
   ['Is Still a no KYC wallet?', 'Yes. Still never asks for your name, email or ID, and there is no account to make. There is no buy with card either, because that needs KYC. Swap services are separate: Exolix may ask for ID on a Monero swap.'],
   ['Can Still see my IP address?', 'Balance checks and sends go through the Still server, so it sees your IP address while it passes them on, like any website you open. It doesn’t log or store it, and the chain providers never get it. To hide it from the Still server too, turn on Route through Tor in Settings. With your own RPC under Networks, requests for that network skip the Still server and your RPC sees your IP address instead.'],
+  ['Does Bitcoin get a new address for each payment?', 'Yes. Receive shows a Bitcoin address that was never paid, and it changes after each payment. Old addresses keep working and all of them count in one balance. New address gives you another one sooner, up to 10 unpaid at a time, so a restore from your recovery phrase finds them all. Two things still link your addresses: a send that spends from several of them shows them together on the blockchain, and the server that checks your balance sees them together. With a hardware wallet, Bitcoin keeps one address.'],
   ['Is Still open source?', 'Yes, under the MIT License.'],
   ['Does Still work with hardware wallets?', 'Yes. Still signs with a Ledger, Trezor (Model T, Safe 3, Safe 5) or BitBox02 plugged into your computer, for Bitcoin, Ethereum and other EVM networks, and Solana (not on BitBox02). Your keys never leave the device. It needs Chrome, Brave, Edge or another Chromium browser on a computer.'],
   ['Does Still check a transaction before I sign it?', 'Yes. On Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon and a few other EVM networks, Still test-runs the transaction first and shows which coins and tokens would leave or arrive. It also warns you when something would let another address spend your tokens.'],
+  ['How do I stop an app from spending my tokens?', 'Open Spending permissions in Settings. It lists every app and address it finds that may move your tokens or NFTs, and what each could take right now. Tap one and sign to remove it. Removing is a transaction, so you pay a small network fee, shown before you sign. On some networks Still reads your whole history and the list is complete. On the others it checks the coins you hold against the apps it knows, so a permission you gave somewhere else can be missing. The page names those networks.'],
   ['Can I check that the extension is built from the open source code?', 'Yes. Extension builds are reproducible: the same commit always gives the exact same zip. Every release on GitHub lists the zip’s SHA-256, so you can build it yourself and compare.'],
 ]
 

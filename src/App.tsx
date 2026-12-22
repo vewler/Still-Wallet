@@ -6,12 +6,17 @@ import { passwordRules } from './passwords'
 import { registerSW } from 'virtual:pwa-register'
 import { activeNetworks, defaultEndpoint, formatAmount, networks, type NetworkId } from './networks'
 import { tokenById } from './tokens'
-import { failedUnlocks, forgetVault, maxUnlockAttempts, normalizeWalletName, saveFailedUnlocks, savedVaultId } from './storage'
+import { failedUnlocks, forgetVault, lockProtected, maxUnlockAttempts, mayHaveDecoy, normalizeWalletName, saveFailedUnlocks, savedVaultId, walletSaved } from './storage'
 import { EmojiPicker } from './components/EmojiPicker'
 import { Contacts } from './components/Contacts'
+import { WatchedWallets } from './components/Watched'
+import { useWatched } from './useWatched'
+import { PermissionSheet, PermissionsPage } from './components/Permissions'
+import { usePermissions, type Permission } from './usePermissions'
 import type { Session } from './vault'
 import { forgetOldFaceId } from './passkey'
 import { Overview } from './components/Overview'
+import { Replace } from './components/Replace'
 import { ActivityPage, NetworksPage, RpcDialog, SettingsPage, SlippageDialog } from './components/Pages'
 import { ChartsPage, prefetchCharts } from './components/Charts'
 import { Landing, discord } from './components/Landing'
@@ -21,7 +26,7 @@ import { ImportToken } from './components/ImportToken'
 import { pageHeads, type PageHead } from './pageMeta'
 import { CreditsPage, ErrorPage, FaqPage, PrivacyPolicy, TermsPage } from './components/Privacy'
 import { edgeScroll } from './edgeScroll'
-import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, UnlockNotes, afterSheetBack, closeAnimated, keepOnTop, onSheetEntry, raiseNote, resetPageScroll, sheetBack, sheetEntryTaken, sheetsClosing } from './components/Dialog'
+import { Dialog, ErrorSlot, Notice, PasswordInput, Slot, UnlockNotes, afterSheetBack, closeAnimated, exactHeight, keepOnTop, onSheetEntry, raiseNote, resetPageScroll, rowMotion, sheetBack, sheetEntryTaken, sheetsClosing } from './components/Dialog'
 import { useWallet } from './useWallet'
 import { PullRefresh } from './components/PullRefresh'
 import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
@@ -29,6 +34,7 @@ import { ConnectedApps, DappPrompts, useDapps } from './components/Dapps'
 // Sheets are tiny, so bundle them up front. No loader flash on open.
 import { Access } from './components/Access'
 import { RecoveryPhrase } from './components/RecoveryPhrase'
+import { ChangePassword } from './components/ChangePassword'
 import { ConnectHardware } from './components/Hardware'
 import { hardwareNames, type Hardware } from './hw/hardware'
 import { AssetDetails, Receive, Send, Swap, swapAssets } from './components/Transfer'
@@ -79,7 +85,7 @@ function holdPlace(place: Place, main: HTMLElement | null) {
   for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) addEventListener(type, stop, { passive: true })
 }
 
-type Route = typeof navigation[number]['id'] | 'home' | 'landing' | 'about' | 'privacy' | 'terms' | 'credits' | 'faq' | 'notfound'
+type Route = typeof navigation[number]['id'] | 'home' | 'permissions' | 'landing' | 'about' | 'privacy' | 'terms' | 'credits' | 'faq' | 'notfound'
 const sheetKeys = new WeakMap<object, number>()
 let sheetCount = 0
 const sheetKey = (modal: object) => { if (!sheetKeys.has(modal)) sheetKeys.set(modal, ++sheetCount); return sheetKeys.get(modal)! }
@@ -89,21 +95,24 @@ type Modal =
   | { type: 'receive' | 'send' | 'asset'; network?: NetworkId; token?: string }
   | { type: 'rpc'; network: NetworkId }
   | { type: 'swap'; network?: NetworkId; token?: string }
-  | { type: 'manage' | 'credits' | 'protect' | 'remove' | 'offline' | 'wallets' | 'contacts' | 'password' | 'phrase' | 'slippage' | 'import' | 'debug' | 'stale' }
+  | { type: 'manage' | 'credits' | 'protect' | 'remove' | 'offline' | 'wallets' | 'contacts' | 'watched' | 'password' | 'phrase' | 'slippage' | 'import' | 'debug' | 'stale' }
+  | { type: 'replace'; network: NetworkId; hash: string }
+  | { type: 'permission'; permission: Permission }
   | { type: 'leave'; to: 'about' | 'discord' }
   | { type: 'dapps'; link?: string }
 
 
 // Clean paths (/activity). Old #links get rewritten on load. / is always the landing page, the wallet lives at /wallet.
 const pages = ['about', 'privacy', 'terms', 'credits', 'faq']
-const isRoute = (name: string) => pages.includes(name) || navigation.some(({ id }) => id === name)
+const isRoute = (name: string) => pages.includes(name) || name === 'permissions' || navigation.some(({ id }) => id === name)
 const pathOf = (name: string) => extension ? location.pathname + (name === '' ? '' : name === 'overview' ? '#wallet' : `#${name}`) : name === '' ? '/' : name === 'overview' ? '/wallet' : `/${name}`
 function currentRoute(): Route {
   const name = (extension ? location.hash : location.pathname).slice(1).replace(/\/+$/, '')
   if (name === 'about' || name === 'privacy' || name === 'terms' || name === 'credits' || name === 'faq') return name
   // The extension opens straight into the wallet once there is one.
-  if (name === '' || name === 'index.html') return extension && savedVaultId() ? 'home' : 'landing'
+  if (name === '' || name === 'index.html') return extension && walletSaved() ? 'home' : 'landing'
   if (name === 'wallet') return 'home'
+  if (name === 'permissions') return name
   return navigation.find(({ id }) => id === name && id !== 'overview')?.id ?? 'notfound'
 }
 // Per-page title, description and canonical for search (the worker already serves them, this keeps them right on in-app moves).
@@ -221,6 +230,8 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [wallet.refreshing, pulled])
   const { preferences, mode, session } = wallet
+  const watched = useWatched(session, preferences)
+  const permissions = usePermissions(session, preferences, wallet.items, `${tor}|${wallet.debug}`, wallet.checkRevokes)
   const hasWallet = mode !== 'none'
   useEffect(() => { forgetOldFaceId() }, [])
   const displayedNetworks = activeNetworks(preferences.environment)
@@ -240,6 +251,8 @@ export default function App() {
   const landing = route === 'about' || route === 'landing'
   useEffect(() => applyMeta(route), [route, language])
   const page = route === 'home' ? 'overview' : route
+  // Spending permissions opens from Settings, so that stays the current one in the menus.
+  const section = page === 'permissions' ? 'settings' : page
 
   // Wallet page switch: the old page fades out where it was while the new one rises in, so the screen is never empty for a moment.
   // The old page is copied while it is still on screen (this render), the copy is shown above the new page and fades away.
@@ -255,7 +268,8 @@ export default function App() {
       ghost.setAttribute('aria-hidden', 'true')
       ghost.inert = true
       ghost.removeAttribute('id')
-      Object.assign(ghost.style, { top: `${rect.top}px`, left: `${rect.left}px`, width: `${rect.width}px` })
+      // Left again while it was still fading in: it goes on from there, not from full strength.
+      Object.assign(ghost.style, { top: `${rect.top}px`, left: `${rect.left}px`, width: `${rect.width}px`, opacity: getComputedStyle(old).opacity })
     }
     leftPage.current = { page, ghost }
   }
@@ -265,9 +279,9 @@ export default function App() {
     const main = content.current
     if (!ghost || !main?.classList.contains('app-main')) return
     main.append(ghost)
-    const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, easing: 'ease-out', fill: 'forwards' })
+    const animation = ghost.animate([{ opacity: ghost.style.opacity }, { opacity: 0 }], { duration: 160, easing: 'ease-out', fill: 'forwards' })
+    // Another switch in the middle lets this copy finish its fade.
     animation.onfinish = () => ghost.remove()
-    return () => { animation.cancel(); ghost.remove() }
   }, [page])
 
   // Lock: the wallet fades out while the padlock closes, then the lock screen fades in.
@@ -467,14 +481,14 @@ export default function App() {
 
   return <div className="shell">
     <a href="#main-content" className="skip-link" onClick={(event) => { event.preventDefault(); content.current?.focus() }}>{t('Skip to content')}</a>
-    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? extension && route === 'landing' && mode === 'none' ? <ExtensionSetup mainRef={content} create={(phrase) => setModal({ type: 'access', start: { step: 'create', phrase } })} restore={() => setModal({ type: 'access', start: { step: 'import' } })} /> : <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className={locking ? 'app app--leaving' : 'app'}>
+    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? extension && route === 'landing' && mode === 'none' ? <ExtensionSetup mainRef={content} create={(phrase) => setModal({ type: 'access', start: { step: 'create', phrase } })} restore={() => setModal({ type: 'access', start: { step: 'import' } })} /> : <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect || lockProtected()} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className={locking ? 'app app--leaving' : 'app'}>
       <aside className="sidebar">
         <a href="#overview" className="sidebar-brand" aria-label={t('Still home')}><Brand /></a>
         <nav className="side-nav" aria-label={t('Wallet sections')}>
           {navigation.filter(({ id }) => id !== 'settings').map(({ id, label, icon: Icon }) => <a href={`#${id}`} aria-current={page === id ? 'page' : undefined} key={id}><Icon size={20} /><span>{t(label)}</span></a>)}
         </nav>
         <nav className="side-nav side-nav--bottom" aria-label={t('Settings')}>
-          <a href="#settings" aria-current={page === 'settings' ? 'page' : undefined}><Settings size={20} /><span>{t('Settings')}</span></a>
+          <a href="#settings" aria-current={section === 'settings' ? 'page' : undefined}><Settings size={20} /><span>{t('Settings')}</span></a>
         </nav>
       </aside>
 
@@ -499,19 +513,20 @@ export default function App() {
 
       <main ref={content} id="main-content" className="app-main" tabIndex={-1}>
         <PullRefresh enabled={(page === 'overview' || page === 'activity') && mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} refresh={() => { setPulled(true); void wallet.refresh(page === 'activity' ? 'activity' : 'balances') }} settled={() => setPulled(false)} />
-        {page === 'overview' && <Overview key={session?.id} mode={mode} preferences={preferences} balances={wallet.balances} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('balances')} prices={wallet.prices} changes={wallet.changes} swap={() => openTransfer('swap')} openTransfer={(action, network) => openTransfer(action, network?.id)} openAsset={(network) => setModal({ type: 'asset', network: network.id })} tokenBalances={wallet.tokenBalances} openToken={(token) => setModal({ type: 'asset', network: token.network, token: token.id })} layout={wallet.layout} manage={() => setModal({ type: 'manage' })} />}
-        {page === 'activity' && <ActivityPage mode={mode} items={wallet.items} hidden={preferences.hide} canRefresh={mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('activity')} />}
+        {page === 'overview' && <Overview key={session?.id} mode={mode} preferences={preferences} balances={wallet.balances} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('balances')} quotes={wallet.homeQuotes} pricesLoading={wallet.pricesLoading} swap={() => openTransfer('swap')} openTransfer={(action, network) => openTransfer(action, network?.id)} openAsset={(network) => setModal({ type: 'asset', network: network.id })} tokenBalances={wallet.tokenBalances} openToken={(token) => setModal({ type: 'asset', network: token.network, token: token.id })} layout={wallet.layout} manage={() => setModal({ type: 'manage' })} />}
+        {page === 'activity' && <ActivityPage mode={mode} items={wallet.items} hidden={preferences.hide} canRefresh={mode === 'wallet' && !preferences.offline} refreshing={wallet.refreshing} pulled={pulled} refresh={() => void wallet.refresh('activity')} open={(item) => setModal({ type: 'replace', network: item.network, hash: item.hash })} />}
         {page === 'networks' && <NetworksPage preferences={preferences} layout={wallet.layout} edit={(network) => setModal({ type: 'rpc', network: network.id })} />}
+        {page === 'permissions' && session && <PermissionsPage key={permissions.epoch} store={permissions} preferences={preferences} prices={wallet.prices} open={(permission) => setModal({ type: 'permission', permission })} />}
         {page === 'charts' && <ChartsPage preferences={preferences} />}
-        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lockAnimated} protect={() => preferences.protect ? wallet.update({ protect: false }) : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) wallet.reconnect(); else notify('This browser could not save your preferences.') }}
+        {page === 'settings' && <SettingsPage phrase={() => setModal({ type: 'phrase' })} contacts={wallet.contacts.length} openContacts={() => setModal({ type: 'contacts' })} permissions={permissions.list.length} watched={watched.list.length} openWatched={() => setModal({ type: 'watched' })} importToken={() => setModal({ type: 'import' })} leave={(to) => setModal({ type: 'leave', to })} slippage={() => setModal({ type: 'slippage' })} preferences={preferences} update={wallet.update} mode={mode} lock={lockAnimated} protect={() => preferences.protect ? wallet.update({ protect: false }) : setModal({ type: 'protect' })} setup={() => setModal({ type: 'access' })} remove={() => setModal({ type: 'remove' })} credits={() => setModal({ type: 'credits' })} apps={() => setModal({ type: 'dapps' })} appCount={dapps.sessions.length} toggleTor={() => { if (setTor(!torOn())) wallet.reconnect(); else notify('This browser could not save your preferences.') }}
           languageFailed={() => notify('Couldn’t load that language. Check your connection and try again.')}
           changePassword={() => setModal({ type: 'password' })} debug={wallet.debug} openDebug={() => setModal({ type: 'debug' })} />}
       </main>
       </div>
 
       <nav className="tabbar" aria-label={t('Wallet navigation')}>
-        <span className="tab-pill" aria-hidden="true" style={{ '--i': Math.max(0, tabs.indexOf(page)), opacity: tabs.includes(page) ? 1 : 0 } as CSSProperties} />
-        {navigation.filter(({ id }) => id !== 'networks').map(({ id, label, icon: Icon }) => <a href={`#${id}`} aria-current={page === id ? 'page' : undefined} aria-label={t(label)} key={id}><Icon size={23} /><span>{t(label)}</span></a>)}
+        <span className="tab-pill" aria-hidden="true" style={{ '--i': Math.max(0, tabs.indexOf(section)), opacity: tabs.includes(section) ? 1 : 0 } as CSSProperties} />
+        {navigation.filter(({ id }) => id !== 'networks').map(({ id, label, icon: Icon }) => <a href={`#${id}`} aria-current={section === id ? 'page' : undefined} aria-label={t(label)} key={id}><Icon size={23} /><span>{t(label)}</span></a>)}
       </nav>
     </div>}
 
@@ -519,7 +534,7 @@ export default function App() {
     <div ref={toastBox} className={`toast ${toast.visible ? 'visible' : ''}${toast.warn ? ' toast--warn' : ''}${toast.top ? ' toast--top' : ''}`} role="status">{toast.text && <>{toast.warn ? <Info size={18} /> : <Check size={18} />}{tError(toast.text)}</>}</div>
 
     {mode === 'wallet' && session && wallet.settingsNotice && <SettingsNotice notice={wallet.settingsNotice} answer={wallet.answerSettingsNotice} />}
-    {mode === 'wallet' && session && !preferences.offline && !tor && <DappPrompts prompts={dapps.prompts} wallet={{ session, name: wallet.name, hideAddresses: preferences.hideAddresses, prepareDapp: wallet.prepareDapp, withEndpoint: wallet.withEndpoint, submit: wallet.submit, notify, stillOpen: wallet.stillOpen, lockedDuringSign: wallet.lockedDuringSign }} />}
+    {mode === 'wallet' && session && !preferences.offline && !tor && <DappPrompts prompts={dapps.prompts} wallet={{ session, name: wallet.name, hideAddresses: preferences.hideAddresses, prepareDapp: wallet.prepareDapp, withEndpoint: wallet.withEndpoint, submit: wallet.submit, rememberGiven: wallet.rememberGiven, notify, stillOpen: wallet.stillOpen, lockedDuringSign: wallet.lockedDuringSign }} />}
     {[under?.modal, modal].map((sheet) => sheet && <div key={sheetKey(sheet)} className={sheet === modal ? (under ? 'sheet-over' : undefined) : under?.fading ? 'sheet-under fading' : 'sheet-under'}>{renderSheet(sheet)}</div>)}
   </div>
 
@@ -527,10 +542,14 @@ export default function App() {
     const selected = 'network' in modal && modal.network ? networks[modal.network] : undefined
     const transferNetwork = selected && displayedNetworks.some((network) => network.id === selected.id) ? selected : undefined
     return <>
-        {modal.type === 'access' && <Access locked={mode === 'locked'} protect={preferences.protect} intent={modal.intent} start={modal.start} onSession={start} close={close} erased={(message) => { wallet.removed(); closeSheet(); notify(message) }} />}
-        {modal.type === 'receive' && session && <Receive addresses={session.addresses} hideAddresses={preferences.hideAddresses} hardware={session.hardware} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
+        {modal.type === 'access' && <Access locked={mode === 'locked'} protect={preferences.protect || lockProtected()} intent={modal.intent} start={modal.start} onSession={start} close={close} erased={(message) => { wallet.removed(); closeSheet(); notify(message) }} />}
+        {modal.type === 'receive' && session && <Receive addresses={session.addresses} bitcoin={wallet.bitcoinReceive} hideAddresses={preferences.hideAddresses} hardware={session.hardware} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} />}
         {modal.type === 'swap' && session && <Swap everything={wallet.swapAll} balanceOf={balanceOf} customSlippage={preferences.slippage} from={modal.network ? { network: modal.network, asset: modal.token ?? modal.network } : undefined} close={close} quote={wallet.prepareAnySwap} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
         {modal.type === 'send' && session && <Send estimate={wallet.estimateAll} balanceOf={balanceOf} contacts={wallet.contacts} editContact={wallet.editContact} networks={displayedNetworks} initial={transferNetwork} initialAsset={modal.token} close={close} quote={wallet.prepare} submit={wallet.submit} device={device} finished={() => { closeSheet(); go('activity') }} />}
+        {modal.type === 'replace' && session && wallet.items.filter((item) => item.hash === modal.hash && item.network === modal.network).map((item) => <Replace key={item.hash} item={item} hidden={preferences.hide} offline={preferences.offline} device={device} prices={wallet.prices} currency={preferences.currency}
+          chasing={wallet.chasing.includes(item.hash)} check={wallet.replacements} send={wallet.replace} watch={wallet.watchItem} close={close} />)}
+        {modal.type === 'permission' && session && <PermissionSheet permission={modal.permission} another={permissions.list.some((entry) => entry.id !== modal.permission.id && entry.network === modal.permission.network && entry.contract === modal.permission.contract && entry.risk === modal.permission.risk && (entry.name ?? entry.spender) === (modal.permission.name ?? modal.permission.spender))}
+          present={permissions.list.some((entry) => entry.id === modal.permission.id)} removal={permissions.removals.get(modal.permission.id)} item={wallet.items.find((item) => item.permission?.id === modal.permission.id)} prices={wallet.prices} preferences={preferences} device={device} quote={wallet.prepareRevoke} submit={wallet.submit} close={close} />}
         {modal.type === 'asset' && selected && <AssetDetails network={selected} token={modal.token ? tokenById(modal.token) : undefined} amount={modal.token ? tokenAmount(modal.token) : assetAmount(selected)} noWallet={mode !== 'wallet'} close={close} send={(id) => openTransfer('send', id, modal.token)} receive={(id) => openTransfer('receive', id, modal.token)} swap={() => openTransfer('swap', selected.id, modal.token && tokenById(modal.token)?.user ? undefined : modal.token)} />}
         {modal.type === 'rpc' && selected && <RpcDialog network={selected} current={preferences.rpc[selected.id]} offline={preferences.offline} close={close} save={(value) => {
           const rpc = { ...preferences.rpc }
@@ -588,10 +607,11 @@ export default function App() {
         {modal.type === 'wallets' && session && <WalletSwitcher wallets={wallet.wallets} active={wallet.activeWallet ?? session.id} warm={wallet.warmWallets} close={close} select={(account) => { void wallet.switchWallet(account) }} add={() => { void wallet.addWallet() }} addPhrase={wallet.addPhraseWallet} addHardware={wallet.addHardwareWallet} hideAddresses={preferences.hideAddresses} rename={wallet.rename} setEmoji={wallet.setEmoji} reorder={wallet.orderWallets} remove={wallet.deleteWallet} />}
         {modal.type === 'phrase' && session && <RecoveryPhrase session={session} close={close} />}
         {modal.type === 'contacts' && session && <Contacts contacts={wallet.contacts} edit={wallet.editContact} networks={displayedNetworks} close={close} />}
+        {modal.type === 'watched' && session && <WatchedWallets store={watched} prices={wallet.prices} pricesLoading={wallet.pricesLoading} preferences={preferences} close={close} />}
         {modal.type === 'dapps' && session && <ConnectedApps close={close} offline={preferences.offline} tor={tor} address={session.addresses.ethereum} initialLink={modal.link} />}
-        {modal.type === 'debug' && session && <DebugSheet on={wallet.debug} access={wallet.debugAccess} unlock={wallet.unlockDebug} environment={preferences.environment} layout={wallet.layout} prices={wallet.prices} currency={preferences.currency} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
+        {modal.type === 'debug' && session && <DebugSheet stuck={wallet.debugStuck} setStuck={wallet.setDebugStuck} on={wallet.debug} access={wallet.debugAccess} unlock={wallet.unlockDebug} environment={preferences.environment} layout={wallet.layout} prices={wallet.prices} currency={preferences.currency} toggle={wallet.setDebug} setBalance={wallet.setDebugBalance} receive={wallet.debugReceive} close={close} />}
         {modal.type === 'slippage' && <SlippageDialog current={preferences.slippage} close={close} save={(value) => { if (wallet.update({ slippage: value })) { closeSheet(); notify(value ? 'Custom slippage saved' : 'Custom slippage removed') } }} />}
-        {modal.type === 'password' && session && <ChangePassword session={session} close={close} done={() => { closeSheet(); notify('Password changed') }} />}
+        {modal.type === 'password' && session && <ChangePassword session={session} close={close} createDecoy={wallet.createDecoy} done={(message) => { closeSheet(); notify(message) }} />}
         {modal.type === 'remove' && session && <RemoveWallet session={session} close={close} removed={() => { wallet.removed(); toLanding(); notify('Wallet deleted') }} />}
     </>
   }
@@ -621,14 +641,14 @@ function RemoveWallet({ session, close, removed }: { session: Session; close: ()
   const [busy, setBusy] = useState(false)
   // Right password first, then one more "are you sure" before anything is deleted.
   const [sure, setSure] = useState(false)
+  const [decoy] = useState(() => mayHaveDecoy(session.vault))
 
   async function check(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     try {
-      const { unlockVault } = await import('./vault')
-      const verified = await unlockVault(password)
-      if (verified.vault !== session.vault) throw new Error('The saved wallet changed. Try again.')
+      const { checkPassword } = await import('./vault')
+      await checkPassword(session.vault, password)
       setError('')
       setSure(true)
     } catch (problem) {
@@ -641,11 +661,8 @@ function RemoveWallet({ session, close, removed }: { session: Session; close: ()
   async function remove() {
     setBusy(true)
     try {
-      const { unlockVault, removeVault } = await import('./vault')
-      const verified = await unlockVault(password)
-      if (verified.vault !== session.vault) throw new Error('The saved wallet changed. Try again.')
-      await removeVault(session.vault)
-      try { forgetVault() } finally { removed() }
+      const { deleteWallet } = await import('./vault')
+      try { await deleteWallet(session, password) } finally { if (!walletSaved()) removed() }
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : 'The wallet could not be deleted.')
       setTries((value) => value + 1)
@@ -662,56 +679,10 @@ function RemoveWallet({ session, close, removed }: { session: Session; close: ()
 
   return <Dialog title={t('Delete wallet?')} step="password" close={close} busy={busy}>
     <form className="form" autoComplete="off" onSubmit={check}>
-      <Notice>{t('This deletes every wallet, name, emoji, activity and setting Still saved in this browser. Make sure you have your recovery phrase, it’s the only way to get your funds back.')}</Notice>
+      <Notice>{t('This deletes every wallet, name, emoji, activity and setting Still saved in this browser. Make sure you have your recovery phrase, it’s the only way to get your funds back.')}{decoy && ` ${t('The decoy is deleted too. Money in it needs the decoy’s own recovery phrase.')}`}</Notice>
       <label className={error ? 'field field--wrong' : 'field'}>{t('Wallet pass⁠word')}<PasswordInput value={password} onChange={(event) => setPassword(event.target.value)} required maxLength={256} /></label>
       <ErrorSlot error={error} attempt={tries} />
       <div className="two-actions"><button className="button primary" type="button" onClick={() => closeAnimated(close)} disabled={busy}>{t('Cancel')}</button><button className="button secondary" type="submit" disabled={busy}><span key={String(busy)} className="label-swap">{busy ? t('Deleting…') : t('Delete wallet')}</span></button></div>
-    </form>
-  </Dialog>
-}
-
-function ChangePassword({ session, close, done }: { session: Session; close: () => void; done: () => void }) {
-  const [current, setCurrent] = useState('')
-  const [next, setNext] = useState('')
-  const [confirmation, setConfirmation] = useState('')
-  const [error, setError] = useState('')
-  const [wrong, setWrong] = useState(false)
-  const [tries, setTries] = useState(0)
-  const [busy, setBusy] = useState(false)
-
-  function fail(message: string, currentWrong = false) {
-    setError(message)
-    setWrong(currentWrong)
-    setTries((value) => value + 1)
-  }
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!passwordRules.every((rule) => rule.test(next))) return fail('Your new password doesn’t meet all the requirements yet.')
-    if (next !== confirmation) return fail('The passwords do not match.')
-    if (next === current) return fail('Pick a password different from your current one.')
-    setBusy(true)
-    try {
-      const { changePassword } = await import('./vault')
-      await changePassword(session.vault, current, next)
-      done()
-    } catch (problem) {
-      const message = problem instanceof Error ? problem.message : 'The password could not be changed. Nothing was changed.'
-      fail(message, message === 'Incorrect password')
-      if (message === 'Incorrect password') setCurrent('')
-    } finally { setBusy(false) }
-  }
-
-  return <Dialog title={t('Change pass\u2060word')} close={close} busy={busy}>
-    <form className="form" autoComplete="off" onSubmit={submit}>
-      <label className={wrong ? 'field field--wrong' : 'field'}>{t('Current pass\u2060word')}<PasswordInput value={current} onChange={(event) => { setCurrent(event.target.value); setWrong(false) }} autoFocus required maxLength={256} /></label>
-      <label className="field">{t('New pass\u2060word')}<PasswordInput value={next} onChange={(event) => setNext(event.target.value)} required maxLength={256} aria-describedby="new-password-rules" /></label>
-      <ul className="password-rules" id="new-password-rules" aria-live="polite">
-        {passwordRules.map((rule) => { const met = rule.test(next); return <li key={rule.label} className={met ? 'met' : ''}>{met ? <Check size={14} /> : <X size={14} />}{t(rule.label)}</li> })}
-      </ul>
-      <label className="field">{t('Confirm pass\u2060word')}<PasswordInput value={confirmation} onChange={(event) => setConfirmation(event.target.value)} required maxLength={256} /></label>
-      <ErrorSlot error={error} attempt={tries} />
-      <button className="button primary wide" type="submit" disabled={busy}>{busy ? <LoaderCircle size={17} className="spin" /> : <LockKeyhole size={17} />}<span key={String(busy)} className="label-swap">{busy ? t('Changing…') : t('Change pass\u2060word')}</span></button>
     </form>
   </Dialog>
 }
@@ -720,19 +691,7 @@ function ChangePassword({ session, close, done }: { session: Session; close: () 
 /** The extension has no home page. With no wallet yet it opens on this: make one or bring one in. The website keeps its landing page. */
 function ExtensionSetup({ mainRef, create, restore }: { mainRef: RefObject<HTMLElement | null>; create: (phrase: string) => void; restore: () => void }) {
   return <main ref={mainRef} id="main-content" className="lock-screen" tabIndex={-1}>
-    {/* The mark makes a sound, then goes quiet: the waves fade and the × draws in. Once, on open. */}
-    <div className="lock-top"><span className="brand brand--stacked setup-mark">
-      <svg viewBox="97 98 316 316" aria-hidden="true">
-        <path fill="#fff" d="M132 197h53l115-85v288l-115-82h-53a27 27 0 0 1-27-27v-67a27 27 0 0 1 27-27Z" />
-        <g fill="none" stroke="#fff" strokeWidth="17" strokeLinecap="round">
-          <path className="setup-wave" d="M330 221a55 55 0 0 1 0 70" />
-          <path className="setup-wave setup-wave--far" d="M358 195a95 95 0 0 1 0 122" />
-          <path className="setup-x" pathLength="1" d="M332 220l68 68" />
-          <path className="setup-x setup-x--second" pathLength="1" d="M400 220l-68 68" />
-        </g>
-      </svg>
-      <strong>Still Wallet</strong>
-    </span></div>
+    <div className="lock-top"><Brand name="Still Wallet" stacked /></div>
     <div className="lock-card form setup-card">
       <h1>{t('Set up Still')}</h1>
       <p className="dialog-intro">{t('Twelve words, made on this device. Nobody else ever sees them.')}</p>
@@ -757,21 +716,25 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
   const [swapIn, setSwapIn] = useState(false)
   const fadeLabel = useRef(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  // Side panel opened from the popup: the popup hands its open wallet over. The logo shows meanwhile, the password card only if nothing comes.
+  // Side panel opened from the popup: the popup hands its open wallet over. The logo shows a loading sign meanwhile, the password card only if nothing comes.
   const [handoff, setHandoff] = useState(sidePanel)
   useEffect(() => {
     if (!sidePanel) return
-    const giveUp = window.setTimeout(() => setHandoff(false), 800)
+    let over = false
+    const askPassword = () => { over = true; setBusy(false); setHandoff(false) }
+    let giveUp = window.setTimeout(() => setHandoff(false), 800)
     const stop = listenForHandoff(async ({ vault, root, slot }) => {
       window.clearTimeout(giveUp)
+      // Balances get 8s at most (preload). Anything still going after 15s is stuck, the password works then.
+      giveUp = window.setTimeout(askPassword, 15_000)
       setBusy(true)
       try {
         const { resumeSession } = await import('./vault')
-        await finish(await resumeSession(vault, root, slot))
+        await finish(await resumeSession(vault, root, slot), () => over)
       } catch {
-        setBusy(false)
-        setHandoff(false)
+        askPassword()
       }
+      window.clearTimeout(giveUp)
     })
     return () => { stop(); window.clearTimeout(giveUp) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -793,7 +756,7 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
       ghost.classList.add('lock-card--ghost')
       ghost.setAttribute('aria-hidden', 'true')
       ghost.inert = true
-      Object.assign(ghost.style, { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
+      Object.assign(ghost.style, { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px`, opacity: getComputedStyle(old).opacity })
     }
     shownStep.current = { step: String(forgot), ghost }
   }
@@ -803,7 +766,7 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     const main = mainRef.current
     if (!ghost || !main) return
     main.append(ghost)
-    const animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 190, easing: 'ease-out', fill: 'forwards' })
+    const animation = ghost.animate([{ opacity: ghost.style.opacity }, { opacity: 0 }], { duration: 190, easing: 'ease-out', fill: 'forwards' })
     animation.onfinish = () => ghost.remove()
     // Password <-> forgot menu: the blue button stays where it is. Going from dim (no password typed) to bright or back, it fades
     // like a button that gets enabled, instead of the bright one showing through the old dim one on the first frame.
@@ -843,14 +806,22 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     return () => window.clearTimeout(timer)
   }, [error, tries, busy])
 
-  async function reset(message = 'Wallet deleted') {
+  /** `wrong`: account protection, after too many wrong passwords. Otherwise Delete wallet, which takes everything. */
+  async function reset(wrong = false) {
     setError('')
     setBusy(true)
     try {
-      const { removeVault } = await import('./vault')
+      const { eraseLocked, removeVault } = await import('./vault')
       const id = savedVaultId() ?? ''
-      await removeVault(id)
-      try { forgetVault() } finally { removed(message) }
+      if (wrong) {
+        await eraseLocked(id)
+        // Account protection was turned off in another tab meanwhile: nothing was erased.
+        if (walletSaved()) { setBusy(false); return false }
+      } else {
+        await removeVault(id)
+        try { forgetVault() } catch { /* The wallet is gone, leftovers open nothing. */ }
+      }
+      removed(wrong ? 'Too many wrong passwords. Wallet erased' : 'Wallet deleted')
       return true
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : 'The local wallet could not be removed.')
@@ -931,21 +902,24 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
     </form>}
   </main>
 
-  async function finish(session: Session) {
+  async function finish(session: Session, dropped = () => false) {
     try { saveFailedUnlocks(0) } catch { /* Counter reset is best effort. */ }
     // Unlock ok: load balances while still on this screen, so the wallet opens filled in.
     try { await preload(session) } catch { /* The wallet retries on its own. */ }
+    if (dropped()) return
     // Then open the padlock, then the wallet.
     setUnlocked(true)
-    const fade = window.setTimeout(() => { if (savedVaultId() === session.vault) setLeaving(true) }, 450)
+    const { vaultSaved } = await import('./vault')
+    const fade = window.setTimeout(() => { if (vaultSaved(session.vault)) setLeaving(true) }, 450)
     // Another tab may have deleted or replaced the wallet in the meantime.
     window.setTimeout(() => {
-      if (savedVaultId() === session.vault) { onSession(session); return }
+      if (vaultSaved(session.vault)) { onSession(session); return }
       // Replaced by another wallet meanwhile: back to a lock screen that works.
       window.clearTimeout(fade)
       setLeaving(false)
       setUnlocked(false)
       setBusy(false)
+      setHandoff(false)
       setPassword('')
       setError('The saved wallet changed. Try again.')
     }, 650)
@@ -969,16 +943,20 @@ function LockScreen({ mainRef, protect, preload, onSession, removed }: { mainRef
       const count = failedUnlocks() + 1
       try { saveFailedUnlocks(count) } catch { /* Still enforce within this session. */ }
       setFailures(Math.min(count, maxUnlockAttempts - 1))
-      if (count >= maxUnlockAttempts) await reset('Too many wrong passwords. Wallet erased')
+      if (count >= maxUnlockAttempts) await reset(true)
     }
   }
 
+  const top = <div className="lock-top">
+    <Brand name="Still Wallet" stacked />
+    {sidePanel && <p className={handoff ? 'lock-wait' : 'lock-wait lock-wait--done'} role="status" aria-hidden={!handoff}><LoaderCircle size={17} className="spin" />{t('Loading…')}</p>}
+  </div>
   if (handoff) return <main ref={mainRef} id="main-content" className={leaving ? 'lock-screen lock-screen--leaving' : 'lock-screen'} tabIndex={-1}>
-    <div className="lock-top"><Brand name="Still Wallet" stacked /></div>
+    {top}
   </main>
 
   return <main ref={mainRef} id="main-content" className={leaving ? 'lock-screen lock-screen--leaving' : 'lock-screen'} tabIndex={-1}>
-    <div className="lock-top"><Brand name="Still Wallet" stacked /></div>
+    {top}
     <form autoComplete="off" className={cameBack.current ? swapIn ? 'lock-card form lock-card--quiet lock-card--in' : 'lock-card form lock-card--quiet' : 'lock-card form'} onSubmit={submit}>
       <h1>{t('Enter your password')}</h1>
       <label className={error ? 'field field--wrong' : 'field'}><PasswordInput aria-label={t('Wallet key')} aria-invalid={!!error} value={password} onChange={(event) => setPassword(event.target.value)} placeholder={t('Password')} required maxLength={256} autoFocus /></label>
@@ -1014,6 +992,19 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
   const entry = wallets.find((item) => item.id === editing)
   // Drop typed words from memory when the sheet goes.
   useEffect(() => () => setPhrase(''), [])
+  // A wallet added while the list is open: the list opens its height for it, in step with the choices folding back. It used to push the sheet up by a whole row at once.
+  const list = useRef<HTMLUListElement>(null)
+  const listed = useRef({ count: wallets.length, height: 0 })
+  // The list is still as it was during this render, remember how tall.
+  if (listed.current.count !== wallets.length) listed.current = { count: wallets.length, height: list.current ? exactHeight(list.current) : 0 }
+  useLayoutEffect(() => {
+    const element = list.current
+    const from = listed.current.height
+    listed.current.height = 0
+    if (!element || !from) return
+    const to = exactHeight(element)
+    if (to > from) element.animate([{ height: `${from}px`, overflow: 'clip' }, { height: `${to}px`, overflow: 'clip' }], rowMotion)
+  }, [wallets.length])
   // Get the other wallets ready while the list is open, so a tap switches at once.
   useEffect(() => { void warm() }, [])
 
@@ -1050,9 +1041,8 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
       setBusy(true)
       if (ownPhrase) {
         try {
-          const { unlockVault } = await import('./vault')
-          const verified = await unlockVault(password)
-          if (verified.vault !== savedVaultId()) throw new Error('The saved wallet changed. Try again.')
+          const { checkPassword } = await import('./vault')
+          await checkPassword(active.split(':')[0], password)
         } catch (problem) {
           setBusy(false)
           setPassword('')
@@ -1097,7 +1087,7 @@ function WalletSwitcher({ wallets, active, warm, close, select, add, addPhrase, 
   }
 
   return <Dialog title={t('Wallets')} step="list" morph={walletSteps} back={back} close={close} lead={<button type="button" className="icon-button" aria-label={t('Manage wallets')} onClick={() => { setBack(false); setManaging(true) }}><SlidersHorizontal size={18} /></button>}>
-    <ul className="wallet-list">
+    <ul className="wallet-list" ref={list}>
       {wallets.map((item) => <li key={item.id} className={item.id === active ? 'active' : ''} data-morph={item.id}>
         <button type="button" className="wallet-pick" onClick={() => select(item.account)} aria-current={item.id === active ? 'true' : undefined}>
           <span className="wallet-emoji" aria-hidden="true" data-morph={`${item.id}-emoji`}>{item.emoji}</span><strong data-morph={`${item.id}-name`}>{item.name}</strong>{item.id === active && <Check size={17} />}

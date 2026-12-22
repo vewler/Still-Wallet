@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from 'react'
-import { Activity, ArrowLeft, ArrowRight, ArrowUp, ChartLine, Check, ChevronDown, Copy, Eye, House, LockKeyhole, QrCode, RefreshCw, Settings, ShieldCheck, Shuffle, SlidersHorizontal, X } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from 'react'
+import { Activity, ArrowLeft, ArrowRight, ArrowUp, BatteryFull, ChartLine, Check, ChevronDown, Copy, EllipsisVertical, Eye, House, LockKeyhole, Mic, PanelRight, Pencil, Plus, Puzzle, QrCode, RefreshCw, RotateCw, ScanSearch, Search, Settings, ShieldCheck, Shuffle, SlidersHorizontal, Wifi, X } from 'lucide-react'
 import { Brand, Coin, TokenIcon } from './Icons'
 import { CrossFade, MorphLine } from './Charts'
 import { api } from '../api'
@@ -11,6 +11,7 @@ import { readPreferences } from '../storage'
 import { copyText } from '../clipboard'
 import './landing.css'
 import { t } from '../i18n'
+import type { DeviceName } from './device3d'
 
 // Works with: fixed order (not by market cap) so the strip never reshuffles. First 8 always show, the rest appear as the window grows.
 const worksWithOrder: [priceId: string, name: string][] = [
@@ -208,21 +209,28 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
     return () => observer.disconnect()
   }, [])
 
-  // Footer: in the page while scrolling, fixed once at the very end (same spot) so the end-of-page bounce moves the page, not the footer. The page keeps a gap the footer's height so the layout is the same as before.
+  // Footer: scrolls in with the page, but the end-of-page bounce doesn't move it. The page keeps a gap the footer's height for it.
+  // Chrome ties it to the scroll position in CSS (is-linked), so it never waits on this script. Pinning from a scroll event lands a few frames into the bounce, the footer moved and then snapped back.
+  // Safari and browsers without scroll timelines still pin it at the very end (same spot).
   useEffect(() => {
     const page = root.current
     const footer = page?.querySelector<HTMLElement>('.landing-footer')
     if (!page || !footer) return
     const doc = document.documentElement
-    const pin = () => footer.classList.toggle('is-pinned', scrollY >= doc.scrollHeight - doc.clientHeight - 1)
+    const linked = CSS.supports('animation-timeline: scroll()') && !('GestureEvent' in window)
+    footer.classList.toggle('is-linked', linked)
+    const pin = () => { if (!linked) footer.classList.toggle('is-pinned', scrollY >= doc.scrollHeight - doc.clientHeight - 1) }
     const size = () => { page.style.setProperty('--landing-foot', `${footer.offsetHeight}px`); pin() }
+    // A fixed footer below the screen can't be scrolled to by the browser when Tab lands on one of its links.
+    const focus = (event: FocusEvent) => { if (linked && (event.target as Element).matches(':focus-visible')) scrollTo(0, doc.scrollHeight) }
     size()
     const sizes = new ResizeObserver(size)
     sizes.observe(footer)
     sizes.observe(page)
+    footer.addEventListener('focusin', focus)
     addEventListener('scroll', pin, { passive: true })
     addEventListener('resize', pin)
-    return () => { sizes.disconnect(); removeEventListener('scroll', pin); removeEventListener('resize', pin) }
+    return () => { sizes.disconnect(); footer.removeEventListener('focusin', focus); removeEventListener('scroll', pin); removeEventListener('resize', pin) }
   }, [])
 
   // Extension popup without a wallet: just the top part, not the whole homepage in a 600px window.
@@ -298,7 +306,7 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
           <p>{t('Still is MIT licensed and the full source is public on GitHub. Check how it works, build it yourself or help make it better.')}</p>
           <p>{t('Offline ways to use Still are on the way, so you can keep your keys even further from the internet.')}</p>
           <a className="landing-community" href={github} target="_blank" rel="noreferrer">
-            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+            <GithubMark />
             vewler/Still-Wallet <ArrowRight size={18} />
           </a>
         </div>
@@ -314,24 +322,32 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
         </ol>
       </section>
 
-      <section className="landing-about landing-container" aria-labelledby="extension-title">
+      <section className="landing-container landing-extension" aria-labelledby="extension-title">
+        <LaptopMockup />
         <h2 id="extension-title">{t('Still as an extension')}</h2>
         <div>
           <p>{t('Still also runs as an extension for Chrome, Brave, Edge and other Chromium browsers. All of its code ships inside the extension, so none of it loads from a website when you open it.')}</p>
           <p>{t('Same wallet, same look. The download and install steps are on GitHub.')}</p>
           <a className="landing-community" href={extensionRepo} target="_blank" rel="noreferrer">
-            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+            <GithubMark />
             vewler/Still-Wallet-Extension <ArrowRight size={18} />
           </a>
         </div>
       </section>
 
-      <section id="about" className="landing-about landing-container" aria-labelledby="about-title" tabIndex={-1}>
-        <h2 id="about-title">{t('About Still')}</h2>
-        <div>
-          <p>{t('ow2 created Still as an open-source wallet for people who want to hold their own keys and choose how they connect to a network.')}</p>
-          <p>{t('Still is privacy first. No sign up, no tracking, and your keys never leave your device. There is no buy with card either, because that needs KYC.')}</p>
-          <a className="landing-community" href={discord} target="_blank" rel="noreferrer">{t('Join the Discord')} <ArrowRight size={18} /></a>
+      <section id="about" className="landing-about" aria-labelledby="about-title" tabIndex={-1}>
+        <div className="landing-container about-inner">
+          <div>
+            <h2 id="about-title">{t('About Still')}</h2>
+            <p>{t('ow2 created Still as an open-source wallet for people who want to hold their own keys and choose how they connect to a network.')}</p>
+            <p>{t('Still is privacy first. No sign up, no tracking, and your keys never leave your device. There is no buy with card either, because that needs KYC.')}</p>
+          </div>
+          <div className="about-discord">
+            <DiscordMark />
+            <h3>{t('Talk to us on Discord')}</h3>
+            <p>{t('Updates get posted there. Bugs and ideas go in the bug report channel.')}</p>
+            <a href={discord} target="_blank" rel="noreferrer">{t('Join the Discord')}</a>
+          </div>
         </div>
       </section>
 
@@ -344,63 +360,135 @@ export function Landing({ mode, mainRef, openWallet }: LandingProps) {
   </div>
 }
 
-/** Static wallet preview, numbers are made up. */
-function PhoneMockup() {
-  const wrap = useRef<HTMLDivElement>(null)
-  // 3D tilt that follows the mouse. Not on touch.
-  useEffect(() => {
-    const element = wrap.current
-    if (!element || !matchMedia('(hover: hover) and (pointer: fine)').matches) return
-    let frame = 0
-    const move = (event: PointerEvent) => {
-      if (event.pointerType !== 'mouse') return
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        const x = event.clientX / innerWidth - .5
-        const y = event.clientY / innerHeight - .5
-        element.style.setProperty('--tilt-x', `${(-y * 9.375).toFixed(2)}deg`)
-        element.style.setProperty('--tilt-y', `${(x * 12.5).toFixed(2)}deg`)
-      })
-    }
-    addEventListener('pointermove', move, { passive: true })
-    return () => { cancelAnimationFrame(frame); removeEventListener('pointermove', move) }
-  }, [])
-  // The screen is drawn at the app's real 390px width, scaled down to the phone's screen.
+/** What iOS draws over the app: clock, island, signal, wifi, battery and the home bar. */
+function PhoneStatus() {
+  return <div className="phone-ios">
+    <b>9:41</b>
+    <i className="phone-island" />
+    <span>
+      <svg viewBox="0 0 19 12" width="19" height="12"><rect y="8" width="3.2" height="4" rx="1" /><rect x="5.2" y="5.5" width="3.2" height="6.5" rx="1" /><rect x="10.4" y="2.8" width="3.2" height="9.2" rx="1" /><rect x="15.6" width="3.2" height="12" rx="1" /></svg>
+      <svg viewBox="0 0 17 12" width="17" height="12"><path d="M8.5 2.4c2.4 0 4.5.9 6.1 2.5.1.1.3.1.4 0l1.2-1.2c.1-.1.1-.3 0-.5a11 11 0 0 0-15.4 0c-.1.2-.1.4 0 .5L2 4.9c.1.1.3.1.4 0a8.7 8.7 0 0 1 6.1-2.5zM8.5 6.4c1.3 0 2.5.5 3.4 1.3.1.1.3.1.5 0l1.2-1.2c.1-.1.1-.3 0-.5a7.4 7.4 0 0 0-10.2 0c-.1.2-.1.4 0 .5l1.2 1.2c.2.1.4.1.5 0 .9-.8 2.1-1.3 3.4-1.3zM10.9 9c.1-.1.1-.3 0-.4a3.7 3.7 0 0 0-4.8 0c-.1.1-.1.3 0 .4l2.2 2.2c.1.1.3.1.4 0z" /></svg>
+      <svg viewBox="0 0 27 13" width="27" height="13"><rect x=".5" y=".5" width="23" height="12" rx="3.8" fill="none" stroke="currentColor" opacity=".4" /><path d="M25 4.3v4.4c.9-.4 1.5-1.2 1.5-2.2s-.6-1.800-1.5-2.2z" opacity=".45" /><rect x="2" y="2" width="20" height="9" rx="2.5" /></svg>
+    </span>
+    <i className="phone-homebar" />
+  </div>
+}
+
+function GithubMark() {
+  return <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+}
+
+function DiscordMark() {
+  return <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true" fill="currentColor"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z" /></svg>
+}
+
+/** The laptop shows Chrome's own new tab page, so it has the logos Chrome has there. */
+function GoogleLogo() {
+  return <svg className="google-logo" viewBox="0 0 272 92" fill="currentColor"><path d="M115.75 47.18c0 12.77-9.99 22.18-22.25 22.18s-22.25-9.41-22.25-22.18C71.25 34.32 81.24 25 93.5 25s22.25 9.32 22.25 22.18zm-9.74 0c0-7.98-5.79-13.44-12.51-13.44S80.99 39.2 80.99 47.18c0 7.9 5.79 13.44 12.51 13.44s12.51-5.55 12.51-13.44z" /><path d="M163.75 47.18c0 12.77-9.99 22.18-22.25 22.18s-22.25-9.41-22.25-22.18c0-12.85 9.99-22.18 22.25-22.18s22.25 9.32 22.25 22.18zm-9.74 0c0-7.98-5.79-13.44-12.51-13.44s-12.51 5.46-12.51 13.44c0 7.9 5.79 13.44 12.51 13.44s12.51-5.55 12.51-13.44z" /><path d="M209.75 26.34v39.82c0 16.38-9.66 23.07-21.08 23.07-10.75 0-17.22-7.19-19.66-13.07l8.48-3.53c1.51 3.61 5.21 7.87 11.17 7.87 7.31 0 11.84-4.51 11.84-13v-3.19h-.34c-2.18 2.69-6.38 5.04-11.68 5.04-11.09 0-21.25-9.66-21.25-22.09 0-12.52 10.16-22.26 21.25-22.26 5.29 0 9.49 2.35 11.68 4.96h.34v-3.61h9.25zm-8.56 20.92c0-7.81-5.21-13.52-11.84-13.52-6.72 0-12.35 5.71-12.35 13.52 0 7.73 5.63 13.36 12.35 13.36 6.63 0 11.84-5.63 11.84-13.36z" /><path d="M225 3v65h-9.5V3h9.5z" /><path d="M262.02 54.48l7.56 5.04c-2.44 3.61-8.32 9.83-18.48 9.83-12.6 0-22.01-9.74-22.01-22.18 0-13.19 9.49-22.18 20.92-22.18 11.51 0 17.14 9.16 18.98 14.11l1.01 2.52-29.65 12.28c2.27 4.45 5.8 6.72 10.75 6.72 4.96 0 8.4-2.44 10.92-6.14zm-23.27-7.98l19.82-8.23c-1.09-2.77-4.37-4.7-8.23-4.7-4.95 0-11.84 4.37-11.59 12.93z" /><path d="M35.29 41.41V32H67c.31 1.64.47 3.58.47 5.68 0 7.06-1.93 15.79-8.15 22.01-6.05 6.3-13.78 9.66-24.02 9.66C16.32 69.35.36 53.89.36 34.91.36 15.93 16.32.47 35.3.47c10.5 0 17.98 4.12 23.6 9.49l-6.64 6.64c-4.03-3.78-9.49-6.72-16.97-6.72-13.86 0-24.7 11.17-24.7 25.03 0 13.86 10.84 25.03 24.7 25.03 8.99 0 14.11-3.61 17.39-6.89 2.66-2.66 4.41-6.46 5.1-11.65l-22.49.01z" /></svg>
+}
+
+/** The logo drawn in an 18 px box of its own. From brand.svg, with its far bigger numbers, Chrome on a Mac drops the x at this size. */
+function StillMark() {
+  return <svg viewBox="0 0 18 18" fill="#fff"><path d="M1.99 5.64h3.02L11.56.8v16.4l-6.55-4.67H1.99a1.54 1.54 0 0 1-1.53-1.54V7.18a1.54 1.54 0 0 1 1.53-1.54Z" /><path d="m13.39 6.95 3.87 3.87m0-3.87-3.87 3.87" fill="none" stroke="#fff" strokeWidth=".97" strokeLinecap="round" /></svg>
+}
+
+function ChromeMark() {
+  return <svg className="chrome-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="4" /><path d="M21.17 8H12M3.95 6.06L8.54 14M10.88 21.94L15.46 14" /></svg>
+}
+
+/**
+ * The phone or the laptop: a picture of the body with the real screen (HTML) on top. With a mouse the picture is swapped
+ * for the 3D model as soon as that is loaded, see device3d.ts. Both come from scripts/devices.py.
+ */
+function Device({ name, width, height, children }: { name: DeviceName; width: number; height: number; children: ReactNode }) {
+  const host = useRef<HTMLDivElement>(null)
   const screen = useRef<HTMLDivElement>(null)
+  const [loaded, setLoaded] = useState(false)
   useLayoutEffect(() => {
-    const element = screen.current
+    const element = host.current
     if (!element) return
-    const fit = () => element.style.setProperty('--s', String(element.clientWidth / 390))
+    const fit = () => element.style.setProperty('--k', String(element.clientWidth / 1000))
     fit()
     const observer = new ResizeObserver(fit)
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
-  return <div className="phone-wrap" aria-hidden="true" ref={wrap}>
-    <div className="phone-tilt"><div className="phone">
-      <div className="phone-notch" />
-      <div className="phone-screen" ref={screen}><div className="phone-app">
-        <div className="phone-top">
-          <span className="phone-account"><span className="phone-avatar">👁️</span><b>{t('Wallet {number}', { number: 1 })}<ChevronDown /></b></span>
-          <span className="phone-icons"><Eye /><LockKeyhole /></span>
-        </div>
-        <div className="phone-balance">$24,680<span>.42</span></div>
-        <div className="phone-change"><span>+$1,135.70</span><i>+4.82%</i><span>{t('today')}</span></div>
-        <div className="phone-actions">
-          <span><QrCode />{t('Receive')}</span><span><ArrowUp />{t('Send')}</span><span><Shuffle />{t('Swap')}</span>
-        </div>
-        <div className="phone-list-head"><span>{t('Tokens')}</span><RefreshCw /><SlidersHorizontal /></div>
-        <div className="phone-tokens">
-          {([['bitcoin', 'Bitcoin', '0.1154 BTC', '$10,734.20', '+5.38%'], ['ethereum', 'Ethereum', '2.84 ETH', '$8,912.64', '+5.60%'], ['solana', 'Solana', '24 SOL', '$2,976.00', '+3.87%'], ['litecoin', 'Litecoin', '9.6 LTC', '$885.48', '−0.84%'], ['bnb', 'BNB Chain', '1.3 BNB', '$1,172.10', '+1.12%']] as const).map(([chain, name, amount, usd, change]) => <div key={chain}>
-            <Coin chain={chain} /><span><b>{name}</b><small>Mainnet · {amount}</small></span><span><strong>{usd}</strong><small className={change.startsWith('−') ? 'down' : undefined}>{change}</small></span>
-          </div>)}
-        </div>
-        <div className="phone-tabbar"><i /><House /><Activity /><ChartLine /><Settings /></div>
-      </div></div>
-    </div></div>
+  useEffect(() => {
+    const [body, display] = [host.current, screen.current]
+    if (!body || !display || !matchMedia('(hover: hover) and (pointer: fine)').matches) return
+    const stop = new AbortController()
+    // After the page itself is done, and only once it gets close
+    const near = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return
+      near.disconnect()
+      const load = () => { if (!stop.signal.aborted) import('./device3d').then(({ showDevice }) => showDevice(name, body, display, stop.signal)).catch(() => { /* the picture stays */ }) }
+      if (document.readyState === 'complete') load()
+      else addEventListener('load', load, { once: true, signal: stop.signal })
+    }, { rootMargin: '800px' })
+    near.observe(body)
+    return () => { near.disconnect(); stop.abort() }
+  }, [name])
+  return <div className={`device device--${name}${loaded ? ' is-loaded' : ''}`} ref={host}>
+    <img src={`/brand/${name}.webp`} alt="" width={width} height={height} loading={name === 'phone' ? 'eager' : 'lazy'} decoding="async" onLoad={() => setLoaded(true)} />
+    <div className="device-screen" ref={screen}><div>{children}</div></div>
+  </div>
+}
+
+/** Static wallet preview, numbers are made up. */
+function PhoneMockup() {
+  return <div className="phone-wrap" aria-hidden="true">
+    <div className="phone"><Device name="phone" width={760} height={1543}><HomeScreen /><PhoneStatus /></Device></div>
     <div className="float-card float-card--one hover-card"><ShieldCheck size={18} /><span><b>{t('Vault locked')}</b><small>{t('Encrypted on device')}</small></span></div>
     <div className="float-card float-card--two hover-card"><span className="float-dot" /><span><b>{t('Sent {amount}', { amount: '0.25 ETH' })}</b><small>{t('Confirmed')}</small></span></div>
   </div>
+}
+
+/** The wallet Home with made up numbers, shared by the phone and the extension popup on the laptop. */
+function HomeScreen({ popup = false }: { popup?: boolean }) {
+  return <div className={popup ? 'phone-app phone-app--popup' : 'phone-app'}>
+    <div className="phone-top">
+      <span className="phone-account"><span className="phone-avatar">👁️</span><b>{t('Wallet {number}', { number: 1 })}<ChevronDown /></b></span>
+      <span className="phone-icons">{popup && <PanelRight />}<Eye /><LockKeyhole /></span>
+    </div>
+    <div className="phone-balance">$24,680<span>.42</span></div>
+    <div className="phone-change"><span>+$1,135.70</span><i>+4.82%</i><span>{t('today')}</span></div>
+    <div className="phone-actions">
+      <span><QrCode />{t('Receive')}</span><span><ArrowUp />{t('Send')}</span><span><Shuffle />{t('Swap')}</span>
+    </div>
+    <div className="phone-list-head"><span>{t('Tokens')}</span><RefreshCw /><SlidersHorizontal /></div>
+    <div className="phone-tokens">
+      {([['bitcoin', 'Bitcoin', '0.1154 BTC', '$10,734.20', '+5.38%'], ['ethereum', 'Ethereum', '2.84 ETH', '$8,912.64', '+5.60%'], ['solana', 'Solana', '24 SOL', '$2,976.00', '+3.87%'], ['litecoin', 'Litecoin', '9.6 LTC', '$885.48', '−0.84%'], ['bnb', 'BNB Chain', '1.3 BNB', '$1,172.10', '+1.12%']] as const).map(([chain, name, amount, usd, change]) => <div key={chain}>
+        <Coin chain={chain} /><span><b>{name}</b><small>Mainnet · {amount}</small></span><span><strong>{usd}</strong><small className={change.startsWith('−') ? 'down' : undefined}>{change}</small></span>
+      </div>)}
+    </div>
+    <div className="phone-tabbar"><i /><House /><Activity /><ChartLine /><Settings /></div>
+  </div>
+}
+
+/** A MacBook Air with Chrome open and the Still extension popup showing. The screen is 1280×832 HTML, so it follows the language. */
+function LaptopMockup() {
+  return <div className="laptop" aria-hidden="true"><Device name="laptop" width={1720} height={1479}>
+      <div className="mac-menubar">
+        <span><b>Chrome</b><span>{t('File')}</span><span>{t('Edit')}</span><span>{t('View')}</span><span>{t('Window')}</span><span>{t('Help')}</span></span>
+        <span><Wifi /><BatteryFull /><span>9:41</span></span>
+      </div>
+      <div className="browser">
+        <div className="browser-tabs"><span className="browser-lights"><i /><i /><i /></span><span className="browser-tab"><ChromeMark /><span>{t('New Tab')}</span><X /></span><Plus /></div>
+        <div className="browser-bar">
+          <ArrowLeft /><ArrowRight /><RotateCw />
+          <span className="browser-address"><Search />{t('Search Google or type a URL')}</span>
+          <span className="browser-tools"><Puzzle /><span className="browser-still"><StillMark /></span><span className="browser-profile" /><EllipsisVertical /></span>
+        </div>
+        <div className="browser-page">
+          <GoogleLogo />
+          <span className="browser-search"><Search /><span>{t('Search Google or type a URL')}</span><Mic /><ScanSearch /></span>
+          <span className="browser-add"><i><Plus /></i>{t('Add shortcut')}</span>
+          <span className="browser-customize"><Pencil />{t('Customize Chrome')}</span>
+        </div>
+        <div className="browser-popup"><HomeScreen popup /></div>
+      </div>
+      <div className="laptop-notch" />
+  </Device></div>
 }
 
 type MarketCoin = { id: string; name: string; symbol: string; price: number; change: number; rank: number; points: number[] }
@@ -410,6 +498,9 @@ type Picks = { top: string[]; movers: string[] }
 const stable = new Set(['usd-coin', 'tether', 'dai'])
 /** Only used if the daily lists can't load: the original coin list, sorted live. */
 const landingCoins = new Set(['bitcoin', 'ethereum', 'solana', 'binancecoin', 'ripple', 'hyperliquid', 'monero', 'usd-coin', 'tether', 'chainlink', 'dai'])
+
+/** About how wide a price is, in em: every digit is as wide as the $, dots and commas are narrower. */
+const priceWidth = (text: string) => [...text].reduce((sum, char) => sum + (/[.,]/.test(char) ? .29 : .65), 0)
 
 /** Market row: the day's Top tokens and Top movers with their 7d line, price and change. */
 function MarketSection({ action, openWallet }: { action: string; openWallet: () => void }) {
@@ -558,7 +649,7 @@ function MarketSection({ action, openWallet }: { action: string; openWallet: () 
             <header><CrossFade id={coin.id} ms={250}>{network ? <Coin chain={network.chain} /> : token ? <TokenIcon token={token} /> : null}</CrossFade><span><strong><CrossFade id={coin.name} ms={250}>{coin.name}</CrossFade></strong><small><CrossFade id={coin.symbol} ms={250}>{coin.symbol}</CrossFade></small></span></header>
             <CrossFade id={coin.id} ms={250}><MorphLine points={coin.points} up={up} least={.03} label={t('{name} price over 7 days', { name: coin.name })} /></CrossFade>
             <footer>
-              <strong><CrossFade id={priceText} ms={250}>{priceText}</CrossFade></strong>
+              <strong><CrossFade id={priceText} ms={250}><span className="market-price" style={{ '--price': priceWidth(priceText), '--change': changeText.length } as CSSProperties}>{priceText}</span></CrossFade></strong>
               <small className={up ? 'up' : 'down'}><CrossFade id={changeText} ms={250}>{changeText}</CrossFade> <span className="market-range">7D</span></small>
             </footer>
           </article>

@@ -5,7 +5,7 @@ import { checkBounce } from '../bounce'
 
 // Backdrop dim during a drag. ::backdrop doesn't inherit custom props on older iOS Safari, so the drag writes to a shared style rule.
 let dimRule: CSSStyleDeclaration | undefined
-function setDim(opacity: number | null, speed = '0s') {
+function setDim(opacity: number | null, speed = '0s', ease = 'ease-out') {
   if (!dimRule) {
     const style = document.head.appendChild(document.createElement('style'))
     const sheet = style.sheet!
@@ -14,7 +14,7 @@ function setDim(opacity: number | null, speed = '0s') {
   }
   if (opacity === null) { dimRule.removeProperty('opacity'); dimRule.removeProperty('transition'); return }
   dimRule.setProperty('opacity', String(opacity))
-  dimRule.setProperty('transition', `opacity ${speed} ease-out`)
+  dimRule.setProperty('transition', `opacity ${speed} ${ease}`)
 }
 
 // Pin the page while a sheet is open. iOS Safari ignores overflow: hidden and scrolls when the keyboard opens, so fix the body and restore the scroll after.
@@ -222,7 +222,7 @@ export function closeAnimated(close: () => void) {
 }
 
 const themeColor = () => document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-const pageTheme = themeColor()?.content ?? '#09090b'
+const pageTheme = themeColor()?.content ?? '#050505'
 
 /** Modal sheet. When the title/step changes the content slides and the sheet resizes to fit. */
 export function Dialog({ title, close, busy = false, step, back = false, lead, className, morph, titleFade = false, anchorBottom = false, exitFade = false, fade, children }: {
@@ -302,7 +302,7 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       }
     }
     if (kept.length) fadeAround(ghost)
-    else fades.push(ghost.animate([{ opacity: 1 }, { opacity: 0 }], fade))
+    else fades.push(ghost.animate([{ opacity: ghost.style.opacity }, { opacity: 0 }], fade))
     const timer = window.setTimeout(() => ghost.remove(), kept.length ? stepTime(ref.current!) + 20 : fade.duration + 20)
     return () => { window.clearTimeout(timer); fades.forEach((animation) => animation.cancel()); ghost.remove(); holds.forEach((hold) => hold.cancel()) }
   }, [paneKey, fade])
@@ -339,6 +339,8 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     const box = measure.current!.getBoundingClientRect()
     const rect = old.getBoundingClientRect()
     Object.assign(ghost.style, fromBottom ? { bottom: `${box.bottom - rect.bottom}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` } : { top: `${rect.top - box.top}px`, left: `${rect.left - box.left}px`, width: `${rect.width}px` })
+    // Left again while it was still fading in: it goes on from there, not from full strength.
+    ghost.style.opacity = getComputedStyle(old).opacity
     return ghost
   }
   useLayoutEffect(() => {
@@ -516,11 +518,17 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       // Keep the finger's speed: the faster the flick, the quicker it leaves.
       const left = height - state.dy
       const time = Math.round(Math.max(160, Math.min(240, left / Math.max(state.v, 1.2))))
-      dialog.style.transition = `transform ${time}ms cubic-bezier(.3, .7, .4, 1)`
+      // The slide starts at the finger's speed and speeds up from there. A fixed ease-out curve started up to 7x faster than the finger,
+      // so a slow pull let go jumped 100px+ in its first frame. The dim follows the same curve, ease-out made it jump too.
+      const start = Math.min(1, .25 * Math.max(0, state.v) * time / Math.max(left, 1))
+      const ease = `cubic-bezier(.25, ${start.toFixed(3)}, .55, 1)`
+      dialog.style.transition = `transform ${time}ms ${ease}`
       dialog.style.transform = 'translateY(100%)'
       dialog.classList.add('dialog--leaving')
-      setDim(0, `${time}ms`)
-      window.setTimeout(() => { setDim(null); close() }, time)
+      setDim(0, `${time}ms`, ease)
+      // The dim stays at 0 until the sheet is gone. Clearing it here let the full dim come back for a frame before the sheet unmounted (a dark flash).
+      // The next drag sets it again.
+      window.setTimeout(close, time)
     } else {
       // Settle back smoothly.
       dialog.style.transition = 'transform .42s cubic-bezier(.22, 1, .36, 1)'
@@ -550,8 +558,9 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
     const box = size.current!
     let current = element.offsetHeight
     box.style.height = `${current}px`
-    const observer = new ResizeObserver(() => {
-      const next = element.offsetHeight
+    const observer = new ResizeObserver(([entry]) => {
+      // The exact height, not whole pixels: rounded, the sheet moved in steps while a row in it opened smoothly, and the button under that row trembled.
+      const next = entry.borderBoxSize?.[0]?.blockSize ?? element.offsetHeight
       // Small deltas come from a row that is already animating, follow them directly or the sheet lags and bounces.
       // The first real size arrives once showModal() runs (measured 0 before), so the sheet opens at full height instead of growing from 0.
       // A row inside that is animating its own height (Slot, Glide: an emoji picker, an error) is followed frame by frame too,
@@ -565,7 +574,11 @@ export function Dialog({ title, close, busy = false, step, back = false, lead, c
       current = next
     })
     observer.observe(element)
-    return () => { observer.disconnect(); window.clearTimeout(settle.current) }
+    // Bounces only when there is something to scroll, like the pages (bounce.ts).
+    const scrolls = new ResizeObserver(() => { box.toggleAttribute('data-scrolls', box.scrollHeight > box.clientHeight + 1) })
+    scrolls.observe(element)
+    scrolls.observe(box)
+    return () => { observer.disconnect(); scrolls.disconnect(); window.clearTimeout(settle.current) }
   }, [])
 
   return <dialog ref={ref} className={className ? `dialog ${className}` : 'dialog'} tabIndex={-1} aria-labelledby={titleId}
@@ -593,23 +606,37 @@ export function Notice({ children, error = false, shake }: { children: ReactNode
   return <p className={error ? 'notice notice--error' : 'notice'} role={error ? 'alert' : undefined}>{error ? <span key={shake}>{children}</span> : children}</p>
 }
 
+// Rows that open and close start soft and end soft. The curve before this did half the way in the first two or three frames, so a tall row made the sheet jump up.
+export const rowMotion = { duration: 300, easing: 'cubic-bezier(.25, .1, .25, 1)' }
+/** Laid out height with its fractions, not changed by a transform on the sheet. */
+export const exactHeight = (element: HTMLElement) => parseFloat(getComputedStyle(element).height) || element.offsetHeight
+
 /** Row that animates its height in and out. */
 export function Slot({ open, children, className = '' }: { open: boolean; children: ReactNode; className?: string }) {
   const last = useRef(children)
   if (open) last.current = children
   const ref = useRef<HTMLDivElement>(null)
   const mounted = useRef(false)
+  // Where the row was when it got turned around halfway.
+  const halfway = useRef<Keyframe>(undefined)
   // Same animation both ways, reversed.
   useLayoutEffect(() => {
     if (!mounted.current) { mounted.current = true; return }
     const element = ref.current!
     // The row's own height with its content, not the inner box: a negative margin inside (the lock screen error) made it grow 4px too far, then snap back.
     element.style.height = 'auto'
-    const full = { height: `${element.offsetHeight}px`, marginTop: '0px', opacity: 1 }
+    const full = { height: `${exactHeight(element)}px`, marginTop: '0px', opacity: 1 }
     element.style.height = ''
     const empty = { height: '0px', marginTop: 'var(--slot-gap, -14px)', opacity: 0 }
-    const animation = element.animate(open ? [empty, full] : [full, empty], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
-    return () => animation.cancel()
+    const animation = element.animate([halfway.current ?? (open ? empty : full), open ? full : empty], rowMotion)
+    halfway.current = undefined
+    return () => {
+      if (animation.playState === 'running') {
+        const { height, marginTop, opacity } = getComputedStyle(element)
+        halfway.current = { height, marginTop, opacity }
+      }
+      animation.cancel()
+    }
   }, [open])
   return <div ref={ref} className={`slot ${className}${open ? ' open' : ''}`} aria-hidden={!open} inert={!open}><div>{last.current}</div></div>
 }
@@ -621,10 +648,10 @@ export function Glide({ children }: { children: ReactNode }) {
     const element = ref.current!
     const inner = element.firstElementChild as HTMLElement
     let current = inner.offsetHeight
-    const observer = new ResizeObserver(() => {
-      const next = inner.offsetHeight
+    const observer = new ResizeObserver(([entry]) => {
+      const next = entry.borderBoxSize?.[0]?.blockSize ?? inner.offsetHeight
       // In a sheet that isn't shown yet it measures 0. That first real size is not a change: animating it made the sheet open too short and cut off its last button.
-      if (current !== 0 && next !== current) element.animate([{ height: `${current}px` }, { height: `${next}px` }], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
+      if (current !== 0 && Math.abs(next - current) >= 1) element.animate([{ height: `${current}px` }, { height: `${next}px` }], rowMotion)
       current = next
     })
     observer.observe(inner)

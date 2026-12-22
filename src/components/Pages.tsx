@@ -6,12 +6,11 @@ import { RefreshIcon } from './Spinner'
 import { Coin } from './Icons'
 import { Picker } from './Picker'
 import { Dialog, ErrorSlot, Glide, Notice, Slot } from './Dialog'
-import { shortAddress } from './Contacts'
-import { useAddressesHidden } from './Address'
+import { ActivityLine } from './ActivityLine'
 import { isDebugItem } from '../debug'
-import { tokenById } from '../tokens'
+import { canReplace, placeTaken, shownHash } from '../pending'
 import { arrangeAssets, popularAssets, type AssetLayout } from '../assets'
-import { dateLocale, deviceLanguage, languageChoice, languages, setLanguage, t, type Language } from '../i18n'
+import { deviceLanguage, languageChoice, languages, setLanguage, t, type Language } from '../i18n'
 import { subscribeTor, torStatus } from '../tor'
 import { useListFade } from '../listFade'
 
@@ -19,37 +18,18 @@ export function Heading({ title, action }: { title: string; action?: ReactNode }
   return <div className="page-title"><h1>{t(title)}</h1>{action}</div>
 }
 
-export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, pulled = false, refresh }: {
-  mode: 'none' | 'locked' | 'wallet'; items: ActivityItem[]; hidden: boolean; canRefresh: boolean; refreshing: boolean; pulled?: boolean; refresh: () => void
+export function ActivityPage({ mode, items, hidden, canRefresh, refreshing, pulled = false, refresh, open }: {
+  mode: 'none' | 'locked' | 'wallet'; items: ActivityItem[]; hidden: boolean; canRefresh: boolean; refreshing: boolean; pulled?: boolean; refresh: () => void; open: (item: ActivityItem) => void
 }) {
-  const hideAddresses = useAddressesHidden()
-  const labels = { confirmed: 'Confirmed', submitted: 'Pending', failed: 'Failed', unknown: 'Unverified', expired: 'Expired' }
-  const when = (created: number) => new Date(created).toLocaleString(dateLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   return <div className="page">
     <Heading title="Activity" action={mode === 'wallet' && <button className={pulled ? 'round-button refresh-button--pulled' : 'round-button'} aria-label={t('Check transaction status')} disabled={!canRefresh || refreshing || pulled} onClick={refresh}><RefreshIcon size={18} spinning={refreshing && !pulled} /></button>} />
     {mode === 'wallet' && items.length > 0 && <div className="token-list activity-list">{items.map((item) => {
-      const network = networks[item.network]
-      const token = tokenById(item.asset ?? '')
-      const symbol = token?.symbol ?? network.symbol
-      const amount = `${hidden ? '••••' : item.value} ${symbol}`
-      const empty = /^0(\.0*)?$/.test(item.value)
-      // Says what happened in plain words: "Sent 0.01 BTC to bc1q…".
-      const title = item.kind === 'receive' ? item.from && !hideAddresses ? t('Received {amount} from {address}', { amount, address: shortAddress(item.from).replace('…', '…\u2060') }) : t('Received {amount}', { amount })
-        : item.kind === 'dapp' ? item.app || t('App transaction')
-        : item.kind === 'approval' ? t('Token permission')
-        : item.kind === 'swap' ? t('Swapped {amount} for {symbol}', { amount, symbol: item.receive?.symbol ?? t('token') })
-        // The joiner after the dots keeps a narrow screen from wrapping the line in the middle of the address.
-        : hideAddresses ? t('Sent {amount}', { amount }) : t('Sent {amount} to {address}', { amount, address: shortAddress(item.to).replace('…', '…\u2060') })
-      // A swap between networks isn't done when its deposit confirms: it shows Swapping until the coins arrive, or Refunded if they came back.
-      const swapState = item.kind === 'swap' && item.status === 'confirmed' ? item.swap?.state : undefined
-      const status = swapState === 'pending' ? 'submitted' : swapState === 'refunded' || swapState === 'failed' ? 'failed' : item.status
-      const statusLabel = swapState === 'pending' ? 'Swapping' : swapState === 'refunded' ? 'Refunded' : labels[status]
-      const row = <>
-        <Coin chain={network.chain} />
-        <span className="token-name"><strong>{title}</strong><small>{item.kind === 'dapp' ? !empty && `${amount} · ` : (token || item.kind === 'approval') && `${network.name} · `}{when(item.created)} · <span key={statusLabel} className={`tx-status tx-status--${status}`}>{t(statusLabel)}</span>{item.swap?.trade && <> · {t('{service} ID {id}', { id: item.swap.trade, service: 'Exolix' })}</>}</small></span>
-      </>
+      const key = item.network + item.hash
+      const row = <ActivityLine item={item} hidden={hidden} />
+      // Not in a block yet and can still be replaced: opens the sheet to speed it up or cancel it. The explorer link is in there.
+      if (canReplace(item) && !placeTaken(item, items)) return <button type="button" className="token" key={key} onClick={() => open(item)}>{row}<ChevronRight size={18} className="row-chevron" aria-hidden="true" /></button>
       // Debug mode transfers never happened: same row, it just doesn't open the explorer.
-      return <a href={explorerUrl(network, 'tx', item.hash)} target="_blank" rel="noreferrer" className="token" key={item.network + item.hash} onClick={(event) => { if (isDebugItem(item)) event.preventDefault() }}>{row}</a>
+      return <a href={explorerUrl(networks[item.network], 'tx', shownHash(item))} target="_blank" rel="noreferrer" className="token" key={key} onClick={(event) => { if (isDebugItem(item)) event.preventDefault() }}>{row}</a>
     })}</div>}
     {(mode !== 'wallet' || items.length === 0) && <div className="empty-state">
       <p>{mode === 'locked' ? t('Your activity shows up after you unlock Still.') : mode === 'none' ? t('Set up a wallet to send and receive.') : t('Nothing sent yet. Received coins show up on Home, not here.')}</p>
@@ -197,7 +177,7 @@ function Link({ title, value, detail, danger, external, href, open }: { title: s
   return href ? <a className="row" href={href}>{body}</a> : <button className="row" onClick={open}>{body}</button>
 }
 
-export function SettingsPage({ languageFailed, contacts, openContacts, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, changePassword, apps, appCount = 0, toggleTor, debug, openDebug }: {
+export function SettingsPage({ languageFailed, contacts, openContacts, watched, openWatched, permissions, importToken, phrase, slippage, preferences, update, mode, lock, remove, setup, protect, credits, leave, changePassword, apps, appCount = 0, toggleTor, debug, openDebug }: {
   /** Debug mode: fake balances and transfers. */
   debug: boolean; openDebug: () => void
   /** The picked language's file didn't load. */
@@ -210,6 +190,10 @@ export function SettingsPage({ languageFailed, contacts, openContacts, importTok
   apps?: () => void; appCount?: number; preferences: Preferences; update: (value: Partial<Preferences>) => boolean; mode: 'none' | 'locked' | 'wallet'; lock: () => void;
   remove: () => void; setup: () => void; protect: () => void; credits: () => void
   contacts: number; openContacts: () => void
+  /** Watched wallets: how many, and their sheet. */
+  watched: number; openWatched: () => void
+  /** Spending permissions: how many the last look found. */
+  permissions: number
   /** Show the recovery phrase, after the password. */
   phrase: () => void
   changePassword: () => void
@@ -253,9 +237,11 @@ export function SettingsPage({ languageFailed, contacts, openContacts, importTok
     <p className="group-label">{t('Tools')}</p>
     <div className="group">
       {mode === 'wallet' && <Link title={t('Address book')} value={contacts === 1 ? t('1 contact') : contacts ? t('{count} contacts', { count: contacts }) : undefined} open={openContacts} />}
+      {mode === 'wallet' && <Link title={t('Watched wallets')} value={watched ? String(watched) : undefined} open={openWatched} />}
       {mode === 'wallet' && <Link title={t('Import token')} open={importToken} />}
       <Link title={t('Custom slippage')} value={preferences.slippage ? slippagePercent(preferences.slippage) : t('Not set')} open={slippage} />
       {mode === 'wallet' && apps && <Link title={t('Connected apps')} value={appCount ? t('{count} connected', { count: appCount }) : 'WalletConnect'} open={apps} />}
+      {mode === 'wallet' && <Link title={t('Spending permissions')} value={permissions ? t('{count} active', { count: permissions }) : undefined} href="#permissions" />}
       <Link title={t('Networks')} href="#networks" />
       {mode === 'wallet' && <Link title={t('Debug mode')} value={debug ? t('On') : undefined} open={openDebug} />}
     </div>

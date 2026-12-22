@@ -38,6 +38,9 @@ export async function publicKeys(phrase: string, account: number) {
   try {
     const root = HDKey.fromMasterSeed(seed)
     const result = {} as Record<keyof typeof keyPaths, Uint8Array>
+    const bitcoin = root.derive(bitcoinAccountPath(account))
+    const bitcoinAccount = bitcoin.publicExtendedKey
+    bitcoin.wipePrivateData()
     for (const [name, path] of Object.entries(keyPaths)) {
       const node = root.derive(path(account))
       if (!node.publicKey) throw new Error('Key derivation failed.')
@@ -45,7 +48,7 @@ export async function publicKeys(phrase: string, account: number) {
       node.wipePrivateData()
     }
     root.wipePrivateData()
-    return result
+    return { ...result, bitcoinAccount }
   } finally {
     seed.fill(0)
   }
@@ -54,6 +57,13 @@ export async function publicKeys(phrase: string, account: number) {
 /** Native SegWit (BIP-84) Bitcoin address: m/84'/0'/account'/0/0, the default in most Bitcoin wallets. */
 export async function bitcoinKey(phrase: string, account = 0) {
   return derive(phrase, keyPaths.bitcoin(account))
+}
+
+const bitcoinAccountPath = (account: number) => `m/84'/0'/${account}'`
+
+/** The key above every Bitcoin address of a wallet: 0/i to receive on, 1/i for change (src/bitcoin.ts). */
+export async function bitcoinAccountKey(phrase: string, account = 0) {
+  return derive(phrase, bitcoinAccountPath(account))
 }
 
 export function bitcoinAddress(publicKey: Uint8Array) {

@@ -11,7 +11,9 @@ import { Picker } from './Picker'
 import { debugAmount } from '../debug'
 
 /** Settings > Debug mode: fake balances to look at and fake transfers to walk through. */
-export function DebugSheet({ on, access, unlock, environment, layout, prices, currency, toggle, setBalance, receive, close }: {
+export function DebugSheet({ stuck, setStuck, on, access, unlock, environment, layout, prices, currency, toggle, setBalance, receive, close }: {
+  /** Sends that could be sped up or cancelled wait until they are. */
+  stuck: boolean; setStuck: (stuck: boolean) => void
   on: boolean; environment: Environment; layout: AssetLayout; close: () => void
   /** Prices in the user's currency: amounts here are typed in USD and turned into coins with them. */
   prices: Prices; currency: string
@@ -95,6 +97,11 @@ export function DebugSheet({ on, access, unlock, environment, layout, prices, cu
         </div>
       </div>
       <Slot open={on}><div className="form">
+        <div className="group">
+          <div className="row"><span className="row-text"><strong>{t('Keep sends pending')}</strong><small>{t('Fake sends on Ethereum and other EVM networks stay pending until you speed them up or cancel them.')}</small></span>
+            <button className="toggle" type="button" role="switch" aria-label={t('Keep sends pending')} aria-checked={stuck} onClick={() => setStuck(!stuck)}><span /></button>
+          </div>
+        </div>
         <p className="group-label">{t('Balances')}</p>
         <div className="group">
           {coins.map((asset) => <label className="row" key={asset.id}>

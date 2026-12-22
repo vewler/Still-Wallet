@@ -10,13 +10,18 @@ import { watchBounce } from './bounce'
 // Before anything can make a request: with Tor on, every request goes through it.
 installTor()
 
-// Tab icon: rounded corners like the app icon. The HTML keeps the full black squares, Google's search result circle crop needs those (no swap for bots).
+// Tab icon: just the mark, no square. White on dark, black on light so it never disappears. The HTML keeps the full black squares, Google's search result circle crop needs those (no swap for bots).
 if (!/bot|crawl|spider|google|lighthouse/i.test(navigator.userAgent)) {
-  for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="icon"]')) {
-    const size = link.getAttribute('sizes')?.split('x')[0] ?? '48'
-    link.type = 'image/png'
-    link.href = `/icons/still-tab-${size === '48' || size === '96' || size === '192' ? size : '48'}.png`
+  const light = matchMedia('(prefers-color-scheme: light)')
+  const paintTabIcon = () => {
+    for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="icon"]')) {
+      const size = link.getAttribute('sizes')?.split('x')[0] ?? '48'
+      link.type = 'image/png'
+      link.href = `/icons/still-mark-${light.matches ? 'black' : 'white'}-${size === '96' || size === '192' ? size : '48'}.png`
+    }
   }
+  paintTabIcon()
+  light.addEventListener('change', paintTabIcon)
 }
 
 // Phones = phone layout. Mouse/trackpad = desktop at 590px+, phone below that (switches live on resize).
@@ -127,6 +132,38 @@ document.addEventListener('focusin', (event) => {
   const tabbed = performance.now() - lastTab < 100
   if (!tapped && !fromField && !tabbed) field.blur()
 }, true)
+
+// Phones, lock screen: while a field is typed in, the logo area gets smaller (.lock-screen--typing) so the logo and the field both fit above the keyboard.
+// iPhone centers the focused field in what the keyboard leaves, with the big logo that pushed the logo up under the status bar.
+// The layout switches at once (iOS works out its scroll from it right away), what moved glides from where it was.
+const typingField = (node: EventTarget | null): node is HTMLElement => node instanceof HTMLElement && !!node.closest('.lock-screen') && node.matches('input:not([type="checkbox"], [type="radio"]), textarea')
+function lockTyping(screen: HTMLElement, on: boolean) {
+  if (screen.classList.contains('lock-screen--typing') === on) return
+  const parts = [screen.querySelector<HTMLElement>('.lock-top .brand'), screen.querySelector<HTMLElement>('.lock-card:not(.lock-card--ghost)')].filter((part): part is HTMLElement => !!part)
+  const before = parts.map((part) => part.getBoundingClientRect())
+  screen.classList.toggle('lock-screen--typing', on)
+  parts.forEach((part, index) => {
+    const from = before[index]
+    const to = part.getBoundingClientRect()
+    const scale = to.width ? from.width / to.width : 1
+    const dy = from.top - to.top
+    if (Math.abs(dy) < 1 && Math.abs(scale - 1) < .01) return
+    part.animate([{ transform: `translateY(${dy}px) scale(${scale})`, transformOrigin: 'center top' }, { transform: 'none', transformOrigin: 'center top' }], { duration: 300, easing: 'cubic-bezier(.2, .8, .2, 1)' })
+  })
+}
+document.addEventListener('focusin', (event) => {
+  const field = event.target
+  if (document.documentElement.dataset.layout !== 'phone' || !touchScreen.matches || !typingField(field) || document.activeElement !== field) return
+  lockTyping(field.closest<HTMLElement>('.lock-screen')!, true)
+})
+document.addEventListener('focusout', (event) => {
+  const field = event.target
+  if (!typingField(field)) return
+  const screen = field.closest<HTMLElement>('.lock-screen')!
+  // Next/previous field on the same screen keeps it small.
+  if (typingField(event.relatedTarget) && screen.contains(event.relatedTarget)) return
+  lockTyping(screen, false)
+})
 
 // Focus rings only after a real key (not Cmd/Ctrl/Alt shortcuts or a lone modifier), gone again on the next mouse or touch press.
 const modifiers = new Set(['Shift', 'Meta', 'Control', 'Alt', 'AltGraph', 'CapsLock', 'Fn'])

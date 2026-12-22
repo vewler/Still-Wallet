@@ -7,7 +7,8 @@ import { isValidClassicAddress, isValidXAddress, xAddressToClassicAddress } from
 import { sign } from 'ripple-keypairs'
 import { bitcoinCashKey, bitcoinKey, dashKey, dogecoinKey, litecoinKey, xrpKey, zcashKey } from './keys'
 import { formatAmount, parseAmount, type Network } from './networks'
-import { shortOf } from './fees'
+import { neverSent, refusedSend, shortOf } from './fees'
+import { bitcoinChange, bitcoinSigner, bitcoinSources, ownBitcoinAddress, takeBitcoinChange, type BitcoinSource } from './bitcoin'
 import type { ActivityItem } from './storage'
 import type { Quote } from './rpc'
 
@@ -110,7 +111,8 @@ async function feeRate(endpoint: string, params: UtxoParams, fetcher: typeof fet
 
 type Utxo = { txid: string; vout: number; value: number; status?: { confirmed?: boolean } }
 
-export async function quoteBitcoin(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch, own = false): Promise<Quote> {
+/** `account` is the Bitcoin account key of a wallet that uses many addresses (src/bitcoin.ts). Without one everything stays on `from`. */
+export async function quoteBitcoin(network: Network, endpoint: string, from: string, recipient: string, amount: string, fetcher: typeof fetch, own = false, account = '', signal = new AbortController().signal): Promise<Quote> {
   if (network.chain === 'bitcoincash' || network.chain === 'zcash') {
     await checkBitcoinNetwork(endpoint, fetcher, network)
     return (await import('./forkTransfers')).quoteFork(network, endpoint, from, recipient, amount, fetcher, own)
@@ -119,15 +121,14 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
   const { name, symbol } = params
   const to = recipient.trim()
   try { Address(params.network).decode(to) } catch { throw new Error(`Enter a valid ${name} mainnet address.`) }
-  if (from.toLowerCase() === to.toLowerCase() && !own) throw new Error('Enter an address other than your own.')
+  if ((from.toLowerCase() === to.toLowerCase() || (account && ownBitcoinAddress(account, to))) && !own) throw new Error('Enter an address other than your own.')
   const value = parseAmount(amount, 8)
   if (value < params.dust || value > 10n ** 20n) throw new Error(`Enter at least ${formatAmount(params.dust, 8)} ${symbol}.`)
   await checkBitcoinNetwork(endpoint, fetcher, network)
   const [unspent, rate] = await Promise.all([
-    bitcoinRead(endpoint, `/address/${from}/utxo`, fetcher, name).then((result) => result.json() as Promise<Utxo[]>),
+    unspentCoins(endpoint, account ? await bitcoinSources(account, endpoint, fetcher, signal) : [{ address: from }], params, fetcher),
     feeRate(endpoint, params, fetcher),
   ])
-  const spend = ownScript(from, params)
   const seen = new Set<string>()
   const candidates = unspent.filter((utxo) => {
     const outpoint = `${utxo.txid}:${utxo.vout}`.toLowerCase()
@@ -138,10 +139,11 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
     return true
   }).sort((a, b) => b.value - a.value)
   // Max 24 confirmed inputs per quote. Fragmented balances would need consolidation.
-  const options = candidates.slice(0, 24).map(({ txid, vout, value }) => ({
-    txid, index: vout, witnessUtxo: { script: spend, amount: BigInt(value) },
+  const asInputs = (coins: OwnedUtxo[]) => coins.slice(0, 24).map(({ txid, vout, value, script }) => ({
+    txid, index: vout, witnessUtxo: { script, amount: BigInt(value) },
   }))
-  if (!options.length) throw new Error(`There is no confirmed ${symbol} to spend from this address.`)
+  const options = asInputs(candidates)
+  if (!options.length) throw new Error(account ? `There is no confirmed ${symbol} to spend yet.` : `There is no confirmed ${symbol} to spend from this address.`)
   const selectOptions = { feePerByte: BigInt(rate), network: params.network, dust: params.dust, dustRelayFeeRate: 1n, allowLegacyWitnessUtxo: params.kind === 'pkh', strictPrevoutValidation: true }
   // Room for Max: every input here into one output to the recipient, no change.
   const total = options.reduce((sum, option) => sum + option.witnessUtxo.amount, 0n)
@@ -149,7 +151,12 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
   const sweepOutput = sweep?.change && sweep.tx?.outputsLength === 1 ? sweep.tx.getOutput(0).amount : undefined
   const room = { balance: total, need: sweepOutput !== undefined && sweepOutput >= params.dust ? total - sweepOutput : total }
   // Legacy inputs pick by amount first, the full previous transaction is checked below before signing.
-  const selected = selectUTXO(options, [{ address: to, amount: value }], 'default', { ...selectOptions, changeAddress: from })
+  const back = account ? bitcoinChange(account) : undefined
+  const pick = (coins: typeof options) => selectUTXO(coins, [{ address: to, amount: value }], 'default', { ...selectOptions, changeAddress: back?.address ?? from })
+  // Coins spent in one transaction show that their addresses belong together, so it takes from as few addresses as it can.
+  let selected: ReturnType<typeof pick>
+  for (const coins of account ? fewestAddresses(candidates, value) : []) if ((selected = pick(asInputs(coins)))?.tx) break
+  if (!selected?.tx) selected = pick(options)
   if (!selected?.tx) throw shortOf(`Insufficient confirmed ${symbol} in the available inputs to cover this amount and fee.`, room)
   const { tx } = selected
   // The previous transactions prove every input amount (their txid is what gets signed), so a provider can't hide a fee.
@@ -164,6 +171,12 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
   }
   const fee = tx.fee
   const expires = Date.now() + 45_000
+  // Which of the wallet's addresses each input spends, for its keys.
+  const sources = [...new Set(Array.from({ length: tx.inputsLength }, (_, index) => {
+    const input = tx.getInput(index)
+    return candidates.find((utxo) => utxo.txid.toLowerCase() === hex.encode(input.txid!) && utxo.vout === input.index)?.source
+  }))]
+  const change = back && Array.from({ length: tx.outputsLength }, (_, index) => tx.getOutputAddress(index, params.network)).includes(back.address) ? back : undefined
   return {
     to, value: formatAmount(value, 8), fee: formatAmount(fee, 8), network, expires, room,
     async sign(session) {
@@ -171,6 +184,21 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
         if (network.chain !== 'bitcoin') throw new Error('This wallet has no address on that network.')
         await (await import('./hw/signer')).signBitcoin(session, tx, from)
         tx.finalize()
+      } else if (account) {
+        if (session.addresses.bitcoinAccount !== account) throw new Error('This quote belongs to a different wallet.')
+        const signer = await bitcoinSigner(session, account)
+        try {
+          // The change has to come back to a key of this phrase too, or it would be gone.
+          if (change) signer.key(change)
+          for (const source of sources) {
+            if (!source) throw new Error('This quote belongs to a different wallet.')
+            tx.sign(signer.key(source))
+          }
+          tx.finalize()
+        } finally {
+          signer.done()
+        }
+        takeBitcoinChange(account, change?.index)
       } else {
         const key = await params.key(session.mnemonic, session.account)
         try {
@@ -186,10 +214,50 @@ export async function quoteBitcoin(network: Network, endpoint: string, from: str
       const raw = tx.hex
       return { hash, async broadcast() {
         const result = await bitcoinApi(endpoint, '/tx', fetcher, { method: 'POST', body: raw, headers: { 'Content-Type': 'text/plain' } })
-        if (!result.ok || (await result.text()).trim().toLowerCase() !== hash) throw new Error(`${name} submission is unverified.`)
+        const reply = await result.text()
+        if (neverSent(result.status, reply)) throw refusedSend()
+        if (!result.ok || reply.trim().toLowerCase() !== hash) throw new Error(`${name} submission is unverified.`)
       } }
     },
   }
+}
+
+type OwnedUtxo = Utxo & { script: Uint8Array; source?: BitcoinSource }
+
+/** The unspent coins of these addresses, each with the address it sits on. */
+async function unspentCoins(endpoint: string, sources: (BitcoinSource | { address: string })[], params: UtxoParams, fetcher: typeof fetch) {
+  const coins: OwnedUtxo[] = []
+  for (let start = 0; start < sources.length; start += 8) {
+    const lists = await Promise.all(sources.slice(start, start + 8).map(async (source) => {
+      const list = await (await bitcoinRead(endpoint, `/address/${source.address}/utxo`, fetcher, params.name)).json() as Utxo[]
+      const script = ownScript(source.address, params)
+      return list.map((utxo) => ({ ...utxo, script, source: 'side' in source ? source : undefined }))
+    }))
+    coins.push(...lists.flat())
+  }
+  return coins
+}
+
+/** Sets of coins to try for an amount: one address alone (the smallest that covers it), then the biggest two together, three and so on. */
+function fewestAddresses(coins: OwnedUtxo[], value: bigint) {
+  const groups = new Map<string, { coins: OwnedUtxo[]; total: bigint }>()
+  for (const coin of coins) {
+    const key = coin.source?.address ?? ''
+    const group = groups.get(key) ?? { coins: [], total: 0n }
+    // Only as many coins as one transaction takes, biggest first.
+    if (group.coins.length < 24) { group.coins.push(coin); group.total += BigInt(coin.value) }
+    groups.set(key, group)
+  }
+  const sorted = [...groups.values()].sort((a, b) => a.total < b.total ? -1 : a.total > b.total ? 1 : 0)
+  const sets = sorted.filter((group) => group.total > value).map((group) => group.coins)
+  const largest = sorted.reverse()
+  for (let count = 2; count <= largest.length; count++) {
+    const together = largest.slice(0, count)
+    const coins = together.flatMap((group) => group.coins).sort((a, b) => b.value - a.value)
+    if (coins.length > 24) break
+    if (together.reduce((sum, group) => sum + group.total, 0n) > value) sets.push(coins)
+  }
+  return sets
 }
 
 function ownScript(owner: string, params: UtxoParams) {

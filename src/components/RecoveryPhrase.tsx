@@ -36,8 +36,7 @@ export function RecoveryPhrase({ session, close }: { session: Session; close: ()
     setTries((value) => value + 1)
   }
 
-  function reveal(verified: Session) {
-    if (verified.vault !== session.vault) throw new Error('The saved wallet changed. Try again.')
+  function reveal() {
     setPassword('')
     setError('')
     // The words of the wallet that's open, its own phrase if it has one.
@@ -49,8 +48,9 @@ export function RecoveryPhrase({ session, close }: { session: Session; close: ()
     event.preventDefault()
     setBusy(true)
     try {
-      const { unlockVault } = await import('../vault')
-      reveal(await unlockVault(password))
+      const { checkPassword } = await import('../vault')
+      await checkPassword(session.vault, password)
+      reveal()
     } catch (problem) {
       fail(problem, 'Incorrect password')
       if (problem instanceof Error && problem.message === 'Incorrect password') setPassword('')

@@ -1,13 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { networks, tokenExplorers, utxoChains, type NetworkId } from '../src/networks.ts'
 import { dogecoinRoute } from './dogecoin.ts'
-import { blockchairRoute, insightRoute, kaspaPath } from './utxoProviders.ts'
+import { blockchairRoute, firstAnswer, haskoinRoute, insightRoute, kaspaPath, notSent } from './utxoProviders.ts'
 import { Readable } from 'node:stream'
 import { createHmac, randomBytes } from 'node:crypto'
 import { createMarket } from './market.ts'
 import { createPicks, type PicksStore } from './picks.ts'
 import { extensionOrigins } from './extension.ts'
 import { isMoneroPath, moneroProxy } from './monero.ts'
+import { givenPermissions, hasHistory } from './permissions.ts'
 import { allowCustomRpc, customRpcChains, restChains, restRoute } from './layer1.ts'
 import * as suiQueryModule from '../node_modules/@mysten/sui/dist/graphql/generated/queries.mjs'
 import { tonapiWallet, tonCached, tonMasterchainInfo, tonSave, tonWalletAddress } from './ton.ts'
@@ -74,8 +75,19 @@ const backups: Partial<Record<string, string[]>> = {
   solana: ['https://api.mainnet-beta.solana.com'],
   ethereum: ['https://eth.drpc.org'],
   hyperevm: ['https://hyperliquid.drpc.org'],
+  // Nodely (also behind algonode.cloud) has a daily quota per address since 2026-12-15, and Cloudflare's addresses are shared.
   algorand: ['https://mainnet-api.4160.nodely.dev'],
+  ethereumclassic: ['https://etc.etcdesktop.com', 'https://geth-at.etc-network.info'],
+  cronos: ['https://cronos-evm-rpc.publicnode.com', 'https://cronos.drpc.org'],
+  base: ['https://mainnet.base.org', 'https://base.drpc.org'],
+  bitcoin: ['https://blockstream.info/api'],
+  bitcoincash: ['https://api.haskoin.com/bch'],
+  dogecoin: ['https://api.blockchair.com/dogecoin'],
 }
+/** Turned away before the request was looked at: blocked, over a quota, or a paid plan only. Asking the same provider again won't help. */
+const turnedAway = new Set([401, 402, 403])
+/** A node that already has the transaction it's handed, which is a yes. */
+const alreadySent = /already known|known transaction|already imported|already exists/i
 const hex = /^[a-f\d]+$/i
 const bitcoinGet = /^\/(?:block-height\/0|blocks\/tip\/height|fee-estimates|v1\/fees\/recommended|address\/[A-Za-z\d]{25,90}(?:\/utxo)?|tx\/[a-f\d]{64}\/(?:hex|status))$/
 const requestLimit = 128 * 1024
@@ -167,12 +179,12 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     await debugMemory.set(client, lock)
     await debugLockStore?.set(client, lock).catch(() => {})
   }
-  const overBudget = (client: string) => {
+  const overBudget = (client: string, cost = 1) => {
     const now = Date.now()
     if (clients.size > 10_000) for (const [key, entry] of clients) if (entry.reset <= now) clients.delete(key)
     const entry = clients.get(client)
-    if (!entry || entry.reset <= now) { clients.set(client, { count: 1, reset: now + 60_000 }); return false }
-    return ++entry.count > perMinute
+    if (!entry || entry.reset <= now) { clients.set(client, { count: cost, reset: now + 60_000 }); return false }
+    return (entry.count += cost) > perMinute
   }
 
   // Cross-chain swaps go through NEAR Intents (1Click). Proxied so the provider never sees the user's IP.
@@ -404,6 +416,35 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     }
   }
 
+  // Spending permissions an address gave, from its history. Proxied like the token list, so no provider sees the user's IP.
+  const permissionList = async (path: string, request: IncomingMessage, response: ServerResponse, fail: (status: number) => void) => {
+    const match = /^\/api\/permissions\/([a-z]+-main)\/(0x[\da-fA-F]{40}|T[1-9A-HJ-NP-Za-km-z]{33})$/.exec(path)
+    const network = match && Object.hasOwn(networks, match[1]) ? networks[match[1] as NetworkId] : undefined
+    if (!match || !network || (network.chain === 'tron') !== match[2].startsWith('T') || (network.chain !== 'tron' && !network.chainId)) return fail(404)
+    if (request.method !== 'GET') return fail(405)
+    if (!hasHistory(network.id)) return void response.end('{"complete":false,"list":[]}')
+    // One history can take a provider many pages: it counts for more than a plain request, takes a slot, and stops when nobody waits for it.
+    const client = clientOf(request)
+    if (overBudget(client, 20)) { response.setHeader('Retry-After', '60'); return fail(429) }
+    const mine = running.get(client) ?? 0
+    if (active >= 256 || mine >= 48) return fail(429)
+    active++
+    running.set(client, mine + 1)
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    response.once('close', cancel)
+    try {
+      const given = await givenPermissions(network.id, match[2], endpoints.get(network.id)![0].href, fetchUpstream, controller.signal)
+      if (!response.destroyed) response.end(JSON.stringify(given))
+    } finally {
+      response.off('close', cancel)
+      active--
+      const left = (running.get(client) ?? 1) - 1
+      if (left > 0) running.set(client, left)
+      else running.delete(client)
+    }
+  }
+
   return Object.assign(async (request: IncomingMessage, response: ServerResponse, next: () => void) => {
     const path = request.url ?? ''
     const monero = isMoneroPath(path)
@@ -471,6 +512,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
     if (path === '/api/walletconnect') return request.method === 'GET' ? void response.end(JSON.stringify({ projectId: env.STILL_WALLETCONNECT_PROJECT_ID ?? '' })) : fail(405)
     if (path.startsWith('/api/swap/xmr/')) { const [route, query = ''] = path.split('?'); return void await exolixProxy(route, new URLSearchParams(query), request, response, fail) }
     if (path.startsWith('/api/swap/')) return void await swapProxy(path, request, response, fail)
+    if (path.startsWith('/api/permissions/')) return void await permissionList(path, request, response, fail)
     if (path.startsWith('/api/tokens/')) return void await tokenList(path, request, response, fail)
     const match = /^\/api\/rpc\/([a-z\d]+-main)(\/[^?#]*)?(\?[^#]*)?$/.exec(path)
     if (!match || !Object.hasOwn(networks, match[1])) return fail(404)
@@ -504,6 +546,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
       let upstreamBody: string | Uint8Array<ArrayBuffer> | undefined
       let tonAddress: string | undefined
       let simulating = false
+      let sending = isBitcoin && method === 'POST'
       let contentType = isBitcoin ? 'text/plain' : isAptos ? 'application/x.aptos.signed_transaction+bcs' : 'application/json'
       if (isRest) {
         if (method === 'POST') {
@@ -513,8 +556,10 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
         const route = restRoute(network.chain, suffix + (match[3] ?? ''), method, body as string | undefined)
         if (!route) throw new GatewayError(405)
         const target = new URL(route.path, 'http://localhost')
-        endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + target.pathname
-        endpoint.search = target.search
+        for (const url of [endpoint, ...spares]) {
+          url.pathname = url.pathname.replace(/\/+$/, '') + target.pathname
+          url.search = target.search
+        }
         upstreamBody = route.body
         if (route.type) contentType = route.type
         if (network.chain === 'ton' && method === 'GET') {
@@ -525,7 +570,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
         }
       } else if (isBitcoin) {
         if (!(method === 'GET' && bitcoinGet.test(suffix)) && !(method === 'POST' && suffix === '/tx')) throw new GatewayError(405)
-        if (!translated) endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + suffix
+        if (!translated) for (const url of [endpoint, ...spares]) url.pathname = url.pathname.replace(/\/+$/, '') + suffix
       } else if (isKaspa) {
         if (!(method === 'GET' && kaspaPath.test(suffix)) && !(method === 'POST' && suffix === '/transactions')) throw new GatewayError(405)
         endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + suffix
@@ -560,6 +605,7 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
           const custom = customRpcChains.has(network.chain)
           if (custom && !allowCustomRpc(network.chain, body)) throw new GatewayError(400)
           const payload = custom ? JSON.parse(body) as { id?: unknown; method: string } : allowRpc(network.chain === 'xrp' ? xrpMethods : network.chain === 'solana' ? solanaMethods : evmMethods, body)
+          sending = !custom && (payload.method === 'eth_sendRawTransaction' || payload.method === 'sendTransaction')
           simulating = !custom && network.chainId !== undefined && payload.method === 'eth_simulateV1'
           // The genesis hash never changes, so answer it here and save a provider call.
           if (payload.method === 'getGenesisHash' && network.genesis) {
@@ -570,25 +616,36 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
       if (translated) {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
         const text = body as string | undefined
-        const reply = network.chain === 'dash' ? await insightRoute(endpoint, suffix, method!, text, fetchUpstream, signal)
-          : network.chain === 'zcash' ? await blockchairRoute(endpoint, suffix, method!, text, fetchUpstream, signal, env.STILL_BLOCKCHAIR_KEY)
-          : await dogecoinRoute(endpoint, suffix, method!, text, fetchUpstream, signal)
+        const reply = await firstAnswer([endpoint, endpoint, ...spares], method === 'POST', signal, (url, limit) =>
+          network.chain === 'dash' ? insightRoute(url, suffix, method!, text, fetchUpstream, limit)
+            : network.chain === 'zcash' ? blockchairRoute(url, suffix, method!, text, fetchUpstream, limit, env.STILL_BLOCKCHAIR_KEY)
+            : url.host === 'api.haskoin.com' ? haskoinRoute(url, suffix, method!, text, fetchUpstream, limit)
+              : url.host === 'api.blockchair.com' ? blockchairRoute(url, suffix, method!, text, fetchUpstream, limit, env.STILL_BLOCKCHAIR_KEY)
+              : dogecoinRoute(url, suffix, method!, text, fetchUpstream, limit))
         if (response.destroyed) return
         if (reply.type) response.setHeader('Content-Type', reply.type)
         response.statusCode = reply.status
         return void response.end(reply.body)
       }
-      // Busy public providers drop or rate limit some calls from shared Cloudflare IPs at random, so retry before the backup.
+      // Busy public providers drop, stall or rate limit some calls from shared Cloudflare IPs at random: on to the backups, then once more.
       const simulator = simulating ? simulators[network.chain] : undefined
-      const attempts = simulator ? [new URL(simulator)] : [endpoint, endpoint, endpoint, ...spares]
+      let queue = simulator ? [new URL(simulator)] : spares.length ? [endpoint, ...spares, endpoint] : [endpoint, endpoint, endpoint]
+      // Where a 400 or 404 is an answer about the address or transaction. A JSON-RPC node says such things in a 200.
+      const plain = isRest || isBitcoin || isKaspa || isTron || isAptos
       let upstream: Response | undefined
-      for (const [index, url] of attempts.entries()) {
-        const last = index === attempts.length - 1
+      let asked = 0
+      // For a signed transaction: did a provider look at it, and could one that never said so have sent it?
+      let seen = false
+      let unsure = false
+      while (queue.length) {
+        const url = queue.shift()!
+        const last = !queue.length
         const limited = upstream?.status === 429
         if (upstream) await upstream.body?.cancel()
         upstream = undefined
         // Keyless providers (TON, Cardano) allow about one call a second per IP, give them a moment.
-        if (limited && url === endpoint) await new Promise((done) => setTimeout(done, 600 * index))
+        if (limited && url === endpoint) await new Promise((done) => setTimeout(done, 600 * asked))
+        if (url === endpoint) asked++
         if (controller.signal.aborted) throw new GatewayError(504)
         try {
           upstream = await fetchUpstream(url, {
@@ -598,19 +655,36 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
           })
         } catch (error) {
           if (controller.signal.aborted || (last && !tonAddress)) throw error
+          seen = unsure = true
           continue
         }
-        if (upstream.ok || (upstream.status !== 429 && upstream.status < 500)) break
+        if (upstream.status !== 429 && !turnedAway.has(upstream.status)) {
+          seen = true
+          // Also a 408 or 499: its front gave up waiting for a node that may have it.
+          if (!upstream.ok) unsure = true
+        }
+        if (upstream.ok) break
+        if (upstream.status < 500 && upstream.status !== 429) {
+          if (plain && !turnedAway.has(upstream.status)) break
+          queue = queue.filter((next) => next !== url)
+        }
       }
       if (tonAddress && (!upstream || upstream.status === 429 || upstream.status >= 500)) {
         // Toncenter busy: ask TonAPI, else the last answer from the past few minutes.
         await upstream?.body?.cancel()
-        const reply = await tonapiWallet(tonAddress, fetchUpstream, controller.signal).catch(() => undefined) ?? tonCached(tonAddress, true)
+        const second = () => tonapiWallet(tonAddress!, fetchUpstream, controller.signal).catch(() => undefined)
+        // Both count by address and share ours with others, so a moment later is often enough.
+        const reply = await second() ?? tonCached(tonAddress, true) ?? await new Promise((done) => setTimeout(done, 1_500)).then(second)
         if (!reply) return fail(upstream?.status === 429 ? 429 : 502)
         tonSave(tonAddress, reply)
         return void response.end(reply)
       }
       if (!upstream) throw new GatewayError(502)
+      if (sending && isBitcoin && !seen) {
+        await upstream.body?.cancel()
+        response.statusCode = notSent.status
+        return void response.end(notSent.body)
+      }
       // An unfunded Stellar account isn't an error, answer null (the app reads it as a zero balance) so browsers don't log a failed request.
       if (network.chain === 'stellar' && upstream.status === 404 && /^\/accounts\/G[A-Z2-7]{55}$/.test(suffix)) {
         await upstream.body?.cancel()
@@ -640,10 +714,16 @@ export function createGateway(env = process.env, fetchUpstream = fetch, picksSto
         response.setHeader('Content-Type', 'text/plain; charset=utf-8')
       }
       const reply = Buffer.concat(chunks, length)
+      // An earlier node may have taken it before going quiet, so this one's no ("nonce too low") can be about that very transaction.
+      if (sending && unsure && !isBitcoin) {
+        let error: { message?: unknown } | undefined
+        try { error = (JSON.parse(reply.toString('utf8')) as { error?: { message?: unknown } }).error } catch { error = {} }
+        if (error && !alreadySent.test(String(error.message))) return fail(502)
+      }
       if (tonAddress && response.statusCode === 200) tonSave(tonAddress, reply.toString('utf8'))
       response.end(reply)
     } catch (error) {
-      if (!response.destroyed) fail(error instanceof GatewayError ? error.status : controller.signal.aborted ? 504 : 502)
+      if (!response.destroyed) fail(error instanceof GatewayError ? error.status : controller.signal.aborted ? 504 : (error as { status?: unknown }).status === 429 ? 429 : 502)
     } finally {
       clearTimeout(deadline)
       response.off('close', cancel)

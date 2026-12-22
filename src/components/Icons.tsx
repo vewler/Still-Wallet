@@ -2,7 +2,20 @@ import { useId } from 'react'
 import type { Chain } from '../networks'
 
 export function Brand({ name = 'Still', stacked = false }: { name?: string; stacked?: boolean }) {
-  return <span className={stacked ? 'brand brand--stacked' : 'brand'}><img src="/icons/brand.svg" alt="" width="29" height="29" /><strong>{name}</strong></span>
+  return <span className={stacked ? 'brand brand--stacked' : 'brand'}>{stacked ? <SoundMark /> : <img src="/icons/brand.svg" alt="" width="29" height="29" />}<strong>{name}</strong></span>
+}
+
+/** The big logo (lock screen, extension setup). It makes a sound, then goes quiet: the waves fade and the × draws in. Once, when the screen opens. */
+function SoundMark() {
+  return <svg viewBox="97 98 316 316" aria-hidden="true">
+    <path fill="#fff" d="M132 197h53l115-85v288l-115-82h-53a27 27 0 0 1-27-27v-67a27 27 0 0 1 27-27Z" />
+    <g fill="none" stroke="#fff" strokeWidth="17" strokeLinecap="round">
+      <path className="mark-wave" d="M330 221a55 55 0 0 1 0 70" />
+      <path className="mark-wave mark-wave--far" d="M358 195a95 95 0 0 1 0 122" />
+      <path className="mark-x" pathLength="1" d="M332 220l68 68" />
+      <path className="mark-x mark-x--second" pathLength="1" d="M400 220l-68 68" />
+    </g>
+  </svg>
 }
 
 // viewBoxes are offset to center each glyph (some logos aren't centered).

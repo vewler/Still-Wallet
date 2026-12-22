@@ -17,9 +17,11 @@ const TRANSFER_SINGLE = '0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7
 const TRANSFER_BATCH = '0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb'
 const PERMIT2_APPROVAL = keccak256(toHex('Approval(address,address,address,uint160,uint48)'))
 export const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3'
+/** ZKsync has its own, everywhere else it's the same address. */
+export const permit2On = (network: Network) => network.chain === 'zksync' ? '0x0000000000225e31d15943971f47ad3022f714fa' : PERMIT2
 
 /** Spenders every big wallet sees daily. Anything else gets named as one Still doesn't know. Same address on every chain they run on. */
-const knownSpenders = new Map<string, string>([
+export const knownSpenders = new Map<string, string>([
   [PERMIT2, 'Uniswap Permit2'],
   ['0x7a250d5630b4cf539739df2c5dacb4c659f2488d', 'Uniswap v2 router'],
   ['0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24', 'Uniswap v2 router'],

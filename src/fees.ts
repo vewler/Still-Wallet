@@ -79,3 +79,7 @@ export async function sendEverything<T extends { room?: Room }>(balance: bigint,
     }
   }
 }
+
+/** The Still server's answer when every provider turned the transaction away unread (`notSent` in server/utxoProviders.ts). */
+export const neverSent = (status: number, reply: string) => status === 503 && reply.trim() === '{"error":"Not sent"}'
+export const refusedSend = () => Object.assign(new Error('The network refused this transaction. Nothing was sent.'), { refused: true })

@@ -8,7 +8,9 @@ export type NetworkId = `${Chain}-${Environment}`
 export type Addresses = { ethereum: string; solana: string; bitcoin: string; xrp: string; monero: string; dogecoin: string; litecoin: string; tron: string; sui: string; aptos: string
   bitcoincash: string; dash: string; zcash: string; kaspa: string
   /** Hex public key, Aptos test runs need it. */
-  aptosPublicKey: string } & Record<Exclude<L1Chain, 'sei' | 'hypercore' | 'hedera' | 'flow'>, string>
+  aptosPublicKey: string
+  /** Public account key (xpub) behind all Bitcoin addresses, `bitcoin` is the first of them. Empty for a hardware wallet, which only uses that one. */
+  bitcoinAccount: string } & Record<Exclude<L1Chain, 'sei' | 'hypercore' | 'hedera' | 'flow'>, string>
 /** Chains with their own address, the rest share the Ethereum one. */
 /** Non-EVM layer 1s handled in src/l1 (Sei is EVM). */
 export type L1Chain = 'stellar' | 'near' | 'multiversx' | 'algorand' | 'cosmos' | 'celestia' | 'kava' | 'axelar' | 'injective' | 'sei' | 'cardano' | 'hypercore' | 'ton' | 'tezos' | 'hedera' | 'flow' | 'filecoin' | 'stacks'
@@ -59,7 +61,7 @@ export const networks: Record<NetworkId, Network> = {
   'optimism-main': { id: 'optimism-main', chain: 'optimism', name: 'Optimism', label: 'Mainnet', symbol: 'ETH', priceId: 'ethereum', decimals: 18, rpc: 'https://optimism-rpc.publicnode.com', chainId: 10, explorer: 'https://optimistic.etherscan.io' },
   'zksync-main': { id: 'zksync-main', chain: 'zksync', name: 'ZKsync', label: 'Era', symbol: 'ETH', priceId: 'ethereum', decimals: 18, rpc: 'https://mainnet.era.zksync.io', chainId: 324, explorer: 'https://explorer.zksync.io' },
   'scroll-main': { id: 'scroll-main', chain: 'scroll', name: 'Scroll', label: 'Mainnet', symbol: 'ETH', priceId: 'ethereum', decimals: 18, rpc: 'https://rpc.scroll.io', chainId: 534352, explorer: 'https://scrollscan.com' },
-  'ethereumclassic-main': { id: 'ethereumclassic-main', chain: 'ethereumclassic', name: 'Ethereum Classic', label: 'Mainnet', symbol: 'ETC', priceId: 'ethereum-classic', decimals: 18, rpc: 'https://ethereum-classic.drpc.org', chainId: 61, explorer: 'https://etc.blockscout.com' },
+  'ethereumclassic-main': { id: 'ethereumclassic-main', chain: 'ethereumclassic', name: 'Ethereum Classic', label: 'Mainnet', symbol: 'ETC', priceId: 'ethereum-classic', decimals: 18, rpc: 'https://rpc.etcmc.xyz', chainId: 61, explorer: 'https://etc.blockscout.com' },
   'sonic-main': { id: 'sonic-main', chain: 'sonic', name: 'Sonic', label: 'Mainnet', symbol: 'S', priceId: 'sonic-3', decimals: 18, rpc: 'https://rpc.soniclabs.com', chainId: 146, explorer: 'https://sonicscan.org' },
   'cronos-main': { id: 'cronos-main', chain: 'cronos', name: 'Cronos', label: 'EVM', symbol: 'CRO', priceId: 'crypto-com-chain', decimals: 18, rpc: 'https://evm.cronos.org', chainId: 25, explorer: 'https://explorer.cronos.org' },
   'mantle-main': { id: 'mantle-main', chain: 'mantle', name: 'Mantle', label: 'Mainnet', symbol: 'MNT', priceId: 'mantle', decimals: 18, rpc: 'https://rpc.mantle.xyz', chainId: 5000, explorer: 'https://mantlescan.xyz' },
@@ -73,7 +75,7 @@ export const networks: Record<NetworkId, Network> = {
   'stellar-main': { id: 'stellar-main', chain: 'stellar', name: 'Stellar', label: 'Mainnet', symbol: 'XLM', priceId: 'stellar', decimals: 7, rpc: 'https://horizon.stellar.org', explorer: 'https://stellar.expert/explorer/public', memo: true, addressHint: 'Stellar address (G…)' },
   'near-main': { id: 'near-main', chain: 'near', name: 'NEAR', label: 'Mainnet', symbol: 'NEAR', priceId: 'near', decimals: 24, rpc: 'https://free.rpc.fastnear.com', explorer: 'https://nearblocks.io', addressHint: 'name.near or implicit account' },
   'multiversx-main': { id: 'multiversx-main', chain: 'multiversx', name: 'MultiversX', label: 'Mainnet', symbol: 'EGLD', priceId: 'elrond-erd-2', decimals: 18, rpc: 'https://gateway.multiversx.com', explorer: 'https://explorer.multiversx.com', memo: true, addressHint: 'MultiversX address (erd1…)' },
-  'algorand-main': { id: 'algorand-main', chain: 'algorand', name: 'Algorand', label: 'Mainnet', symbol: 'ALGO', priceId: 'algorand', decimals: 6, rpc: 'https://mainnet-api.algonode.cloud', explorer: 'https://allo.info', memo: true, addressHint: 'Algorand address' },
+  'algorand-main': { id: 'algorand-main', chain: 'algorand', name: 'Algorand', label: 'Mainnet', symbol: 'ALGO', priceId: 'algorand', decimals: 6, rpc: 'https://algorand.drpc.org', explorer: 'https://allo.info', memo: true, addressHint: 'Algorand address' },
   'cosmos-main': { id: 'cosmos-main', chain: 'cosmos', name: 'Cosmos Hub', label: 'Mainnet', symbol: 'ATOM', priceId: 'cosmos', decimals: 6, rpc: 'https://cosmos-rest.publicnode.com', explorer: 'https://www.mintscan.io/cosmos', memo: true, addressHint: 'Cosmos address (cosmos1…)' },
   'celestia-main': { id: 'celestia-main', chain: 'celestia', name: 'Celestia', label: 'Mainnet', symbol: 'TIA', priceId: 'celestia', decimals: 6, rpc: 'https://celestia-rest.publicnode.com', explorer: 'https://www.mintscan.io/celestia', memo: true, addressHint: 'Celestia address (celestia1…)' },
   'kava-main': { id: 'kava-main', chain: 'kava', name: 'Kava', label: 'Mainnet', symbol: 'KAVA', priceId: 'kava', decimals: 6, rpc: 'https://kava-rest.publicnode.com', explorer: 'https://www.mintscan.io/kava', memo: true, addressHint: 'Kava address (kava1…)' },
@@ -120,7 +122,7 @@ export function activeNetworks(environment: Environment, every = false) {
 
 /** An address list with nothing in it yet. */
 export function noAddresses() {
-  return Object.fromEntries([...chains, 'aptosPublicKey'].map((key) => [key, ''])) as Addresses
+  return Object.fromEntries([...chains, 'aptosPublicKey', 'bitcoinAccount'].map((key) => [key, ''])) as Addresses
 }
 
 export function addressFor(network: Network, addresses: Addresses) {

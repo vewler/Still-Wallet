@@ -155,12 +155,16 @@ export function describeCall(call: EvmCall, chainId: number) {
   const address = (hex: string) => getAddress('0x' + hex.slice(24))
   const raw = !token
   try {
-    if (selector === '0x095ea7b3' || selector === '0x39509351') return { kind: 'approve' as const, label: 'Token permission', spender: address(word(0)), amount: amount(word(1)), token: token?.symbol, raw, selector }
+    if (selector === '0x095ea7b3' || selector === '0x39509351') {
+      // On an NFT contract the same call hands out one item, and its number sits where the amount would.
+      const item = selector === '0x095ea7b3' && !token ? number(word(1)).toString() : undefined
+      return { kind: 'approve' as const, label: 'Token permission', spender: address(word(0)), amount: amount(word(1)), token: token?.symbol, raw, selector, item }
+    }
     if (selector === '0xa22cb465') return { kind: 'approve' as const, label: 'Collection permission', spender: address(word(0)), amount: number(word(1)) ? 'All items' : 'Removed', token: undefined, raw: false, selector }
     // Permit2 approve(token, spender, amount, expiration).
     if (selector === '0x87517c45') {
       const asset = known(address(word(0)))
-      return { kind: 'approve' as const, label: 'Token permission', spender: address(word(1)), amount: amount(word(2), asset, MAX_UINT160), token: asset?.symbol, raw: !asset, selector }
+      return { kind: 'approve' as const, label: 'Token permission', spender: address(word(1)), amount: amount(word(2), asset, MAX_UINT160), token: asset?.symbol, raw: !asset, selector, contract: address(word(0)) }
     }
     if (selector === '0xa9059cbb') return { kind: 'transfer' as const, label: 'Token transfer', to: address(word(0)), amount: amount(word(1)), token: token?.symbol, raw, selector }
     if (selector === '0x23b872dd') return { kind: 'transfer' as const, label: 'Token transfer', from: address(word(0)), to: address(word(1)), amount: amount(word(2)), token: token?.symbol, raw, selector }

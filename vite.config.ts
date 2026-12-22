@@ -162,12 +162,12 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
         start_url: '/wallet',
         scope: '/',
         display: 'standalone',
-        background_color: '#09090b',
-        theme_color: '#09090b',
+        background_color: '#050505',
+        theme_color: '#050505',
         icons: [
-          { src: '/icons/still-touch-180.png', sizes: '180x180', type: 'image/png', purpose: 'any' },
-          { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
-          { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: '/icons/still-app-180.png', sizes: '180x180', type: 'image/png', purpose: 'any' },
+          { src: '/icons/still-app-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: '/icons/still-app-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
           { src: '/icons/maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
         ],
       },
@@ -177,7 +177,7 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
         clientsClaim: true,
         globPatterns: ['**/*.{js,css,html,png,svg,jpg,woff2,webmanifest,txt}'],
         // The XMR wallet worker (3.7 MB), WalletConnect and the Tor client load on demand, not on install. Share and touch icons are never shown in the app.
-        globIgnores: ['**/monero.worker-*.js', '**/wc-*.js', '**/torEngine-*.js', '**/apple-touch-icon*', 'icons/{apple-touch-icon,still-touch-180,icon-192,icon-512,maskable-512,share-512}.png'],
+        globIgnores: ['**/monero.worker-*.js', '**/wc-*.js', '**/torEngine-*.js', '**/apple-touch-icon*', 'icons/{apple-touch-icon,still-app-180,still-app-192,still-app-512,still-share-512,icon-192,icon-512,maskable-512,share-512}.png'],
         // Pages load fresh from the network so every open shows the latest build. Offline (or slow, 3s) falls back to the cached page.
         navigateFallback: null,
         directoryIndex: 'no-directory-index',

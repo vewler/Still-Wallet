@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, ArrowRight, Check, ChevronRight, Download, KeyRound, LoaderCircle, LockKeyhole, Trash2, Wallet, X } from 'lucide-react'
 import type { Session } from '../vault'
 import { passwordRules } from '../passwords'
-import { failedUnlocks, forgetVault, maxUnlockAttempts, saveFailedUnlocks, savedVaultId } from '../storage'
+import { failedUnlocks, forgetVault, maxUnlockAttempts, saveFailedUnlocks, savedVaultId, walletSaved } from '../storage'
 import { Dialog, ErrorSlot, PasswordInput, UnlockNotes, closeAnimated } from './Dialog'
 import { t } from '../i18n'
 
@@ -102,12 +102,13 @@ export function Access({ locked, protect, intent, start, close, onSession, erase
       if (password !== confirmation) { fail('The passwords do not match.'); return }
       setBusy(true)
       try {
-        const session = await (await vault()).resetPassword(phrase, password)
+        const { resetPassword, vaultSaved } = await vault()
+        const session = await resetPassword(phrase, password)
         setPhrase('')
         try { saveFailedUnlocks(0) } catch { /* Counter reset is best effort. */ }
         setUnlocked(true)
         // Another tab may have deleted or replaced the wallet in the meantime.
-        setTimeout(() => { if (savedVaultId() === session.vault) onSession(session); else closeAnimated(close) }, 650)
+        setTimeout(() => { if (vaultSaved(session.vault)) onSession(session); else closeAnimated(close) }, 650)
       } catch (problem) {
         fail(problem instanceof Error ? problem.message : 'The password could not be changed. Nothing was changed.')
       } finally { setBusy(false) }
@@ -136,14 +137,14 @@ export function Access({ locked, protect, intent, start, close, onSession, erase
     }
     setBusy(true)
     try {
-      const { unlockVault, createVault } = await vault()
+      const { unlockVault, createVault, vaultSaved } = await vault()
       const session = step === 'unlock' ? await unlockVault(password) : await createVault(phrase, password)
       // Same as the lock screen: open the padlock, then the wallet.
       if (step === 'unlock') {
         try { saveFailedUnlocks(0) } catch { /* Counter reset is best effort. */ }
         setUnlocked(true)
         // Another tab may have deleted or replaced the wallet in the meantime.
-        setTimeout(() => { if (savedVaultId() === session.vault) onSession(session); else closeAnimated(close) }, 650)
+        setTimeout(() => { if (vaultSaved(session.vault)) onSession(session); else closeAnimated(close) }, 650)
         return
       }
       // Short success beat before the wallet opens.
@@ -177,8 +178,7 @@ export function Access({ locked, protect, intent, start, close, onSession, erase
 
   async function erase() {
     try {
-      await (await vault()).removeVault(savedVaultId() ?? '')
-      try { forgetVault() } finally { erased('Too many wrong passwords. Wallet erased') }
+      try { await (await vault()).eraseLocked(savedVaultId() ?? '') } finally { if (!walletSaved()) erased('Too many wrong passwords. Wallet erased') }
     } catch (problem) {
       fail(problem instanceof Error ? problem.message : 'The local wallet could not be removed.')
     }

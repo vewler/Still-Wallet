@@ -1,4 +1,4 @@
-import { holds, type Chain, type Environment, type NetworkId } from './networks.ts'
+import { holds, networks, type Chain, type Environment, type NetworkId } from './networks.ts'
 
 /** Native issuances plus the common wrapped and bridged versions of the top coins. */
 export type Token = {
@@ -199,17 +199,28 @@ export const tokenColor = (contract: string) => {
   return `hsl(${hash % 360} 45% 42%)`
 }
 
+/** An imported or found token as a list entry. */
+export const asToken = (entry: UserToken): Token => ({
+  id: userTokenId(entry.network, entry.contract), network: entry.network, chain: entry.network.split('-')[0] as Chain,
+  symbol: entry.symbol, name: entry.name, decimals: entry.decimals, contract: entry.contract,
+  priceId: `contract:${userTokenId(entry.network, entry.contract)}`, color: tokenColor(entry.contract), user: entry.user, verified: entry.verified,
+})
+
 /** Swap in this wallet's imported and found tokens. */
 export function setUserTokens(list: UserToken[]) {
   tokens.splice(builtIn)
-  for (const entry of list) {
-    if (knownToken(entry.network, entry.contract)) continue
-    tokens.push({
-      id: userTokenId(entry.network, entry.contract), network: entry.network, chain: entry.network.split('-')[0] as Chain,
-      symbol: entry.symbol, name: entry.name, decimals: entry.decimals, contract: entry.contract,
-      priceId: `contract:${userTokenId(entry.network, entry.contract)}`, color: tokenColor(entry.contract), user: entry.user, verified: entry.verified,
-    })
-  }
+  for (const entry of list) if (!knownToken(entry.network, entry.contract)) tokens.push(asToken(entry))
+}
+
+/**
+ * A found token that may put itself on Home: CoinGecko lists its contract, and it doesn't carry the symbol or name of a coin
+ * or token Still has built in. Anyone can make a token called "USDC", give it a small pool so it has a price, and send it over.
+ * The rest waits in Manage tokens, where it says Unverified.
+ */
+export function showsItself(token: { symbol: string; name: string; verified?: boolean }) {
+  if (!token.verified) return false
+  const taken = new Set([...Object.values(networks).flatMap((network) => [network.symbol, network.name]), ...tokens.filter((entry) => !entry.user).flatMap((entry) => [entry.symbol, entry.name])].map((text) => text.trim().toUpperCase()))
+  return !taken.has(token.symbol.trim().toUpperCase()) && !taken.has(token.name.trim().toUpperCase())
 }
 
 /** Token text from chains is untrusted: no control chars, short. */

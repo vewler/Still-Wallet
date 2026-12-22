@@ -34,7 +34,7 @@ export function EmojiPicker({ current, pick }: { current: string; pick: (emoji: 
       ghost.className = 'emoji-grid emoji-grid--ghost'
       ghost.setAttribute('aria-hidden', 'true')
       ghost.inert = true
-      Object.assign(ghost.style, { top: `${grid.offsetTop}px`, left: `${grid.offsetLeft}px`, width: `${grid.offsetWidth}px`, height: `${grid.offsetHeight}px` })
+      Object.assign(ghost.style, { top: `${grid.offsetTop}px`, left: `${grid.offsetLeft}px`, width: `${grid.offsetWidth}px`, height: `${grid.offsetHeight}px`, opacity: getComputedStyle(grid).opacity })
       ghost.dataset.scroll = String(grid.scrollTop)
     }
     leaving.current = { tab, ghost }
@@ -45,9 +45,8 @@ export function EmojiPicker({ current, pick }: { current: string; pick: (emoji: 
     if (!ghost || !picker.current) return
     picker.current.append(ghost)
     ghost.scrollTop = Number(ghost.dataset.scroll)
-    const fade = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 150, easing: 'ease-out', fill: 'forwards' })
+    const fade = ghost.animate([{ opacity: ghost.style.opacity }, { opacity: 0 }], { duration: 150, easing: 'ease-out', fill: 'forwards' })
     fade.onfinish = () => ghost.remove()
-    return () => { fade.cancel(); ghost.remove() }
   }, [tab])
   return <div className="emoji-picker" ref={picker}>
     <div className="emoji-tabs" role="tablist" aria-label={t('Emoji categories')}>
