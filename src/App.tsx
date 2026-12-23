@@ -249,6 +249,8 @@ export default function App() {
   const headerIcons = useRef<HTMLDivElement>(null)
   useSlide(headerIcons, `${pauseIcon}|${mode}`)
   const landing = route === 'about' || route === 'landing'
+  // No wallet on this device yet: /wallet opens the setup screen. In the extension its start page does too, it has no home page.
+  const needsSetup = mode === 'none' && (route === 'home' || (extension && route === 'landing'))
   useEffect(() => applyMeta(route), [route, language])
   const page = route === 'home' ? 'overview' : route
   // Spending permissions opens from Settings, so that stays the current one in the menus.
@@ -423,7 +425,7 @@ export default function App() {
     resetPageScroll()
   }
 
-  // No wallet left, so /wallet would be No access. Back to the landing page.
+  // No wallet left: back to the landing page (the extension's setup screen).
   function toLanding() {
     history.replaceState(null, '', pathOf(''))
     sheetEntryTaken()
@@ -481,7 +483,7 @@ export default function App() {
 
   return <div className="shell">
     <a href="#main-content" className="skip-link" onClick={(event) => { event.preventDefault(); content.current?.focus() }}>{t('Skip to content')}</a>
-    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? extension && route === 'landing' && mode === 'none' ? <ExtensionSetup mainRef={content} create={(phrase) => setModal({ type: 'access', start: { step: 'create', phrase } })} restore={() => setModal({ type: 'access', start: { step: 'import' } })} /> : <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect || lockProtected()} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className={locking ? 'app app--leaving' : 'app'}>
+    {route === 'notfound' ? <ErrorPage mainRef={content} kind="missing" /> : needsSetup ? <SetupScreen mainRef={content} create={(phrase) => setModal({ type: 'access', start: { step: 'create', phrase } })} restore={() => setModal({ type: 'access', start: { step: 'import' } })} /> : mode === 'none' && !landing && !pages.includes(route) ? <ErrorPage mainRef={content} kind="denied" /> : route === 'privacy' ? <PrivacyPolicy mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'terms' ? <TermsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'credits' ? <CreditsPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : route === 'faq' ? <FaqPage mainRef={content} back={mode === 'wallet' ? '#settings' : '/'} /> : landing ? <Landing mode={mode} mainRef={content} openWallet={openWallet} /> : mode === 'locked' ? <LockScreen mainRef={content} protect={preferences.protect || lockProtected()} preload={wallet.preload} onSession={start} removed={(message) => { wallet.removed(); toLanding(); notify(message) }} /> : <div className={locking ? 'app app--leaving' : 'app'}>
       <aside className="sidebar">
         <a href="#overview" className="sidebar-brand" aria-label={t('Still home')}><Brand /></a>
         <nav className="side-nav" aria-label={t('Wallet sections')}>
@@ -688,8 +690,8 @@ function RemoveWallet({ session, close, removed }: { session: Session; close: ()
 }
 
 // Locked: only the unlock form, no balances or names.
-/** The extension has no home page. With no wallet yet it opens on this: make one or bring one in. The website keeps its landing page. */
-function ExtensionSetup({ mainRef, create, restore }: { mainRef: RefObject<HTMLElement | null>; create: (phrase: string) => void; restore: () => void }) {
+/** What /wallet and the extension open on with no wallet yet: make one or bring one in. */
+function SetupScreen({ mainRef, create, restore }: { mainRef: RefObject<HTMLElement | null>; create: (phrase: string) => void; restore: () => void }) {
   return <main ref={mainRef} id="main-content" className="lock-screen" tabIndex={-1}>
     <div className="lock-top"><Brand name="Still Wallet" stacked /></div>
     <div className="lock-card form setup-card">

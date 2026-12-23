@@ -5,7 +5,7 @@ export function Brand({ name = 'Still', stacked = false }: { name?: string; stac
   return <span className={stacked ? 'brand brand--stacked' : 'brand'}>{stacked ? <SoundMark /> : <img src="/icons/brand.svg" alt="" width="29" height="29" />}<strong>{name}</strong></span>
 }
 
-/** The big logo (lock screen, extension setup). It makes a sound, then goes quiet: the waves fade and the × draws in. Once, when the screen opens. */
+/** The big logo (lock screen, setup screen). It makes a sound, then goes quiet: the waves fade and the × draws in. Once, when the screen opens. */
 function SoundMark() {
   return <svg viewBox="97 98 316 316" aria-hidden="true">
     <path fill="#fff" d="M132 197h53l115-85v288l-115-82h-53a27 27 0 0 1-27-27v-67a27 27 0 0 1 27-27Z" />

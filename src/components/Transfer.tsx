@@ -18,6 +18,7 @@ const prioritySymbols = new Set(priorityAssets.flatMap((id) => tokenById(id)?.sy
 import { copyText } from '../clipboard'
 import { addressInputClass, MaskedAddress, RevealButton, useAddressesHidden } from './Address'
 import { isDebugItem } from '../debug'
+import { playSound } from '../sounds'
 import { popup } from '../extension'
 import { receiveWindow } from '../bitcoin'
 import { hardwareNames, hardwareReachable, type Hardware, type HardwareCoin } from '../hw/hardware'
@@ -429,8 +430,12 @@ function TransactionDialog({ title, close, prepare, submit, finished, device, co
     if (!review || busy) return
     if (offMarket && !sure) { setSure(true); return }
     setBusy(true)
-    try { setItem(await submit(review)) }
-    catch (problem) {
+    try {
+      const sent = await submit(review)
+      setItem(sent)
+      if (sent.status === 'submitted' && sent.kind !== 'approval') void playSound(sent.kind === 'swap' ? 'swap' : 'send')
+    } catch (problem) {
+      void playSound('failed')
       setError(problem instanceof Error && !('details' in problem) && problem.message.length < 180 ? problem.message : 'Still could not sign this transaction. Refresh the quote and try again.')
     } finally { setBusy(false) }
   }

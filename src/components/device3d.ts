@@ -18,14 +18,14 @@ type Model = {
   html: readonly [number, number]
   /** How far the light in the files goes, in degrees sideways and up or down. */
   light: readonly [number, number]
-  /** How much of that it turns. The laptop is deep, so it moves as much on the page as the phone with far less. */
+  /** How much of that it turns. The laptop turns fewer degrees than the phone: it's deep, so the same turn looks far bigger on it. */
   turn: number
 }
 
 const models: Record<DeviceName, Model> = {
   phone: { size: 7.4807, distance: 75, frame: 7.579, screen: [[-3.3462, 7.2512, 0], [3.3462, 7.2512, 0], [-3.3462, -7.2512, 0]], html: [390, 845.1], light: [16.1, 9.2], turn: .95 },
   laptop: {
-    size: 20.1015, distance: 225, frame: 41.8, html: [1280, 832], light: [14, 8], turn: .277,
+    size: 20.1015, distance: 225, frame: 41.8, html: [1280, 832], light: [14, 8], turn: .619,
     screen: [[-6.1945, 17.1219, -14.4033], [19.3756, 12.6955, -1.5481], [-8.3325, -1.4569, -16.5479]],
   },
 }

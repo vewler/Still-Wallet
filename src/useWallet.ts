@@ -21,6 +21,8 @@ import { checkDebugPasscode, validDebugToken } from './debugAccess'
 import { bitcoinReceiveAddress, checkBitcoinReceive, closeBitcoin, nextBitcoinAddress, openBitcoin, ownBitcoinAddress, subscribeBitcoin } from './bitcoin'
 import { SPARE_KEY, isSpare, scoped, settingsOf } from './scope'
 import { showApps } from './walletconnect'
+import { watchArrivals } from './arrivals'
+import { playSound, readySounds } from './sounds'
 
 type Quotes = { currency: string; prices: Prices; changes: Prices; failed?: boolean }
 const noPrices: { prices: Prices; changes: Prices } = { prices: {}, changes: {} }
@@ -83,6 +85,9 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   const cutShort = useRef(false)
   // While unlocked: opened wallets by list place, and each wallet's last balances, so switching back is instant. Memory only.
   const sessions = useRef(new Map<number, Promise<Session>>())
+  const arrivals = useRef(watchArrivals())
+  /** Wallets whose tokens were all looked up once since the unlock: one found after that is new money. */
+  const searched = useRef(new Set<string>())
   const seen = useRef(new Map<string, { balances: Partial<Record<NetworkId, Balance>>; tokens: Record<string, Balance> }>())
   const target = useRef<number | undefined>(undefined)
   const [switching, setSwitching] = useState<string>()
@@ -154,6 +159,23 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fakeMoney])
 
+  // Made up money that lands sounds like real money does.
+  const fakeComing = useRef<{ wallet?: string; hashes: string[] }>({ hashes: [] })
+  useEffect(() => {
+    const before = fakeComing.current
+    const coming = (item: ActivityItem) => item.kind === 'receive' || item.kind === 'swap'
+    fakeComing.current = { wallet: session?.id, hashes: (fakeMoney?.activity ?? []).filter((item) => coming(item) && isWaiting(item)).map((item) => item.hash) }
+    if (before.wallet === session?.id && fakeMoney?.activity.some((item) => before.hashes.includes(item.hash) && item.status === 'confirmed')) void playSound('receive')
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fakeMoney])
+
+  /** Coins came in while the wallet is open. */
+  function hearArrivals(wallet: Session, amounts: Record<string, bigint>, fromZero = false) {
+    if (arrivals.current.note(wallet.id, amounts, fromZero).length && active.current === wallet && !debugOn()) void playSound('receive')
+  }
+
+  useEffect(() => session && readySounds(), [session])
+
   /** Another vault's settings are in use now: a decoy opened, or closed again. Each vault has its own, the lock screen goes by the first one's. */
   const takeSettings = useCallback(() => {
     const previous = currentPreferences.current
@@ -201,6 +223,8 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     holdOnly()
     sessions.current.clear()
     seen.current.clear()
+    arrivals.current.clear()
+    searched.current.clear()
     stopDeriving()
     setSwitching(undefined)
     forgetActivity()
@@ -548,11 +572,15 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
         setTokenBalances((current) => ({ ...current, ...Object.fromEntries(Object.entries(known).map(([id, amount]) => [id, { amount }])) }))
         showReceived(wallet, known)
       }
+      const before = searched.current.has(wallet.id)
+      if (results.every((entry) => entry.status === 'fulfilled')) searched.current.add(wallet.id)
       // A failed network gets another look on the next refresh.
       if (results.some((entry) => entry.status === 'rejected')) lastDiscovery.current.set(wallet.id, Date.now() - 8 * 60_000)
       const saved = readUserTokens(wallet.id)
       const found = results.flatMap((entry) => entry.status === 'fulfilled' ? entry.value : [])
         .filter(({ token }) => !saved.some((entry) => entry.network === token.network && contractKey(token.network, entry.contract) === contractKey(token.network, token.contract)))
+      const news = found.filter((entry) => showsItself(entry.token)).map(({ token, amount }) => [userTokenId(token.network, token.contract), amount] as const)
+      hearArrivals(wallet, { ...known, ...Object.fromEntries(news) }, before)
       if (!found.length) return
       // Only tokens that pass as real show on Home by themselves. The others are saved too, but wait in Manage tokens.
       const shown = found.filter((entry) => showsItself(entry.token))
@@ -573,7 +601,11 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
     const network = networks[monero]
     moneroUsed = true
     void import('./moneroWallet').then((xmr) => xmr.moneroBalance(wallet, currentPreferences.current.rpc[monero] ?? defaultEndpoint(network))).then(
-      (amount) => { if (active.current === wallet && !signal?.aborted) setBalances((current) => ({ ...current, [monero]: { amount } })) },
+      (amount) => {
+        if (active.current !== wallet || signal?.aborted) return
+        setBalances((current) => ({ ...current, [monero]: { amount } }))
+        hearArrivals(wallet, { [monero]: amount })
+      },
       () => { if (active.current === wallet && !signal?.aborted) setBalances((current) => ({ ...current, [monero]: { unavailable: true } })) },
     )
   }
@@ -1006,6 +1038,7 @@ export function useWallet(close: () => void, notify: (message: string, warn?: bo
         result.forEach((entry, index) => { if (entry.status === 'fulfilled') amounts[networkList[index].id] = entry.value })
         for (const [id, balance] of Object.entries(loaded)) if (balance.amount !== undefined) amounts[id] = balance.amount
         showReceived(wallet, amounts)
+        hearArrivals(wallet, amounts)
         // Only what's on Home counts: a hidden network that fails shouldn't warn about coins you can't see.
         const failedIds = [
           ...networkList.filter((_, index) => result[index].status === 'rejected').map((network) => network.id),

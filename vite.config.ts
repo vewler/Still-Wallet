@@ -175,7 +175,7 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
         cleanupOutdatedCaches: true,
         skipWaiting: true,
         clientsClaim: true,
-        globPatterns: ['**/*.{js,css,html,png,svg,jpg,woff2,webmanifest,txt}'],
+        globPatterns: ['**/*.{js,css,html,png,svg,jpg,woff2,webmanifest,txt,mp3}'],
         // The XMR wallet worker (3.7 MB), WalletConnect and the Tor client load on demand, not on install. Share and touch icons are never shown in the app.
         globIgnores: ['**/monero.worker-*.js', '**/wc-*.js', '**/torEngine-*.js', '**/apple-touch-icon*', 'icons/{apple-touch-icon,still-app-180,still-app-192,still-app-512,still-share-512,icon-192,icon-512,maskable-512,share-512}.png'],
         // Pages load fresh from the network so every open shows the latest build. Offline (or slow, 3s) falls back to the cached page.

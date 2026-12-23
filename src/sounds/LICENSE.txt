@@ -1,0 +1,8 @@
+These sounds are not covered by the MIT license of the code. They come from Pixabay under the Pixabay Content License
+(https://pixabay.com/service/license-summary/), which doesn't allow passing the files on by themselves. Cut and leveled for Still.
+Without the mp3 files the app builds the same and stays silent.
+
+send.mp3     Message send, MatthewVakaliuk73627, pixabay.com/sound-effects/film-special-effects-message-send-292621/
+receive.mp3  New Notification 040, Universfield, pixabay.com (493469)
+swap.mp3     Success Notification, Universfield, pixabay.com/sound-effects/film-special-effects-success-notification-132473/
+failed.mp3   Error Notification 08, Universfield, pixabay.com/sound-effects/film-special-effects-error-notification-08-206492/

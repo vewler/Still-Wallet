@@ -219,7 +219,7 @@ export function FaqPage({ mainRef, back }: { mainRef: Ref<HTMLElement>; back: st
   </div>
 }
 
-/** Unknown paths, and wallet pages opened with no wallet on this device. */
+/** Unknown paths, and wallet pages other than /wallet opened with no wallet on this device. */
 export function ErrorPage({ mainRef, kind }: { mainRef: Ref<HTMLElement>; kind: 'missing' | 'denied' }) {
   const [code, title, text] = kind === 'missing' ? ['404', 'Page not found', 'This page doesn’t exist or has moved.'] : ['403', 'No access', 'You can’t open this without a wallet on this device. Create or import one first.']
   return <div className="landing">

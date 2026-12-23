@@ -3378,3 +3378,20 @@ test('permissions given inside Still are saved sealed, each one once', async () 
     globalThis.localStorage = before
   }
 })
+
+test('arrivals: only money that is really new counts', async () => {
+  const { watchArrivals } = await import('../src/arrivals.ts')
+  const minute = 60_000
+  const watch = watchArrivals()
+  assert.deepEqual(watch.note('a', { eth: 10n, btc: 0n }, false, 0), [], 'the first look only sets the start')
+  assert.deepEqual(watch.note('a', { eth: 10n, btc: 5n }, false, minute), ['btc'])
+  // Sent 3, then a node that's behind still shows the old balance.
+  assert.deepEqual(watch.note('a', { eth: 7n, btc: 5n }, false, 10 * minute), [])
+  assert.deepEqual(watch.note('a', { eth: 10n }, false, 10 * minute + 5_000), [])
+  assert.deepEqual(watch.note('a', { eth: 7n }, false, 10 * minute + 9_000), [])
+  assert.deepEqual(watch.note('a', { eth: 8n }, false, 20 * minute), ['eth'], 'later on a rise is new money again')
+  assert.deepEqual(watch.note('b', { eth: 50n }, false, 20 * minute), [], 'another wallet starts on its own')
+  assert.deepEqual(watch.note('a', { usdc: 4n }, true, 21 * minute), ['usdc'], 'a token that was looked for before and not there')
+  watch.clear()
+  assert.deepEqual(watch.note('a', { eth: 99n }, false, 22 * minute), [])
+})
